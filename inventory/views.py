@@ -23018,8 +23018,13 @@ def api_messenger_webhook(request):
                                 _tr = _price_agent_trace(
                                     conv, _pg, allow_vision=False,
                                     allow_photo_tiers=True)
+                                # ask_photo = couldn't resolve a product AND the
+                                # customer sent NO photo -> auto-ask for a photo so
+                                # the chat moves forward (it's a request for info,
+                                # not a price guess). need_human (photo sent but
+                                # unidentified) and silence stay as-is.
                                 if _tr.get("resolved_by") in (
-                                        "ad", "ad_text", "fingerprint"):
+                                        "ad", "ad_text", "fingerprint", "ask_photo"):
                                     _ans = _tr.get("reply") or ""
                             except Exception:
                                 _ans = ""
