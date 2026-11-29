@@ -186,6 +186,7 @@ wall.addEventListener('click', async (e)=>{
 });
 // SMART FALLBACK brain (on-demand, sends nothing)
 const aiAnswers={};
+const aiFired={};   // convs we've already auto-run the AI for (avoid double-fire)
 function aiHtml(res){
   if(res.error) return '<div class="aibox"><div class="aisum">❌ '+esc(res.error)+'</div></div>';
   const human=!!res.needs_human;
@@ -312,6 +313,17 @@ async function load(){
     document.querySelectorAll('.cvm').forEach(el=>{
       const p=pos[el.dataset.id];
       if(!p || p.bottom){ el.scrollTop=el.scrollHeight; } else { el.scrollTop=p.top; }
+    });
+    // DECIDER UNCERTAIN -> auto-use the AI. For each WAITING card the keyword
+    // decider couldn't classify (other/exchange/product), auto-run the 🧠 brain
+    // ONCE (cached in aiAnswers, so refreshes don't re-spend). Still propose-only.
+    j.rows.forEach(r=>{
+      if(r.waiting && ['other','exchange','product'].includes(r.intent)
+         && !aiAnswers[r.id] && !aiFired[r.id]){
+        aiFired[r.id]=1;
+        const b=wall.querySelector('.aibtn[data-aid="'+r.id+'"]');
+        if(b) b.click();
+      }
     });
   }catch(e){}
 }
