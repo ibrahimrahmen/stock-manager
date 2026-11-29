@@ -222,7 +222,15 @@ function footer(r){
   if(r.intent==='faq' && r.faq_reply) return '<div class="sg s-ok">🤖 '+esc(r.faq_reply)+'</div>'+sendBtn(r.id,r.faq_reply);
   if(r.intent==='delivery' && r.delivery_reply) return '<div class="sg s-ok">🤖 '+esc(r.delivery_reply)+'</div>'+sendBtn(r.id,r.delivery_reply);
   if(r.intent==='order'){
-    if(r.order_done) return '<div class="sg s-done">✅ commande complète (numéro + adresse + taille) — rien à envoyer</div>';
+    if(r.order_done){
+      // Order complete — but the customer is still talking (said "okii", asked
+      // something...). Don't dead-end: let the 🧠 AI decide a reply (on demand),
+      // then send it with 📤. Nothing auto-sends.
+      let h='<div class="sg s-done">✅ commande complète (numéro + adresse + taille) — confirmée</div>';
+      if(aiAnswers[r.id]) h+=aiHtml(aiAnswers[r.id]);
+      else h+='<button class="aibtn" data-aid="'+r.id+'">🧠 Réponse IA (le client a reparlé) — rien n\'est envoyé</button>';
+      return h;
+    }
     if(r.order_reply) return '<div class="sg s-ok">🤖 '+esc(r.order_reply)+'</div>'+sendBtn(r.id,r.order_reply);
   }
   if((r.intent==='price'||r.intent==='availability') && r.is_price_q){
