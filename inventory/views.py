@@ -599,7 +599,12 @@ def _price_agent_trace(conv, page, allow_vision=True, allow_photo_tiers=True,
     # photo. The AI always analyzes a raw photo BEFORE anything falls to a human.
     _photo_first = has_photo and allow_photo_tiers and not _has_shared_caption
 
-    if _photo_first:
+    def _run_photo_tiers():
+        """Fingerprint (free dHash) then Vision (AI) on the customer image; sets
+        the outer offer/by when confident and appends the trace steps. Used
+        photo-first for a RAW photo, and as a FALLBACK for a shared image post
+        whose caption gave no price (a shared POST is often a still photo)."""
+        nonlocal offer, by
         # TIER 2 — PHOTO FINGERPRINT (free, local dHash)
         s2 = {"tier": 2, "name": "Empreinte photo", "cost": "0", "tried": True}
         try:
@@ -617,15 +622,14 @@ def _price_agent_trace(conv, page, allow_vision=True, allow_photo_tiers=True,
         if not offer:
             s2["found"] = False
             if _fp and _fp.get("name") and _fp.get("distance") is not None:
-                # A near match exists but is just over the strict threshold — show
-                # how far, so we know if it's a threshold issue vs a missing bank.
+                # A near match exists but is over the strict threshold — show how
+                # far, so we know if it's a threshold issue vs a missing bank.
                 s2["why"] = ("plus proche: %s (distance %s bits, seuil ≤ 5) — "
                              "trop loin pour être sûr" % (_fp["name"], _fp["distance"]))
             else:
                 s2["why"] = ("banque d'empreintes vide/non reconstruite, ou photo "
                              "illisible")
         trace["steps"].append(s2)
-
         # TIER 3 — PHOTO AI ANALYSIS (Vision, paid). The AI ALWAYS looks at the
         # photo before we ever hand off to a human.
         if not offer:
@@ -651,6 +655,9 @@ def _price_agent_trace(conv, page, allow_vision=True, allow_photo_tiers=True,
                 s3["why"] = "photos désactivées (bot_use_vision=0)"
                 s3["cost"] = "0"
             trace["steps"].append(s3)
+
+    if _photo_first:
+        _run_photo_tiers()
 
     # AD DECIDES — only when a photo did NOT already name the product. When a
     # photo was sent AND we were allowed to analyze it, we deliberately do NOT
@@ -713,6 +720,12 @@ def _price_agent_trace(conv, page, allow_vision=True, allow_photo_tiers=True,
                               "dans nos pubs synchronisées (ou compte Meta illisible)"
                               % _camp[:40])
             trace["steps"].append(s1b)
+
+    # SHARED image post whose caption gave no price: the shared "image" may be a
+    # still PHOTO of the product (not a video), so try fingerprint + Vision now as
+    # a fallback — the caption had priority, the image is the backup.
+    if not offer and _is_shared_post and has_photo and allow_photo_tiers:
+        _run_photo_tiers()
 
     # Dashboard live view (photo present, tiers disabled): surface an on-click
     # "Analyser" instead of auto-spending on Vision.
