@@ -8381,6 +8381,17 @@ def api_conversations_live(request):
             # think WE spoke last and wrongly show "répondu".
             if m.get("from") == "system":
                 continue
+            # Meta ECHOES our own sends back (a real mid, no marker) and the FB
+            # page's NATIVE auto-replies also arrive as page messages — neither is
+            # a genuine reply from OUR system, so skip them. Otherwise an echo
+            # buries a customer who is actually still waiting (e.g. Njeh's "3adit
+            # commende" looked answered by an echo of an earlier prompt). Our own
+            # sends have mid="" and a marker (faq/bot/manual/greeting/…).
+            if (m.get("from") == "page" and m.get("mid")
+                    and not (m.get("faq") or m.get("bot") or m.get("manual")
+                             or m.get("greeting") or m.get("autoreply")
+                             or m.get("phonefix") or m.get("carousel"))):
+                continue
             # A PHOTO (image, no text) is a real message too — a customer whose
             # last action was sending a photo is WAITING on us. Looking only at
             # text made the wall fall back to our earlier reply and wrongly mark
@@ -8440,6 +8451,7 @@ def api_conversations_live(request):
                 faq_reply = ""
         order_reply = ""
         order_done = False
+        order_stuck = False
         if intk == "order":
             try:
                 order_done = _order_is_complete(c)
@@ -8449,6 +8461,19 @@ def api_conversations_live(request):
                 order_reply = _order_agent_line(c)
             except Exception:
                 order_reply = ""
+            # STUCK lead: wants to order but gave no details, and we ALREADY asked
+            # for them — the bot has nothing new to say (dedup = silence), so flag
+            # it for a human/AI nudge instead of letting it go quiet.
+            try:
+                if (not order_done) and waiting:
+                    _asked = any(
+                        (m.get("from") == "page")
+                        and ("adresse" in (m.get("text") or "").lower())
+                        and ("taille" in (m.get("text") or "").lower())
+                        for m in msgs)
+                    order_stuck = bool(_asked)
+            except Exception:
+                order_stuck = False
         delivery_reply = ""
         if intk == "delivery":
             try:
@@ -8501,6 +8526,7 @@ def api_conversations_live(request):
             "faq_reply": faq_reply,
             "order_reply": order_reply,
             "order_done": order_done,
+            "order_stuck": order_stuck,
             "delivery_reply": delivery_reply,
             "carousel": carousel,
         })

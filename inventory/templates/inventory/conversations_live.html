@@ -257,6 +257,13 @@ function footer(r){
   if(r.intent==='faq' && r.faq_reply) return '<div class="sg s-ok">🤖 '+esc(r.faq_reply)+'</div>'+sendBtn(r.id,r.faq_reply);
   if(r.intent==='delivery' && r.delivery_reply) return '<div class="sg s-ok">🤖 '+esc(r.delivery_reply)+'</div>'+sendBtn(r.id,r.delivery_reply);
   if(r.intent==='order'){
+    if(r.order_stuck){
+      // Warm lead stuck: wants to order, no details, already asked once.
+      let h='<div class="sg s-rt">🔁 à relancer — veut commander, détails manquants</div>';
+      if(aiAnswers[r.id]) h+=aiHtml(aiAnswers[r.id]);
+      else h+='<button class="aibtn" data-aid="'+r.id+'">🧠 Relance IA — rien n\'est envoyé</button>';
+      return h;
+    }
     if(r.order_done){
       // Order complete — but the customer is still talking (said "okii", asked
       // something...). Don't dead-end: let the 🧠 AI decide a reply (on demand),
@@ -352,7 +359,7 @@ async function load(){
     // decider couldn't classify (other/exchange/product), auto-run the 🧠 brain
     // ONCE (cached in aiAnswers, so refreshes don't re-spend). Still propose-only.
     j.rows.forEach(r=>{
-      if(r.waiting && ['other','exchange','product'].includes(r.intent)
+      if(r.waiting && (['other','exchange','product'].includes(r.intent) || r.order_stuck)
          && !aiAnswers[r.id] && !aiFired[r.id]
          && !(r.carousel && r.carousel.length)){
         aiFired[r.id]=1;
