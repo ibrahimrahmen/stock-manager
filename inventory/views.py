@@ -725,6 +725,13 @@ def _price_agent_trace(conv, page, allow_vision=True, allow_photo_tiers=True,
     price_kw = next((k for k in _PRICE_QUESTION_KWS if k in low), None)
     if not price_kw and _PRICE_WORD_RE.search(low):
         price_kw = "كم"
+    # Catch misspelled 'prix' (priix/priex/priz) too, so the trace router agrees
+    # with the keyword classifier (_has_price_kw).
+    if not price_kw:
+        import re as _re_pk
+        _mm_pk = _re_pk.search(r"pr[ie]+[xz]", low)
+        if _mm_pk:
+            price_kw = _mm_pk.group(0)
     avail_kw = next((k for k in _AVAIL_QUESTION_KWS if k in low), None)
     # A sent photo is itself a price/product inquiry, even with no price word.
     is_price = bool(price_kw or avail_kw or _bphoto)
