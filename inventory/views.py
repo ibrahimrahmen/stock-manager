@@ -601,10 +601,10 @@ MESSENGER_GREETING_FR = ("Bonjour 🤍 pour passer commande, envoyez-nous votre 
 
 # Arabic-script variants, for customers who write in Arabic (not arabizi).
 _AR_DAYS = ["الإثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعة", "السبت", "الأحد"]
-MESSENGER_ASK_INFO_ARABIC = ("باش نكمّلو الطلبية 🤍 ابعثلنا العنوان، القياس "
+MESSENGER_ASK_INFO_ARABIC = ("باش نكمّلو الكومند 🤍 ابعثلنا العنوان، القياس "
                              "واللون.")
-MESSENGER_GREETING_ARABIC = ("سلام 🤍 باش تعمل طلبية ابعثلنا القياس، العنوان "
-                             "ونمرة تليفونك، والفريق باش يتواصل معاك.")
+MESSENGER_GREETING_ARABIC = ("سلام 🤍 باش تعدّي كومند ابعثلنا القياس، العنوان "
+                             "ونمرتك، والفريق باش يتواصل معاك.")
 
 
 def _order_agent_line(conv):
@@ -1769,7 +1769,7 @@ def _order_confirm_tn(now=None, lang="tn"):
         return ("Nous avons bien reçu votre commande 🤍 notre équipe vous "
                 "contactera %s pour confirmer." % when_fr)
     if lang == "ar":
-        return ("وصلنا طلبك خويا 🤍 الفريق باش يكلمك %s باش نأكّدو الطلبية"
+        return ("وصلنا طلبك خويا 🤍 الفريق باش يكلمك %s باش نأكّدو الكومند"
                 % when_ar)
     return ("Wselna talabek khouya 🤍 fari9na bech ykalmek %s bech "
             "nconfirmiw el commande" % when)
