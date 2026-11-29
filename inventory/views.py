@@ -3215,6 +3215,11 @@ def _resolve_ad_line_offer(conv, page, local_images, url_images):
     Returns (offer_or_None, confident_bool, note_str)."""
     import re as _re
     from .models import Offer
+    # A shared raw frame (source_ad_ref == "media:shared") is NOT an ad — any
+    # campaign name on it is an unreliable image guess, so never name-match it to
+    # a product (that auto-sent wrong prices). Let the photo tiers decide instead.
+    if str(getattr(conv, "source_ad_ref", "") or "") == "media:shared":
+        return (None, False, "image partagée — on analyse la photo, pas de pub")
     # AUTHORITATIVE: an ad linked to exactly one offer answers instantly, with no
     # name-guessing (this is what fixes a descriptive ad name matching several
     # offers and giving up).
@@ -22893,21 +22898,19 @@ def api_messenger_webhook(request):
                                         pass
                                     _c.save(update_fields=_upd)
                                 elif _info.get("kind") == "media" and _info.get("media_url"):
+                                    # A shared raw frame. Do NOT Vision-guess the
+                                    # product into source_campaign_name — that made
+                                    # the price agent treat an unreliable image guess
+                                    # as a real ad referral and auto-send a WRONG
+                                    # price (e.g. "SORA 79 DT" for a different item).
+                                    # Leave it unattributed; the price agent's photo
+                                    # tiers (fingerprint/Vision, propose-only) handle
+                                    # the shared image instead.
                                     _c.source_ad_ref = "media:shared"
-                                    _c.source_campaign = "Partage Instagram"
-                                    # Image-match the shared frame to find the product.
-                                    try:
-                                        _od = _offers_data_for_conv(_c)
-                                        _res = _match_product_by_image(
-                                            [], [_info["media_url"]], _od)
-                                        if _res and _res.get("name"):
-                                            _c.source_campaign = _res["name"]
-                                            _c.source_campaign_name = _res["name"]
-                                    except Exception:
-                                        pass
+                                    if not _c.source_campaign:
+                                        _c.source_campaign = "Partage Instagram"
                                     _c.save(update_fields=["source_ad_ref",
-                                                           "source_campaign",
-                                                           "source_campaign_name"])
+                                                           "source_campaign"])
                             except Exception:
                                 pass
 
