@@ -8294,7 +8294,7 @@ def _ai_fallback_brain(conv, page=None, model=None):
     )
     prompt = "Conversation:\n%s\n\nJSON:" % transcript
     errbox = []
-    out = _claude_generate(prompt, max_tokens=400, temperature=0.0,
+    out = _claude_generate(prompt, max_tokens=700, temperature=0.0,
                            system=system, timeout=25, errbox=errbox, model=model)
     _used = (model or _cfg("ANTHROPIC_MODEL", "")
              or os.environ.get("ANTHROPIC_MODEL", "claude-haiku-4-5-20251001"))
@@ -8307,14 +8307,20 @@ def _ai_fallback_brain(conv, page=None, model=None):
     try:
         d = _json.loads(_t)
     except Exception:
-        # Model didn't return clean JSON — treat the raw text as a human
-        # suggestion rather than losing it.
-        return {"needs_human": True, "summary": "", "reply": out.strip()[:600],
-                "model": _used}
+        # Model didn't return clean JSON (e.g. truncated). NEVER put the raw
+        # model output into 'reply' — that leaked raw JSON to a customer once the
+        # operator hit send. Leave reply EMPTY and flag for a human.
+        return {"needs_human": True,
+                "summary": "réponse IA incomplète — à traiter manuellement",
+                "reply": "", "model": _used}
+    _rep = (d.get("reply") or "").strip()[:800]
+    # Defensive: a reply that still looks like JSON/our own schema is never sent.
+    if _rep.startswith("{") or '"needs_human"' in _rep or '"summary"' in _rep:
+        _rep = ""
     return {
         "needs_human": bool(d.get("needs_human", True)),
         "summary": (d.get("summary") or "").strip()[:300],
-        "reply": (d.get("reply") or "").strip()[:800],
+        "reply": _rep,
         "model": _used,
     }
 
@@ -8594,6 +8600,12 @@ def api_send_proposed(request, pk):
     text = (_body.get("text") or "").strip()
     if not text:
         return JsonResponse({"status": "error", "message": "Texte vide."}, status=400)
+    # SAFETY: never send raw AI/JSON to a customer (a truncated AI output once
+    # leaked its JSON schema into a send).
+    if text.startswith("{") or '"needs_human"' in text or '"summary"' in text:
+        return JsonResponse({"status": "error",
+                             "message": "Message invalide (JSON brut) — non envoyé."},
+                            status=400)
     from .models import MessengerConversation
     conv = MessengerConversation.objects.filter(pk=pk).first()
     if not conv:
