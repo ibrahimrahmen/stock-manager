@@ -8624,6 +8624,25 @@ def api_decider_feedback(request, pk):
                          "pct": (round(100.0 * ok / tot) if tot else 0)})
 
 
+@login_required(login_url="/login/")
+def api_clean_media_attr(request):
+    """One-time: wipe the stale Vision-guess campaign off every shared-frame
+    conversation (source_ad_ref='media:shared'). Those names (e.g. 'Ensemble 3pcs
+    SORA .') were image guesses wrongly stored as an ad attribution. Superuser."""
+    if not request.user.is_superuser:
+        return JsonResponse({"status": "error", "message": "Accès refusé."}, status=403)
+    from .models import MessengerConversation
+    n = 0
+    qs = MessengerConversation.objects.filter(source_ad_ref="media:shared")
+    for c in qs.only("id", "source_campaign", "source_campaign_name"):
+        if (c.source_campaign_name or "") or (c.source_campaign or "") != "Partage Instagram":
+            c.source_campaign_name = ""
+            c.source_campaign = "Partage Instagram"
+            c.save(update_fields=["source_campaign", "source_campaign_name"])
+            n += 1
+    return JsonResponse({"status": "ok", "cleaned": n})
+
+
 @csrf_exempt
 @login_required(login_url="/login/")
 def api_send_carousel(request, pk):
