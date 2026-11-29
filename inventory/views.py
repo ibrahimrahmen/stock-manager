@@ -729,7 +729,7 @@ def _price_agent_trace(conv, page, allow_vision=True, allow_photo_tiers=True,
     # with the keyword classifier (_has_price_kw).
     if not price_kw:
         import re as _re_pk
-        _mm_pk = _re_pk.search(r"pr[ie]+[xz]", low)
+        _mm_pk = _re_pk.search(r"pr[ie]*[xz]", low)
         if _mm_pk:
             price_kw = _mm_pk.group(0)
     avail_kw = next((k for k in _AVAIL_QUESTION_KWS if k in low), None)
@@ -2033,8 +2033,8 @@ def _has_price_kw(low):
     if any(k in low for k in _PRICE_QUESTION_KWS):
         return True
     import re as _re
-    # prix / priix / priiix / priex / priz / prizz — any run of i/e then x or z.
-    if _re.search(r"pr[ie]+[xz]", low):
+    # prix / prx / priix / priex / priz — pr + optional i/e run + x or z.
+    if _re.search(r"pr[ie]*[xz]", low):
         return True
     return bool(_PRICE_WORD_RE.search(low))
 
@@ -8149,26 +8149,13 @@ def _intent_from_text(low, has_photo, conv, allow_greeting=True):
 
 
 def _classify_intent(conv):
-    """FREE keyword router. Returns (key, label). Pass 1 reads the customer's
-    latest burst. If that isn't understood ('other'), it WIDENS the window —
-    reading the messages before it for context — before giving up to a human."""
+    """FREE keyword router. Returns (key, label). Classifies the customer's
+    LATEST burst ONLY — it never widens to older messages, because that made it
+    answer the latest message with a STALE earlier intent (e.g. a new "how do I
+    order?" got the previous "price" answer). Anything the keywords can't place
+    becomes 'other', which the AI then handles reading the full context."""
     text, last_photo = _customer_burst_text(conv)
-    key, label = _intent_from_text((text or "").lower(), last_photo, conv)
-    if key != "other":
-        return (key, label)
-    # Not understood yet → read earlier messages (the one before, then the one
-    # before that...) to build TEXT context before handing off to a human.
-    # NOTE: only pass last_photo (the CURRENT burst's photo), not an old photo
-    # from several messages back — otherwise a customer who sent a photo, then
-    # ordered and said thanks, gets wrongly re-classified as 'prix'.
-    wtext, _wphoto = _recent_customer_text(conv, 6)
-    wlow = (wtext or "").lower()
-    if wlow and wlow != (text or "").lower():
-        key2, label2 = _intent_from_text(wlow, last_photo, conv,
-                                         allow_greeting=False)
-        if key2 != "other":
-            return (key2, label2)
-    return ("other", "💬 autre")
+    return _intent_from_text((text or "").lower(), last_photo, conv)
 
 
 def _decider_dispatch(conv, page=None):
