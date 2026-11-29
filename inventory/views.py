@@ -1922,6 +1922,24 @@ _AVAIL_QUESTION_KWS = (
     "available", "3andkom", "3andek", "andkom", "موجود", "متوفر",
 )
 
+# A VARIANT / COLOUR / MODEL question needs catalogue knowledge (does a hooded /
+# black / other model exist?) — a canned price can't answer it, so it goes to the
+# AI/human (intent 'product'). Colours + model/feature words, FR + arabizi + AR.
+_VARIANT_QUESTION_KWS = (
+    # colours
+    "couleur", "couleurs", "color", "colour", "loun", "lawn", "elwen",
+    "noir", "noire", "blanc", "blanche", "rouge", "bleu", "bleue", "vert",
+    "verte", "gris", "grise", "jaune", "rose", "orange", "beige", "kaki",
+    "marron", "violet", "akhdar", "asfar", "a7mar", "a7mer", "abyadh",
+    "abiadh", "akhal", "azrag", "azra9", "bordeaux", "لون", "ألوان", "اخضر",
+    "أحمر", "احمر", "ابيض", "اسود", "أسود", "اصفر", "ازرق",
+    # model / feature / variant
+    "model", "modele", "modèle", "tarbocha", "طربوشة", "capuche", "kapoch",
+    "kapouch", "9obba", "9oba", "qobba", "manche", "kmem", "akmam", "okhra",
+    "okhrin", "okhor", "o5ra", "o5or", "chkel", "nmoudej", "نموذج", "موديل",
+    "forme",
+)
+
 # "كم" / "بكم" ("how much") only count as a price question when they stand as a
 # WHOLE WORD — not when they happen to be the opening letters of another word
 # like "كمون" (cumin) or "كملت" (I finished). Arabic letters are \w, so the
@@ -8012,6 +8030,16 @@ def _intent_from_text(low, has_photo, conv, allow_greeting=True):
         return ("price", "🏷️ prix")
     if _has_price_kw(low):
         return ("price", "🏷️ prix")
+    # A VARIANT / COLOUR / MODEL question ("3andkom b tarbocha?", "famma akhdar?",
+    # "model okhor?") -> product (AI/human suggestion on the wall, no auto-reply).
+    # Only when it reads like a question and is NOT order data (no phone), so an
+    # order line like "taille noir XL 20123456" still routes to 'order'.
+    _q_ctx = ("?" in low or _has(_AVAIL_QUESTION_KWS)
+              or any(w in low for w in ("wela", "walla", "wala", "ymkn", "yemken",
+                                        "najjam", "najem", "tnajm", "9otli",
+                                        "9olli", "fibelk", "est-ce", "avez")))
+    if not has_phone and _q_ctx and _has(_VARIANT_QUESTION_KWS):
+        return ("product", "🖼️ produit")
     if any(k in low for k in _AVAIL_QUESTION_KWS):
         return ("availability", "📦 dispo")
     if _has(_INTENT_DELIVERY):
