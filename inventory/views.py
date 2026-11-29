@@ -22878,18 +22878,21 @@ def api_messenger_webhook(request):
                             # is what they're asking about NOW, even if it's a
                             # different product than the ad. Only with no usable
                             # photo does the ad (linked offer / ad copy) answer.
-                            # The AI always analyzes the photo before anything
-                            # falls to a human. We send only a CONFIDENT result
-                            # (ad / ad text / fingerprint / Vision); otherwise we
-                            # stay SILENT and a human takes it (never a guess).
+                            # AUTO-SEND only the safe, free, exact results — price
+                            # from the ad / caption, or an exact-copy fingerprint.
+                            # Vision (AI) is NOT auto-sent and NOT auto-run here
+                            # (allow_vision=False): it runs on demand when the
+                            # operator clicks 🔍 Analyser on the wall and sends with
+                            # the 📤 button. So no paid Vision call per message, and
+                            # the AI never messages a customer on its own.
                             try:
                                 from .models import SalesPage as _SP
                                 _pg = _SP.objects.filter(pk=_sp_here).first()
                                 _tr = _price_agent_trace(
-                                    conv, _pg, allow_vision=True,
+                                    conv, _pg, allow_vision=False,
                                     allow_photo_tiers=True)
                                 if _tr.get("resolved_by") in (
-                                        "ad", "ad_text", "fingerprint", "vision"):
+                                        "ad", "ad_text", "fingerprint"):
                                     _ans = _tr.get("reply") or ""
                             except Exception:
                                 _ans = ""
