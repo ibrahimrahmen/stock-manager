@@ -5077,7 +5077,7 @@ def _build_category_carousel(text, sales_page_id=None, limit=10):
     _cat_map = {
         "Pull": ("pull", "mrewel", "maryoul", "top"),
         "Short": ("short",),
-        "Pants": ("serwel", "pantalon", "pants"),
+        "Pants": ("serwel", "srewel", "sarwel", "sroula", "pantalon", "pants"),
         "Ensemble": ("tenue", "ensemble", "pack", "complet"),
     }
     _wanted_cat = None
@@ -8060,7 +8060,14 @@ _INTENT_PRODUCT = ("model", "modèle", "modele", "jdod", "jdoud", "jdid", "nouve
                    "ensemble", "pull", "jacket", "doudoune", "kchabiya", "article",
                    "produit", "chnia 3andkom", "chnowa famma",
                    "blouson", "blousons", "bloussons", "blazer", "manteau",
-                   "veste", "kabout", "kbout")
+                   "veste", "kabout", "kbout",
+                   # "show me" / browse verbs + categories, so a browse request
+                   # ("warini srewel") classifies as product (carousel), not
+                   # a fall-through to stale earlier context.
+                   "warini", "warili", "warihili", "werini", "farjini", "farjhili",
+                   "affichli", "montre", "montrer", "montrez", "nheb nchouf",
+                   "srewel", "serwel", "sarwel", "sroula", "short", "pantalon",
+                   "pants", "mrewel", "maryoul")
 _INTENT_ORDER = ("taille", "pointure", "adresse", "3inwen", "3enwen", "noumrou",
                  "numero", "numéro", "commande", "nchri", "n3addi", "naheb n3adi")
 _INTENT_GREET = ("slm", "salam", "aslema", "asslema", "3aslema", "3asslema",
@@ -8457,7 +8464,7 @@ def api_conversations_live(request):
         # ("warini el pulls", "chnowa 3andkom"), build cards (image+name+price).
         # Cheap — _build_category_carousel returns None early with no browse word.
         carousel = []
-        if waiting and intk in ("product", "availability", "other", "greeting"):
+        if waiting:   # _build_category_carousel returns None cheaply if not a browse
             _ctc = ""
             for _mm in reversed(c.messages or []):
                 if _mm.get("from") == "user" and (_mm.get("text") or "").strip():
