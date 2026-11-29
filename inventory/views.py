@@ -2019,10 +2019,15 @@ _PRICE_WORD_RE = _price_re_mod.compile(r"(?<!\w)(?:بكم|كم)(?!\w)")
 
 
 def _has_price_kw(low):
-    """True if the text asks a price — substring keywords OR the whole-word-only
-    Arabic 'كم'/'بكم'. Centralised so the router and the price agent agree."""
+    """True if the text asks a price — substring keywords, common MISSPELLINGS of
+    'prix' (priix, priex, priz, prizz...), OR the whole-word-only Arabic
+    'كم'/'بكم'. Centralised so the router and the price agent agree."""
     low = low or ""
     if any(k in low for k in _PRICE_QUESTION_KWS):
+        return True
+    import re as _re
+    # prix / priix / priiix / priex / priz / prizz — any run of i/e then x or z.
+    if _re.search(r"pr[ie]+[xz]", low):
         return True
     return bool(_PRICE_WORD_RE.search(low))
 
