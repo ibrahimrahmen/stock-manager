@@ -414,7 +414,35 @@ def _ad_price_line(conv, allow_fetch=True):
     prices = _extract_ad_prices(txt)
     if len(prices) != 1:
         return ""
+    name = _ad_product_name_from_copy(txt, prices[0])
+    if name:
+        return "%s %s Dt + %s dt livraison" % (name, prices[0], _LIVRAISON_FEE_DT)
     return "%s Dt + %s dt livraison" % (prices[0], _LIVRAISON_FEE_DT)
+
+
+def _ad_product_name_from_copy(txt, price):
+    """Best-effort product NAME from the ad/caption line that carries the price,
+    e.g. '😍 Bomber Double Face — 119 DT' -> 'Bomber Double Face'. So the reply
+    reads 'Bomber Double Face 119 Dt + 7 dt livraison' instead of a bare number.
+    Returns '' when no clean name can be read (then the caller omits it)."""
+    import re as _re
+    if not txt:
+        return ""
+    pstr = str(price)
+    for ln in str(txt).splitlines():
+        m = _re.search(r"(?<!\d)" + _re.escape(pstr) + r"(?!\d)", ln)
+        if not m:
+            continue
+        head = ln[:m.start()]
+        head = _re.sub(r"[—:\-–|•]", " ", head)
+        # Drop emojis / symbols, keep letters (latin + arabic), digits, spaces.
+        head = _re.sub(r"[^0-9A-Za-zÀ-ÿ؀-ۿ ]", " ", head)
+        head = _re.sub(r"(?i)\b(prix|price|thaman|seulement|only|dt|tnd|dinars?)\b",
+                       " ", head)
+        head = " ".join(head.split()).strip()
+        if 2 <= len(head) <= 40 and _re.search(r"[A-Za-zÀ-ÿ؀-ۿ]", head):
+            return head
+    return ""
 
 
 def _order_is_complete(conv):
@@ -8120,6 +8148,48 @@ def api_price_agent_on_conv(request, pk):
         return JsonResponse({"status": "ok", "trace": trace})
     except Exception as e:
         return JsonResponse({"status": "error", "message": str(e)[:200]}, status=500)
+
+
+@csrf_exempt
+@login_required(login_url="/login/")
+def api_send_proposed(request, pk):
+    """Send the bot's PROPOSED reply to the customer — the operator clicks the
+    📤 button on the wall. Superuser only; each click is a manual, confirmed
+    action (the wall shows a confirm dialog). Sends exactly the text shown."""
+    if not request.user.is_superuser:
+        return JsonResponse({"status": "error", "message": "Accès refusé."}, status=403)
+    if request.method != "POST":
+        return JsonResponse({"status": "error", "message": "POST requis."}, status=405)
+    import json as _json
+    try:
+        _body = _json.loads((request.body or b"").decode("utf-8") or "{}")
+    except Exception:
+        _body = {}
+    text = (_body.get("text") or "").strip()
+    if not text:
+        return JsonResponse({"status": "error", "message": "Texte vide."}, status=400)
+    from .models import MessengerConversation
+    conv = MessengerConversation.objects.filter(pk=pk).first()
+    if not conv:
+        return JsonResponse({"status": "error", "message": "Conversation introuvable."}, status=404)
+    page_id = str(getattr(conv, "page_id", "") or "")
+    sender_id = str(getattr(conv, "sender_id", "") or "")
+    platform = getattr(conv, "platform", "") or ""
+    try:
+        ok = _messenger_send_text(page_id, sender_id, text, platform)
+    except Exception as e:
+        return JsonResponse({"status": "error", "message": str(e)[:200]}, status=500)
+    if not ok:
+        return JsonResponse({"status": "error", "message": "Échec d'envoi (Meta)."}, status=502)
+    try:
+        mm = conv.messages or []
+        mm.append({"from": "page", "text": text, "ts": "", "mid": "",
+                   "faq": text, "manual": True})
+        conv.messages = mm
+        conv.save(update_fields=["messages", "updated_at"])
+    except Exception:
+        pass
+    return JsonResponse({"status": "ok"})
 
 
 @login_required(login_url="/login/")

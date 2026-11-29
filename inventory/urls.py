@@ -209,6 +209,7 @@ urlpatterns = [
     path("api/debug-conv/", views.api_debug_conv, name="api_debug_conv"),
     path("api/price-agent-on-conv/<int:pk>/", views.api_price_agent_on_conv, name="api_price_agent_on_conv"),
     path("api/ai-fallback-on-conv/<int:pk>/", views.api_ai_fallback_on_conv, name="api_ai_fallback_on_conv"),
+    path("api/send-proposed/<int:pk>/", views.api_send_proposed, name="api_send_proposed"),
     path("testing-production/", views.testing_production_page, name="testing_production_page"),
     path("testing-production/add/", views.product_test_add, name="product_test_add"),
     path("testing-production/<int:pk>/finish/", views.product_test_finish, name="product_test_finish"),

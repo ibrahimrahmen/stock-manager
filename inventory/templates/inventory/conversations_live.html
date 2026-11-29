@@ -68,6 +68,9 @@
   .aibtn{margin-top:6px;width:100%;border:0.5px solid var(--purple);background:var(--purplebg);
     color:var(--purple);border-radius:8px;padding:6px 8px;font-size:11.5px;font-weight:600;cursor:pointer;}
   .aibtn:disabled{opacity:.6;cursor:default;}
+  .sendbtn{margin-top:6px;width:100%;border:0;background:var(--green,#16a34a);
+    color:#fff;border-radius:8px;padding:7px 8px;font-size:12px;font-weight:700;cursor:pointer;}
+  .sendbtn:disabled{opacity:.6;cursor:default;}
   .aibox{margin-top:6px;border:0.5px solid var(--border);border-radius:8px;padding:7px 8px;background:#fff;}
   .aibadge{font-size:10px;font-weight:700;padding:1px 7px;border-radius:999px;}
   .ai-send{background:var(--greenbg);color:var(--green);} .ai-human{background:var(--amberbg);color:var(--amber);}
@@ -124,7 +127,27 @@ function methodLabel(by){ return ({ad:'🔗 lien de la pub',ad_text:'📣 prix �
   fingerprint:'🧬 photo identique au catalogue',vision:'🤖 reconnu par IA (Vision)',
   ask_photo:'🙈 pas sûr → demande une photo',need_analysis:'photo à analyser',
   not_price:'pas une question de prix'}[by])||by||'—'; }
-function analysisHtml(tr){
+// 📤 one-click SEND of the bot's proposition to the customer (manual, confirmed).
+function sendBtn(id, text){
+  if(!text) return '';
+  return '<button class="sendbtn" data-sid="'+id+'" data-txt="'
+    +encodeURIComponent(text)+'">📤 Envoyer au client</button>';
+}
+wall.addEventListener('click', async (e)=>{
+  const btn=e.target.closest('.sendbtn'); if(!btn) return;
+  const id=btn.dataset.sid; const txt=decodeURIComponent(btn.dataset.txt||'');
+  if(!txt) return;
+  if(!confirm('Envoyer ce message au client ?\n\n'+txt)) return;
+  btn.disabled=true; btn.textContent='⏳ envoi…';
+  try{
+    const r=await fetch('/api/send-proposed/'+id+'/',{method:'POST',credentials:'include',
+      headers:{'Content-Type':'application/json'},body:JSON.stringify({text:txt})});
+    const j=await r.json();
+    if(j.status==='ok'){ btn.outerHTML='<div class="sg s-done">✅ envoyé au client</div>'; }
+    else { btn.textContent='❌ '+(j.message||'erreur'); btn.disabled=false; }
+  }catch(err){ btn.textContent='❌ erreur réseau'; btn.disabled=false; }
+});
+function analysisHtml(tr, id){
   let h='<div class="anbox">';
   (tr.steps||[]).forEach(s=>{
     if(s.tier===0) return;
@@ -135,7 +158,9 @@ function analysisHtml(tr){
   const ok = ['ad','ad_text','fingerprint','vision'].includes(tr.resolved_by);
   h+='<div class="anreply '+(ok?'ok':'ask')+'">'+(ok?'✅ ':'📷 ')+esc(tr.reply)+'</div>';
   h+='<div class="anmeta">Méthode : <b>'+esc(methodLabel(tr.resolved_by))
-     +'</b> · coût : '+esc(tr.cost_est||'0')+' · rien envoyé</div></div>';
+     +'</b> · coût : '+esc(tr.cost_est||'0')+' · rien envoyé</div>';
+  if(ok && id) h+=sendBtn(id, tr.reply);
+  h+='</div>';
   return h;
 }
 wall.addEventListener('click', async (e)=>{
@@ -145,7 +170,7 @@ wall.addEventListener('click', async (e)=>{
   try{
     const r=await fetch('/api/price-agent-on-conv/'+id+'/',{credentials:'include'});
     const j=await r.json();
-    if(j.status==='ok'){ analyzed[id]=j.trace; btn.outerHTML=analysisHtml(j.trace); }
+    if(j.status==='ok'){ analyzed[id]=j.trace; btn.outerHTML=analysisHtml(j.trace, id); }
     else { btn.textContent='❌ '+(j.message||'erreur'); btn.disabled=false; }
   }catch(err){ btn.textContent='❌ erreur réseau'; btn.disabled=false; }
 });
@@ -160,6 +185,7 @@ function aiHtml(res){
   if(res.summary) h+='<div class="aisum">'+esc(res.summary)+'</div>';
   if(res.reply) h+='<div class="airep">'+esc(res.reply)+'</div>';
   if(res.model) h+='<div class="aisum" style="margin-top:4px;opacity:.75;">🧩 '+esc(res.model)+'</div>';
+  if(res.reply && res._id) h+=sendBtn(res._id, res.reply);
   h+='</div>';
   return h;
 }
@@ -170,7 +196,7 @@ wall.addEventListener('click', async (e)=>{
   try{
     const r=await fetch('/api/ai-fallback-on-conv/'+id+'/',{credentials:'include'});
     const j=await r.json();
-    if(j.status==='ok'){ aiAnswers[id]=j.ai; btn.outerHTML=aiHtml(j.ai); }
+    if(j.status==='ok'){ j.ai._id=id; aiAnswers[id]=j.ai; btn.outerHTML=aiHtml(j.ai); }
     else { btn.textContent='❌ '+(j.message||'erreur'); btn.disabled=false; }
   }catch(err){ btn.textContent='❌ erreur réseau'; btn.disabled=false; }
 });
@@ -183,15 +209,17 @@ function footer(r){
   // replied (we spoke last), the ball is in the customer's court — don't keep
   // proposing a price/answer.
   if(!r.waiting) return '<div class="sg s-done">✅ répondu — en attente du client</div>';
-  if(r.intent==='faq' && r.faq_reply) return '<div class="sg s-ok">🤖 '+esc(r.faq_reply)+'</div>';
-  if(r.intent==='delivery' && r.delivery_reply) return '<div class="sg s-ok">🤖 '+esc(r.delivery_reply)+'</div>';
+  if(r.intent==='faq' && r.faq_reply) return '<div class="sg s-ok">🤖 '+esc(r.faq_reply)+'</div>'+sendBtn(r.id,r.faq_reply);
+  if(r.intent==='delivery' && r.delivery_reply) return '<div class="sg s-ok">🤖 '+esc(r.delivery_reply)+'</div>'+sendBtn(r.id,r.delivery_reply);
   if(r.intent==='order'){
     if(r.order_done) return '<div class="sg s-done">✅ commande complète (numéro + adresse + taille) — rien à envoyer</div>';
-    if(r.order_reply) return '<div class="sg s-ok">🤖 '+esc(r.order_reply)+'</div>';
+    if(r.order_reply) return '<div class="sg s-ok">🤖 '+esc(r.order_reply)+'</div>'+sendBtn(r.id,r.order_reply);
   }
   if((r.intent==='price'||r.intent==='availability') && r.is_price_q){
+    const realAns=['ad','ad_text','fingerprint','vision'].includes(r.suggest_by);
     let h='<div class="sg '+suggClass(r.suggest_by)+'">🤖 '+esc(r.suggest)+'</div>';
-    if(analyzed[r.id]) h+=analysisHtml(analyzed[r.id]);
+    if(realAns) h+=sendBtn(r.id,r.suggest);
+    if(analyzed[r.id]) h+=analysisHtml(analyzed[r.id], r.id);
     else h+='<button class="anbtn" data-id="'+r.id+'">🔍 Analyser (photo + IA) — rien n\'est envoyé</button>';
     return h;
   }
