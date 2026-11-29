@@ -8053,7 +8053,10 @@ _DELIVERY_TIMING_KWS = ("wa9tech", "waktech", "w9tech", "wa2tech", "touselni",
                         "9adeh men", "9added men", "9adech youm", "9adeh youm",
                         "9addech men", "yo93od", "yo9od", "yoq3od", "9adeh yo93od",
                         "combien de temps", "combien de jours", "delai", "délai",
-                        "dele7", "suivi", "tracking")
+                        "dele7", "suivi", "tracking",
+                        # Arabic script: when does it arrive / delivery time.
+                        "وقتاش", "وقتاه", "امتى", "متى", "توصل", "توصلني",
+                        "التوصيل", "وقتاش تجي", "وقتاش توصل", "قداش من وقت")
 _INTENT_PRODUCT = ("model", "modèle", "modele", "jdod", "jdoud", "jdid", "nouveau",
                    "nouveaux", "3andkom", "3andkoum", "andkom", "catalogue",
                    "collection", "chnowa 3andkom", "gilet", "vest", "survet",
