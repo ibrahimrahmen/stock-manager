@@ -1688,6 +1688,13 @@ MESSENGER_FAQ_REPLIES = [
       "photo reelle", "photo real", "real photo", "photo reel",
       "photo réel", "photo haqiqiya", "taswira reel", "tab3ethli photo",
       "tab3athli photo", "ab3athli photo", "sourti", "swira real",
+      # More Tunisian spellings of "send me a REAL photo/video of the item".
+      "tab3ali", "tab3alli", "tab3ali photo", "tab3alli photo", "t3abali photo",
+      "ab3atli photo", "ab3athli taswira", "ab3atli taswira", "b3athli photo",
+      "b3atli photo", "photo riell", "photo riel", "taswira riell", "riell",
+      "photo haqi9i", "photo haqi9iya", "vrai photo", "photo vrai",
+      "video riell", "video riel", "vd riell", "vd riel", "vrai video",
+      "tnajem tab3ali", "tnajim tab3ali", "najmou tab3ali", "tab3ali video",
       "nchouf el produit", "nchouf el mntej", "nchuf quality",
       "nchouf quality", "vd réel", "video réelle", "video reelle",
       "réel", "reel produit", "reel lel produit",
@@ -1747,6 +1754,33 @@ def _has_price_kw(low):
     if any(k in low for k in _PRICE_QUESTION_KWS):
         return True
     return bool(_PRICE_WORD_RE.search(low))
+
+
+def _delayed_autoreply(conv_id, page_id, sender_id, text, platform=""):
+    """Send a bot auto-reply after MESSENGER_AUTOREPLY_DELAY seconds, in a daemon
+    thread, so replies feel human-paced (not instant) and a teammate has a moment
+    to step in. If a MANUAL (human) reply lands during the wait, the bot stays
+    quiet so it never double-texts over the team. The caller has already appended
+    the optimistic 'faq' record, so we stop scanning once we reach it."""
+    import threading
+    import time as _t
+
+    def _worker():
+        try:
+            _t.sleep(MESSENGER_AUTOREPLY_DELAY)
+            from .models import MessengerConversation as _MC
+            _c = _MC.objects.filter(pk=conv_id).first()
+            if _c:
+                for _m in reversed(_c.messages or []):
+                    if _m.get("from") == "page" and _m.get("manual"):
+                        return  # a human replied during the wait -> stay silent
+                    if _m.get("faq") == text:
+                        break   # reached our own queued reply -> safe to send
+            _messenger_send_text(page_id, sender_id, text, platform)
+        except Exception:
+            pass
+
+    threading.Thread(target=_worker, daemon=True).start()
 
 
 def _faq_answer(text, conv=None):
@@ -22779,14 +22813,17 @@ def api_messenger_webhook(request):
                         if _ans:
                             _already = any(m.get("faq") == _ans
                                            for m in (conv.messages or []))
-                            if not _already and _messenger_send_text(
-                                    page_id, sender_id, _ans, platform):
+                            if not _already:
+                                # Record it now (dedup + wall display), then send
+                                # after a human-like ~10s delay in the background.
                                 _faq_fired = True
                                 _mm = conv.messages or []
                                 _mm.append({"from": "page", "text": _ans,
                                             "ts": "", "mid": "", "faq": _ans})
                                 conv.messages = _mm
                                 conv.save(update_fields=["messages", "updated_at"])
+                                _delayed_autoreply(conv.id, page_id, sender_id,
+                                                   _ans, platform)
                 except Exception:
                     pass
 
