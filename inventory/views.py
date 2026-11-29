@@ -5053,6 +5053,14 @@ def _claude_generate(prompt, max_tokens=1024, temperature=0.0, cached_prefix=Non
     model = (model
              or _cfg("ANTHROPIC_MODEL", "")
              or os.environ.get("ANTHROPIC_MODEL", "claude-haiku-4-5-20251001")).strip()
+    # The newest Claude models (5.x and 4.6/4.7/4.8) REJECT an explicit
+    # temperature ("temperature is deprecated for this model"), so omit it for
+    # them. Older models (e.g. haiku-4-5) keep it.
+    _ml = (model or "").lower()
+    if any(_s in _ml for _s in ("opus-5", "sonnet-5", "haiku-5", "fable-5",
+                                "opus-4-6", "opus-4-7", "opus-4-8",
+                                "sonnet-4-6", "haiku-4-6")):
+        temperature = None
     # Build the message content. If images are supplied (Claude Vision), send
     # them as image blocks BEFORE the text so the model sees them in context.
     # Meta CDN URLs (fbcdn.net) are blocked for Claude by robots.txt, so we
@@ -5186,6 +5194,13 @@ def _claude_generate(prompt, max_tokens=1024, temperature=0.0, cached_prefix=Non
                     es = es + " | " + e.read().decode("utf-8", "replace")[:300]
             except Exception:
                 pass
+            # The model rejected an explicit temperature — drop it and retry,
+            # so any current/future model that deprecates it still works.
+            if ("temperature" in es.lower() and "temperature" in body
+                    and retry < 2):
+                body.pop("temperature", None)
+                data = _json.dumps(body).encode("utf-8")
+                continue
             if errbox is not None:
                 errbox.append(es[:400])
             # 429 = rate limit: don't retry (pins the worker); fall back.
