@@ -8161,8 +8161,28 @@ def api_conversations_live(request):
             "order_done": order_done,
             "delivery_reply": delivery_reply,
         })
+    # Decider score + each shown card's last verdict, so ratings persist across
+    # the wall's auto-refresh.
+    _score = {"ok": 0, "bad": 0, "pct": 0}
+    try:
+        from .models import DeciderFeedback as _DF
+        _ok = _DF.objects.filter(verdict="ok").count()
+        _bad = _DF.objects.filter(verdict="bad").count()
+        _tot = _ok + _bad
+        _score = {"ok": _ok, "bad": _bad,
+                  "pct": (round(100.0 * _ok / _tot) if _tot else 0)}
+        _ids = [r["id"] for r in rows]
+        _last = {}
+        for _f in (_DF.objects.filter(conv_id__in=_ids)
+                   .order_by("conv_id", "-created_at")):
+            if _f.conv_id not in _last:
+                _last[_f.conv_id] = _f.verdict
+        for r in rows:
+            r["fb"] = _last.get(r["id"], "")
+    except Exception:
+        pass
     return JsonResponse({"status": "ok", "count": len(rows), "rows": rows,
-                         "hours": hours})
+                         "hours": hours, "decider_score": _score})
 
 
 @login_required(login_url="/login/")
@@ -8224,6 +8244,41 @@ def api_send_proposed(request, pk):
     except Exception:
         pass
     return JsonResponse({"status": "ok"})
+
+
+@csrf_exempt
+@login_required(login_url="/login/")
+def api_decider_feedback(request, pk):
+    """Operator rates one decider decision (✅ correct / ❌ faux) on the wall.
+    Records a DeciderFeedback row and returns the running score. Superuser."""
+    if not request.user.is_superuser:
+        return JsonResponse({"status": "error", "message": "Accès refusé."}, status=403)
+    if request.method != "POST":
+        return JsonResponse({"status": "error", "message": "POST requis."}, status=405)
+    import json as _json
+    try:
+        _b = _json.loads((request.body or b"").decode("utf-8") or "{}")
+    except Exception:
+        _b = {}
+    verdict = (_b.get("verdict") or "").strip()
+    if verdict not in ("ok", "bad"):
+        return JsonResponse({"status": "error", "message": "Verdict invalide."}, status=400)
+    from .models import MessengerConversation, DeciderFeedback
+    conv = MessengerConversation.objects.filter(pk=pk).first()
+    DeciderFeedback.objects.create(
+        conv_id=pk,
+        sender_name=((getattr(conv, "sender_name", "") or "")[:120] if conv else ""),
+        intent=(_b.get("intent") or "")[:40],
+        suggestion=(_b.get("suggest") or "")[:2000],
+        verdict=verdict,
+        note=(_b.get("note") or "")[:300],
+        by_user=(getattr(request.user, "username", "") or "")[:120],
+    )
+    ok = DeciderFeedback.objects.filter(verdict="ok").count()
+    bad = DeciderFeedback.objects.filter(verdict="bad").count()
+    tot = ok + bad
+    return JsonResponse({"status": "ok", "ok": ok, "bad": bad,
+                         "pct": (round(100.0 * ok / tot) if tot else 0)})
 
 
 @login_required(login_url="/login/")

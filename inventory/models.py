@@ -2270,3 +2270,28 @@ class AIConversation(models.Model):
 
     def __str__(self):
         return f"{self.employee.name} — {len(self.messages)} messages"
+
+
+class DeciderFeedback(models.Model):
+    """Operator rating of ONE decider decision on the live wall: was the chosen
+    intent + suggested reply correct? Builds a running accuracy score and a
+    labelled set of the decider's mistakes to learn from. One row per click
+    (latest per conversation wins when scoring)."""
+    OK = "ok"
+    BAD = "bad"
+    VERDICTS = [(OK, "Correct"), (BAD, "Faux")]
+    conv_id     = models.BigIntegerField(db_index=True)
+    sender_name = models.CharField(max_length=120, blank=True)
+    intent      = models.CharField(max_length=40, blank=True)
+    suggestion  = models.TextField(blank=True)
+    verdict     = models.CharField(max_length=8, choices=VERDICTS)
+    note        = models.CharField(max_length=300, blank=True)
+    by_user     = models.CharField(max_length=120, blank=True)
+    created_at  = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        indexes = [models.Index(fields=["conv_id", "-created_at"])]
+
+    def __str__(self):
+        return f"{self.sender_name or self.conv_id}: {self.intent} → {self.verdict}"

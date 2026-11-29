@@ -71,6 +71,15 @@
   .sendbtn{margin-top:6px;width:100%;border:0;background:var(--green,#16a34a);
     color:#fff;border-radius:8px;padding:7px 8px;font-size:12px;font-weight:700;cursor:pointer;}
   .sendbtn:disabled{opacity:.6;cursor:default;}
+  .score{font-size:12px;font-weight:700;color:var(--ink);background:var(--graybg);
+    border:0.5px solid var(--border);border-radius:999px;padding:2px 9px;margin-left:4px;}
+  .fbbar{display:flex;align-items:center;gap:6px;margin-top:6px;padding-top:6px;
+    border-top:0.5px dashed var(--border);}
+  .fbnote{font-size:10.5px;color:var(--muted);margin-right:auto;}
+  .fbbtn{border:0.5px solid var(--border);background:#fff;border-radius:7px;
+    padding:3px 9px;font-size:13px;cursor:pointer;line-height:1;}
+  .fbbtn.fb-ok.on{background:var(--greenbg);border-color:var(--green);}
+  .fbbtn.fb-bad.on{background:var(--redbg,#fde8e8);border-color:var(--red,#dc2626);}
   .aibox{margin-top:6px;border:0.5px solid var(--border);border-radius:8px;padding:7px 8px;background:#fff;}
   .aibadge{font-size:10px;font-weight:700;padding:1px 7px;border-radius:999px;}
   .ai-send{background:var(--greenbg);color:var(--green);} .ai-human{background:var(--amberbg);color:var(--amber);}
@@ -91,6 +100,7 @@
   <div class="top">
     <h1>💬 Conversations</h1>
     <span class="count" id="count">…</span>
+    <span class="score" id="score" title="Note du décideur (✅ corrects / total)">🧭 —</span>
     <div class="bar">
       <label class="toggle"><input type="checkbox" id="showall"> Tout afficher</label>
       <label class="toggle"><input type="checkbox" id="auto" checked> live</label>
@@ -232,6 +242,39 @@ function footer(r){
   }
   return h;
 }
+// ✅ / ❌ rating of the decider's decision on this card -> builds a score.
+function fbBar(r){
+  const cur=r.fb||'';
+  const sug=r.suggest||r.faq_reply||r.order_reply||r.delivery_reply||'';
+  const mk=(v,lbl,cls)=>'<button class="fbbtn '+cls+(cur===v?' on':'')
+    +'" data-fb="'+v+'" data-fid="'+r.id+'" data-fint="'+esc(r.intent||'')
+    +'" data-fsug="'+encodeURIComponent(sug)+'">'+lbl+'</button>';
+  const note=cur?(cur==='ok'?'✅ noté correct':'❌ noté faux'):'le décideur a-t-il raison ?';
+  return '<div class="fbbar"><span class="fbnote">'+note+'</span>'
+    +mk('ok','✅','fb-ok')+mk('bad','❌','fb-bad')+'</div>';
+}
+wall.addEventListener('click', async (e)=>{
+  const b=e.target.closest('.fbbtn'); if(!b) return;
+  const id=b.dataset.fid, v=b.dataset.fb;
+  try{
+    const r=await fetch('/api/decider-feedback/'+id+'/',{method:'POST',credentials:'include',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({verdict:v,intent:b.dataset.fint||'',
+        suggest:decodeURIComponent(b.dataset.fsug||'')})});
+    const j=await r.json();
+    if(j.status==='ok'){
+      const bar=b.closest('.fbbar');
+      if(bar){ bar.querySelectorAll('.fbbtn').forEach(x=>x.classList.toggle('on',x.dataset.fb===v));
+        const n=bar.querySelector('.fbnote'); if(n) n.textContent=(v==='ok'?'✅ noté correct':'❌ noté faux'); }
+      setScore(j);
+    }
+  }catch(err){}
+});
+function setScore(s){
+  const el=document.getElementById('score'); if(!el||!s) return;
+  const tot=(s.ok||0)+(s.bad||0);
+  el.textContent=tot?('🧭 '+s.pct+'%  ('+s.ok+'✅ / '+s.bad+'❌)'):'🧭 —';
+}
 function card(r){
   const pb=r.platform==='instagram'?'<span class="badge b-ig">IG</span>':'<span class="badge b-ms">Msg</span>';
   const ib=r.intent_label?('<span class="ib i-'+esc(r.intent)+'">'+esc(r.intent_label)+'</span>'):'';
@@ -240,7 +283,7 @@ function card(r){
     +'<div class="cvh">'+d+'<span class="nm">'+esc(r.name)+'</span>'+pb+ib+'<span class="mins">'+ago(r.mins_ago)+'</span></div>'
     +(r.ad?('<div class="ad">📣 '+esc(r.ad)+'</div>'):'')
     +'<div class="cvm" data-id="'+r.id+'">'+bubbles(r.msgs)+'</div>'
-    +'<div class="cvf">'+footer(r)+'</div></div>';
+    +'<div class="cvf">'+footer(r)+'</div>'+fbBar(r)+'</div>';
 }
 
 async function load(){
@@ -250,6 +293,7 @@ async function load(){
     const j=await r.json(); if(j.status!=='ok') return;
     document.getElementById('count').textContent=j.count+(document.getElementById('showall').checked?' au total':' en attente');
     document.getElementById('updated').textContent='maj '+new Date().toLocaleTimeString('fr-FR');
+    setScore(j.decider_score);
     // remember scroll positions of open threads
     const pos={};
     document.querySelectorAll('.cvm').forEach(el=>{
