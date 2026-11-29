@@ -608,7 +608,14 @@ def _price_agent_trace(conv, page, allow_vision=True, allow_photo_tiers=True,
                 s2["offer"] = _fo.name
         if not offer:
             s2["found"] = False
-            s2["why"] = "aucune photo catalogue identique"
+            if _fp and _fp.get("name") and _fp.get("distance") is not None:
+                # A near match exists but is just over the strict threshold — show
+                # how far, so we know if it's a threshold issue vs a missing bank.
+                s2["why"] = ("plus proche: %s (distance %s bits, seuil ≤ 5) — "
+                             "trop loin pour être sûr" % (_fp["name"], _fp["distance"]))
+            else:
+                s2["why"] = ("banque d'empreintes vide/non reconstruite, ou photo "
+                             "illisible")
         trace["steps"].append(s2)
 
         # TIER 3 — PHOTO AI ANALYSIS (Vision, paid). The AI ALWAYS looks at the
