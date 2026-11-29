@@ -23279,8 +23279,11 @@ def api_messenger_webhook(request):
                 # Order / product / everything else stays paused for now.
                 _faq_fired = False
                 try:
+                    # Fire on text OR on a PHOTO (a photo with no caption is still
+                    # a price/product inquiry — e.g. Wassim sent a product photo
+                    # and only got a greeting because this required text).
                     if (not _external_agent and not is_echo and not _reply_dup
-                            and (text or "").strip()):
+                            and ((text or "").strip() or images)):
                         _dint = _classify_intent(conv)[0]
                         _lang = _customer_lang(conv)
                         _ans = ""
@@ -23582,6 +23585,7 @@ def api_messenger_webhook(request):
                         and not _price_q    # Barats price question -> price or silence, never welcome
                         and not _reply_dup  # duplicate webhook delivery -> don't re-greet
                         and (text or "").strip()
+                        and not images      # a photo is an inquiry -> the price agent handles it, don't greet
                         and not has_phone_now
                         and not conv.auto_replied
                         and not _already_greeted_here
