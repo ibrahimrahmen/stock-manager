@@ -213,7 +213,7 @@ def _looks_like_incomplete_phone(text):
 
 # Lines worth quoting back to a customer from an ad: prices, sizes, delivery.
 _AD_KEEP_PATTERNS = [
-    r"\d\s*(?:dt|d\.t|tnd|dinars?|دينار|دت)\b",   # 49 DT / 89DT / 75 dinars
+    r"(?i)\d\s*(?:dt|d\.t|tnd|dinars?|دينار|دت)\b",   # 49 DT / 89DT / 75 dinars (any case)
     r"(?i)\b(prix|price|thaman|سعر)\b",
     r"(?i)\b(size|sizes|taille|tailles|مقاس|مقاسات)\b",
     r"(?i)\b(livraison|delivery|توصيل|tawsil)\b",
@@ -546,122 +546,138 @@ def _price_agent_trace(conv, page, allow_vision=True, allow_photo_tiers=True,
     offer = None
     by = None
 
-    # TIER 1 — AD LINK (free, DB only)
-    s1 = {"tier": 1, "name": "Lien de la pub", "tried": True, "cost": "0"}
-    try:
-        _o, _conf, _note = _resolve_ad_line_offer(conv, page, local_imgs, img_urls)
-    except Exception:
-        _o, _conf, _note = None, False, ""
-    if _o and _conf:
-        offer, by = _o, "ad"
-        s1["found"] = True
-        s1["offer"] = _o.name
-    else:
-        s1["found"] = False
-        s1["why"] = (_note or "pas de nom de pub / pub non liée à un produit")
-    trace["steps"].append(s1)
+    # A SHARED reel/post is special: its image and its CAPTION come bundled
+    # together, so the caption reliably describes exactly what the customer is
+    # pointing at (e.g. zayd shared the Bomber reel whose caption says "119 DT").
+    # That caption is free and trustworthy, so it takes priority over the photo
+    # tiers — never run Vision on a shared reel's video thumbnail.
+    _has_shared_caption = any(
+        (m.get("kind") == "shared_post_caption") and (m.get("text") or "").strip()
+        for m in (getattr(conv, "messages", None) or []))
 
-    # TIER 1b — PRICE FROM THE AD COPY (free; even if the ad isn't linked to an
-    # offer, the price is usually written in the ad text the customer clicked).
-    if not offer:
-        s1b = {"tier": "1b", "name": "Prix dans la pub (texte)",
-               "tried": True, "cost": "0"}
-        _adline = _ad_price_line(conv, allow_fetch=allow_ad_fetch)
-        if _adline:
-            trace["reply"] = _adline
-            trace["resolved_by"] = "ad_text"
-            trace["cost_est"] = "0 DT (gratuit)"
-            s1b["found"] = True
-            s1b["offer"] = _adline
-            trace["steps"].append(s1b)
-            return trace
-        s1b["found"] = False
-        # Say WHY it failed so the operator knows the real blocker.
-        _adtxt = ""
+    # A RAW customer PHOTO (uploaded directly, not a shared post) is the strongest
+    # signal of what they want RIGHT NOW — even if they arrived from a different
+    # ad (came from a Ferrari ad, then sent a photo of another product). So for a
+    # raw photo we identify the PHOTO FIRST (fingerprint = free, then Vision = AI)
+    # and let it decide the product; the ad only answers when there is no usable
+    # photo. The AI always analyzes a raw photo BEFORE anything falls to a human.
+    _photo_first = has_photo and allow_photo_tiers and not _has_shared_caption
+
+    if _photo_first:
+        # TIER 2 — PHOTO FINGERPRINT (free, local dHash)
+        s2 = {"tier": 2, "name": "Empreinte photo", "cost": "0", "tried": True}
         try:
-            _adtxt = _ad_info_for_conv(conv, allow_fetch=allow_ad_fetch) or ""
+            _fp = _fingerprint_match(local_imgs, img_urls)
         except Exception:
-            _adtxt = ""
-        _has_token = bool(_cfg("META_ACCESS_TOKEN", "").strip())
-        _camp = (getattr(conv, "source_campaign_name", "") or "").strip()
-        if _adtxt:
-            try:
-                _pr = _extract_ad_prices(_adtxt)
-            except Exception:
-                _pr = []
-            _snip = " ".join(_adtxt.split())[:400]
-            s1b["why"] = ("pub lue: « %s… » — prix trouvés: %s (0 ou plusieurs = "
-                          "on ne devine pas)" % (_snip, _pr or "aucun"))
-        elif not _has_token:
-            s1b["why"] = "META_ACCESS_TOKEN manquant — impossible de lire la pub"
-        elif not _camp:
-            s1b["why"] = "aucune pub/campagne associée à cette conversation"
-        else:
-            s1b["why"] = ("pub non lisible : pas d'ID + campagne « %s » introuvable "
-                          "dans nos pubs synchronisées (ou compte Meta illisible)"
-                          % _camp[:40])
-        trace["steps"].append(s1b)
-
-    # Dashboard live view: skip the photo tiers (slow / possibly paid) and
-    # surface an on-click "Analyser" instead of auto-spending on Vision.
-    if not offer and not allow_photo_tiers:
-        trace["steps"].append({"tier": 2, "name": "Analyse photo",
-                               "tried": False, "found": False,
-                               "why": ("photo présente — clique « Analyser »"
-                                       if has_photo else "pas de photo du client"),
-                               "cost": "0"})
-
-    # TIER 2 — PHOTO FINGERPRINT (free, local dHash)
-    if not offer and allow_photo_tiers:
-        s2 = {"tier": 2, "name": "Empreinte photo", "cost": "0"}
-        if has_photo:
-            s2["tried"] = True
-            try:
-                _fp = _fingerprint_match(local_imgs, img_urls)
-            except Exception:
-                _fp = {}
-            if _fp and _fp.get("confident") and _fp.get("name"):
-                _fo = (Offer.objects.filter(name__iexact=_fp["name"],
-                                            is_active=True).first()
-                       or Offer.objects.filter(name__iexact=_fp["name"]).first())
-                if _fo:
-                    offer, by = _fo, "fingerprint"
-                    s2["found"] = True
-                    s2["offer"] = _fo.name
-            if not offer:
-                s2["found"] = False
-                s2["why"] = "aucune photo catalogue identique"
-        else:
-            s2["tried"] = False
+            _fp = {}
+        if _fp and _fp.get("confident") and _fp.get("name"):
+            _fo = (Offer.objects.filter(name__iexact=_fp["name"],
+                                        is_active=True).first()
+                   or Offer.objects.filter(name__iexact=_fp["name"]).first())
+            if _fo:
+                offer, by = _fo, "fingerprint"
+                s2["found"] = True
+                s2["offer"] = _fo.name
+        if not offer:
             s2["found"] = False
-            s2["why"] = "pas de photo du client"
+            s2["why"] = "aucune photo catalogue identique"
         trace["steps"].append(s2)
 
-    # TIER 3 — PHOTO AI ANALYSIS (Vision, paid)
-    if not offer and allow_photo_tiers:
-        s3 = {"tier": 3, "name": "Analyse IA de la photo",
-              "cost": "~0,01–0,03 DT (Vision)"}
-        if has_photo and _bot_vision_enabled() and allow_vision:
-            s3["tried"] = True
-            try:
-                _res = _identify_offer_for_conv(conv, page)
-            except Exception:
-                _res = None
-            if _res and _res.get("confident") and _res.get("offer"):
-                offer, by = _res["offer"], "vision"
-                s3["found"] = True
-                s3["offer"] = _res["offer"].name
+        # TIER 3 — PHOTO AI ANALYSIS (Vision, paid). The AI ALWAYS looks at the
+        # photo before we ever hand off to a human.
+        if not offer:
+            s3 = {"tier": 3, "name": "Analyse IA de la photo",
+                  "cost": "~0,01–0,03 DT (Vision)"}
+            if _bot_vision_enabled() and allow_vision:
+                s3["tried"] = True
+                try:
+                    _res = _identify_offer_for_conv(conv, page)
+                except Exception:
+                    _res = None
+                if _res and _res.get("confident") and _res.get("offer"):
+                    offer, by = _res["offer"], "vision"
+                    s3["found"] = True
+                    s3["offer"] = _res["offer"].name
+                else:
+                    s3["found"] = False
+                    s3["why"] = ((_res or {}).get("note")
+                                 or "pas sûr du produit sur la photo")
             else:
+                s3["tried"] = False
                 s3["found"] = False
-                s3["why"] = ((_res or {}).get("note")
-                             or "pas sûr du produit sur la photo")
+                s3["why"] = "photos désactivées (bot_use_vision=0)"
+                s3["cost"] = "0"
+            trace["steps"].append(s3)
+
+    # AD DECIDES — only when a photo did NOT already name the product. When a
+    # photo was sent AND we were allowed to analyze it, we deliberately do NOT
+    # fall back to the ad (the photo may be a different product than the ad) — it
+    # goes to a human instead. The ad path still runs when there's no photo, and
+    # on the wall (photo tiers disabled) to show a suggestion.
+    if not offer and not _photo_first:
+        # TIER 1 — AD LINK (free, DB only)
+        s1 = {"tier": 1, "name": "Lien de la pub", "tried": True, "cost": "0"}
+        try:
+            _o, _conf, _note = _resolve_ad_line_offer(conv, page, local_imgs, img_urls)
+        except Exception:
+            _o, _conf, _note = None, False, ""
+        if _o and _conf:
+            offer, by = _o, "ad"
+            s1["found"] = True
+            s1["offer"] = _o.name
         else:
-            s3["tried"] = False
-            s3["found"] = False
-            s3["why"] = ("photos désactivées (bot_use_vision=0)"
-                         if has_photo else "pas de photo du client")
-            s3["cost"] = "0"
-        trace["steps"].append(s3)
+            s1["found"] = False
+            s1["why"] = (_note or "pas de nom de pub / pub non liée à un produit")
+        trace["steps"].append(s1)
+
+        # TIER 1b — PRICE FROM THE AD COPY (free; even if the ad isn't linked to an
+        # offer, the price is usually written in the ad text the customer clicked).
+        if not offer:
+            s1b = {"tier": "1b", "name": "Prix dans la pub (texte)",
+                   "tried": True, "cost": "0"}
+            _adline = _ad_price_line(conv, allow_fetch=allow_ad_fetch)
+            if _adline:
+                trace["reply"] = _adline
+                trace["resolved_by"] = "ad_text"
+                trace["cost_est"] = "0 DT (gratuit)"
+                s1b["found"] = True
+                s1b["offer"] = _adline
+                trace["steps"].append(s1b)
+                return trace
+            s1b["found"] = False
+            # Say WHY it failed so the operator knows the real blocker.
+            _adtxt = ""
+            try:
+                _adtxt = _ad_info_for_conv(conv, allow_fetch=allow_ad_fetch) or ""
+            except Exception:
+                _adtxt = ""
+            _has_token = bool(_cfg("META_ACCESS_TOKEN", "").strip())
+            _camp = (getattr(conv, "source_campaign_name", "") or "").strip()
+            if _adtxt:
+                try:
+                    _pr = _extract_ad_prices(_adtxt)
+                except Exception:
+                    _pr = []
+                _snip = " ".join(_adtxt.split())[:400]
+                s1b["why"] = ("pub lue: « %s… » — prix trouvés: %s (0 ou plusieurs = "
+                              "on ne devine pas)" % (_snip, _pr or "aucun"))
+            elif not _has_token:
+                s1b["why"] = "META_ACCESS_TOKEN manquant — impossible de lire la pub"
+            elif not _camp:
+                s1b["why"] = "aucune pub/campagne associée à cette conversation"
+            else:
+                s1b["why"] = ("pub non lisible : pas d'ID + campagne « %s » introuvable "
+                              "dans nos pubs synchronisées (ou compte Meta illisible)"
+                              % _camp[:40])
+            trace["steps"].append(s1b)
+
+    # Dashboard live view (photo present, tiers disabled): surface an on-click
+    # "Analyser" instead of auto-spending on Vision.
+    if not offer and not allow_photo_tiers and has_photo:
+        trace["steps"].append({"tier": 2, "name": "Analyse photo",
+                               "tried": False, "found": False,
+                               "why": "photo présente — clique « Analyser »",
+                               "cost": "0"})
 
     # RESOLVE
     if offer:
@@ -686,10 +702,20 @@ def _price_agent_trace(conv, page, allow_vision=True, allow_photo_tiers=True,
         trace["resolved_by"] = "need_analysis"
         trace["cost_est"] = "0 DT (gratuit)"
     if trace["resolved_by"] is None:
-        trace["reply"] = ("Aslema khouya 🤍 ab3athelna taswira mte3 el article "
-                          "eli 7abbito bech na3tiwek el prix bel dhabt.")
-        trace["resolved_by"] = "ask_photo"
-        trace["cost_est"] = ("~0,01–0,03 DT" if has_photo else "0 DT (gratuit)")
+        if has_photo:
+            # The AI already analyzed the photo and could NOT be sure. Never ask
+            # for a photo they just sent, and never guess the ad product — hand
+            # it to a human. (Live stays silent on this; the wall shows it.)
+            trace["reply"] = ("📷 Photo reçue — produit pas identifié avec "
+                              "certitude, à confirmer par un humain.")
+            trace["resolved_by"] = "need_human"
+            trace["cost_est"] = ("~0,01–0,03 DT" if allow_photo_tiers
+                                 else "0 DT (gratuit)")
+        else:
+            trace["reply"] = ("Aslema khouya 🤍 ab3athelna taswira mte3 el article "
+                              "eli 7abbito bech na3tiwek el prix bel dhabt.")
+            trace["resolved_by"] = "ask_photo"
+            trace["cost_est"] = "0 DT (gratuit)"
     return trace
 
 
@@ -22634,18 +22660,24 @@ def api_messenger_webhook(request):
                         elif _dint == "delivery":
                             _ans = _delivery_promise_tn() or ""
                         elif _dint == "price" and _price_only_on:
-                            # PRICE AGENT — tiers 1 & 1b ONLY (free, ad-based):
-                            # the price from the linked ad's offer, or the price
-                            # written in the ad copy. Photo fingerprint + Vision
-                            # stay OFF until verified, so if the ad gives no
-                            # price we stay SILENT (never guess). Barats only.
+                            # PRICE AGENT (Barats only). A customer PHOTO is read
+                            # FIRST (fingerprint = free, then Vision = AI) and
+                            # overrides the ad they came from — because the photo
+                            # is what they're asking about NOW, even if it's a
+                            # different product than the ad. Only with no usable
+                            # photo does the ad (linked offer / ad copy) answer.
+                            # The AI always analyzes the photo before anything
+                            # falls to a human. We send only a CONFIDENT result
+                            # (ad / ad text / fingerprint / Vision); otherwise we
+                            # stay SILENT and a human takes it (never a guess).
                             try:
                                 from .models import SalesPage as _SP
                                 _pg = _SP.objects.filter(pk=_sp_here).first()
                                 _tr = _price_agent_trace(
-                                    conv, _pg, allow_vision=False,
-                                    allow_photo_tiers=False)
-                                if _tr.get("resolved_by") in ("ad", "ad_text"):
+                                    conv, _pg, allow_vision=True,
+                                    allow_photo_tiers=True)
+                                if _tr.get("resolved_by") in (
+                                        "ad", "ad_text", "fingerprint", "vision"):
                                     _ans = _tr.get("reply") or ""
                             except Exception:
                                 _ans = ""
