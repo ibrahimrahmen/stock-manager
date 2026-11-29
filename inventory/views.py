@@ -8077,7 +8077,10 @@ _INTENT_PRODUCT = ("model", "modèle", "modele", "jdod", "jdoud", "jdid", "nouve
                    "srewel", "serwel", "sarwel", "sroula", "short", "pantalon",
                    "pants", "mrewel", "maryoul")
 _INTENT_ORDER = ("taille", "pointure", "adresse", "3inwen", "3enwen", "noumrou",
-                 "numero", "numéro", "commande", "nchri", "n3addi", "naheb n3adi")
+                 "numero", "numéro", "commande", "nchri", "n3addi", "naheb n3adi",
+                 "commende", "commonde", "kommande", "je commande", "3adit",
+                 "3adet", "3adi commande", "n3adi", "na3di", "nehb n3adi",
+                 "nheb n3adi", "nheb ncommandi", "commandi", "commender")
 _INTENT_GREET = ("slm", "salam", "aslema", "asslema", "3aslema", "3asslema",
                  "bonjour", "bjr", "bnj", "sbah", "sbh", "cc", "coucou", "salut",
                  "slem", "selem", "sbhkom")
