@@ -2872,11 +2872,28 @@ def _resolve_ad_line_offer(conv, page, local_images, url_images):
                 "primefit", "publicite", "publicité", "publication", "nouvelle",
                 "prix", "pull", "ensemble", "tenue", "pack", "group", "groupe",
                 "image", "ventes", "vente", "collection", "sportswear", "story",
-                "reel", "post", "promo", "offre"}
+                "reel", "post", "promo", "offre", "test", "copie", "copy",
+                "prospect", "multi", "video", "converty"}
     words = [w for w in _re.split(r"[^a-z0-9]+", camp)
              if len(w) >= 4 and w not in _generic]
     if not words:
         return (None, False, "")
+    # Material / colour / feature words are shared by MANY different products, so
+    # matching on one of them alone ("laine", "double", "noir", "zippé") is NOT
+    # enough to know which product the ad sells — "pull laine zippé" is not the
+    # same product as "POLO TRICOTAGE LAINE" just because both contain "laine". A
+    # confident match needs at least one DISTINCTIVE (non-material) shared word.
+    _WEAK = {"laine", "tricotage", "tricot", "coton", "cotton", "velour",
+             "velours", "velvet", "cuir", "jean", "jeans", "denim", "lin",
+             "linen", "polaire", "sherpa", "zippe", "zippee", "zip", "zippé",
+             "noir", "noire", "blanc", "blanche", "rouge", "bleu", "bleue",
+             "vert", "verte", "gris", "grise", "beige", "kaki", "marron",
+             "rose", "jaune", "orange", "camel", "double", "face", "hiver",
+             "winter", "summer", "chic", "simple", "sport", "classic",
+             "classique", "intemporel", "streetwear", "elegance", "premium"}
+    def _distinct_hits(o):
+        nm = (o.name or "").lower()
+        return [w for w in words if w in nm and w not in _WEAK]
     # The AD defines the line, so search ALL active offers by the line word — an
     # ensemble variant may not be attached to this page even though the ad sells
     # it (e.g. Ensemble Vintage runs on a Next Generation ad but is only page-
@@ -2889,6 +2906,13 @@ def _resolve_ad_line_offer(conv, page, local_images, url_images):
                    if page and o.sales_pages.filter(pk=page.pk).exists()}
     # Page-assigned offers first, so [0] prefers them within pull / ensemble.
     cands = sorted(all_line, key=lambda o: 0 if o.id in _onpage_ids else 1)
+    # If NOT ONE candidate shares a distinctive word with the ad, we're matching
+    # only on generic material/colour filler -> too weak to quote a price. Don't
+    # guess (e.g. "pull laine zippé" must NOT resolve to "POLO TRICOTAGE LAINE");
+    # let the ad-copy tier read the real price instead.
+    if not any(_distinct_hits(o) for o in cands):
+        return (None, False,
+                "lien faible (mot générique comme « laine ») — on lit la pub")
     if len(cands) == 1:
         return (cands[0], True, "")
 
@@ -2903,7 +2927,8 @@ def _resolve_ad_line_offer(conv, page, local_images, url_images):
         return sum(1 for w in words if w in nm)
     _ranked = sorted(cands, key=_overlap, reverse=True)
     if (len(_ranked) >= 2 and _overlap(_ranked[0]) >= 2
-            and _overlap(_ranked[0]) > _overlap(_ranked[1])):
+            and _overlap(_ranked[0]) > _overlap(_ranked[1])
+            and _distinct_hits(_ranked[0])):
         return (_ranked[0], True, "meilleur match du nom de la pub")
 
     # TIE-BREAK with the CUSTOMER'S OWN words. Two look-alike lines can tie on the
@@ -2916,7 +2941,7 @@ def _resolve_ad_line_offer(conv, page, local_images, url_images):
         _utext0 = " ".join(m.get("text", "") for m in (conv.messages or [])
                            if m.get("from") == "user").lower()
         _cwords = [w for w in _re.split(r"[^a-z0-9]+", _utext0)
-                   if len(w) >= 4 and w not in _generic]
+                   if len(w) >= 4 and w not in _generic and w not in _WEAK]
         if _cwords:
             _hits = [o for o in cands
                      if any(cw in (o.name or "").lower() for cw in _cwords)]
