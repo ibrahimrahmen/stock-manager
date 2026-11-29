@@ -80,6 +80,15 @@
     padding:3px 9px;font-size:13px;cursor:pointer;line-height:1;}
   .fbbtn.fb-ok.on{background:var(--greenbg);border-color:var(--green);}
   .fbbtn.fb-bad.on{background:var(--redbg,#fde8e8);border-color:var(--red,#dc2626);}
+  .carPrev{display:flex;gap:6px;overflow-x:auto;margin-top:6px;padding-bottom:2px;}
+  .carCard{flex:0 0 92px;border:0.5px solid var(--border);border-radius:8px;overflow:hidden;background:#fff;}
+  .carCard img{width:92px;height:92px;object-fit:cover;display:block;}
+  .carN{font-size:10px;font-weight:600;padding:3px 4px 0;line-height:1.2;color:var(--ink);
+    white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+  .carP{font-size:10px;font-weight:700;padding:0 4px 4px;color:var(--green,#16a34a);}
+  .sendcar{margin-top:6px;width:100%;border:0;background:var(--green,#16a34a);color:#fff;
+    border-radius:8px;padding:7px 8px;font-size:12px;font-weight:700;cursor:pointer;}
+  .sendcar:disabled{opacity:.6;cursor:default;}
   .aibox{margin-top:6px;border:0.5px solid var(--border);border-radius:8px;padding:7px 8px;background:#fff;}
   .aibadge{font-size:10px;font-weight:700;padding:1px 7px;border-radius:999px;}
   .ai-send{background:var(--greenbg);color:var(--green);} .ai-human{background:var(--amberbg);color:var(--amber);}
@@ -215,11 +224,36 @@ const ACTION={price:'🏷️ agent prix',availability:'📦 agent dispo',
   exchange:'🔁 agent échange (bientôt)',delivery:'🚚 réponse délai',
   order:'📝 capture commande',product:'🖼️ carrousel produits (bientôt)',
   faq:'🤖 agent FAQ',greeting:'👋 accueil',other:'💬 un humain'};
+// Product carousel proposal (image + name + price), sent on 📤.
+function carouselHtml(r){
+  let h='<div class="sg s-ok">🖼️ Carrousel produit : '+r.carousel.length+' article(s)</div>';
+  h+='<div class="carPrev">'+r.carousel.slice(0,8).map(c=>
+    '<div class="carCard">'+(c.image_url?('<img src="'+esc(c.image_url)+'" loading="lazy">'):'')
+    +'<div class="carN">'+esc(c.title||'')+'</div><div class="carP">'+esc(c.subtitle||'')+'</div></div>'
+  ).join('')+'</div>';
+  h+='<button class="sendcar" data-cid="'+r.id+'">📤 Envoyer le carrousel au client</button>';
+  return h;
+}
+wall.addEventListener('click', async (e)=>{
+  const b=e.target.closest('.sendcar'); if(!b) return;
+  const id=b.dataset.cid;
+  if(!confirm('Envoyer le carrousel produit au client ?')) return;
+  b.disabled=true; b.textContent='⏳ envoi…';
+  try{
+    const r=await fetch('/api/send-carousel/'+id+'/',{method:'POST',credentials:'include',
+      headers:{'Content-Type':'application/json'},body:'{}'});
+    const j=await r.json();
+    if(j.status==='ok'){ b.outerHTML='<div class="sg s-done">✅ carrousel envoyé ('+j.count+')</div>'; }
+    else { b.textContent='❌ '+(j.message||'erreur'); b.disabled=false; }
+  }catch(err){ b.textContent='❌ erreur réseau'; b.disabled=false; }
+});
 function footer(r){
   // The agent only suggests when the CUSTOMER is waiting on us. If we already
   // replied (we spoke last), the ball is in the customer's court — don't keep
   // proposing a price/answer.
   if(!r.waiting) return '<div class="sg s-done">✅ répondu — en attente du client</div>';
+  // Browse request -> propose the product carousel (image + name + price).
+  if(r.carousel && r.carousel.length) return carouselHtml(r);
   if(r.intent==='faq' && r.faq_reply) return '<div class="sg s-ok">🤖 '+esc(r.faq_reply)+'</div>'+sendBtn(r.id,r.faq_reply);
   if(r.intent==='delivery' && r.delivery_reply) return '<div class="sg s-ok">🤖 '+esc(r.delivery_reply)+'</div>'+sendBtn(r.id,r.delivery_reply);
   if(r.intent==='order'){
@@ -319,7 +353,8 @@ async function load(){
     // ONCE (cached in aiAnswers, so refreshes don't re-spend). Still propose-only.
     j.rows.forEach(r=>{
       if(r.waiting && ['other','exchange','product'].includes(r.intent)
-         && !aiAnswers[r.id] && !aiFired[r.id]){
+         && !aiAnswers[r.id] && !aiFired[r.id]
+         && !(r.carousel && r.carousel.length)){
         aiFired[r.id]=1;
         const b=wall.querySelector('.aibtn[data-aid="'+r.id+'"]');
         if(b) b.click();

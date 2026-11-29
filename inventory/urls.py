@@ -212,6 +212,7 @@ urlpatterns = [
     path("api/send-proposed/<int:pk>/", views.api_send_proposed, name="api_send_proposed"),
     path("api/decider-feedback/<int:pk>/", views.api_decider_feedback, name="api_decider_feedback"),
     path("api/reel-book-backfill/", views.api_reel_book_backfill, name="api_reel_book_backfill"),
+    path("api/send-carousel/<int:pk>/", views.api_send_carousel, name="api_send_carousel"),
     path("testing-production/", views.testing_production_page, name="testing_production_page"),
     path("testing-production/add/", views.product_test_add, name="product_test_add"),
     path("testing-production/<int:pk>/finish/", views.product_test_finish, name="product_test_finish"),

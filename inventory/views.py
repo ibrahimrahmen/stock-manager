@@ -8453,6 +8453,22 @@ def api_conversations_live(request):
                 delivery_reply = _delivery_promise_tn(lang=_customer_lang(c))
             except Exception:
                 delivery_reply = ""
+        # Product carousel (propose-only): when the customer wants to browse
+        # ("warini el pulls", "chnowa 3andkom"), build cards (image+name+price).
+        # Cheap — _build_category_carousel returns None early with no browse word.
+        carousel = []
+        if waiting and intk in ("product", "availability", "other", "greeting"):
+            _ctc = ""
+            for _mm in reversed(c.messages or []):
+                if _mm.get("from") == "user" and (_mm.get("text") or "").strip():
+                    _ctc = _mm["text"]
+                    break
+            try:
+                _spc = MESSENGER_PAGE_TO_SALESPAGE.get(
+                    str(c.page_id or ""), MESSENGER_DEFAULT_SALESPAGE)
+                carousel = _build_category_carousel(_ctc, _spc) or []
+            except Exception:
+                carousel = []
         try:
             tr = _price_agent_trace(c, page, allow_vision=False,
                                     allow_photo_tiers=False, allow_ad_fetch=False)
@@ -8482,6 +8498,7 @@ def api_conversations_live(request):
             "order_reply": order_reply,
             "order_done": order_done,
             "delivery_reply": delivery_reply,
+            "carousel": carousel,
         })
     # Decider score + each shown card's last verdict, so ratings persist across
     # the wall's auto-refresh.
@@ -8601,6 +8618,52 @@ def api_decider_feedback(request, pk):
     tot = ok + bad
     return JsonResponse({"status": "ok", "ok": ok, "bad": bad,
                          "pct": (round(100.0 * ok / tot) if tot else 0)})
+
+
+@csrf_exempt
+@login_required(login_url="/login/")
+def api_send_carousel(request, pk):
+    """Send the proposed PRODUCT CAROUSEL to the customer (operator clicks 📤 on
+    the wall). Rebuilds the cards from the customer's last browse message so it
+    matches the preview. Superuser, manual."""
+    if not request.user.is_superuser:
+        return JsonResponse({"status": "error", "message": "Accès refusé."}, status=403)
+    if request.method != "POST":
+        return JsonResponse({"status": "error", "message": "POST requis."}, status=405)
+    from .models import MessengerConversation
+    conv = MessengerConversation.objects.filter(pk=pk).first()
+    if not conv:
+        return JsonResponse({"status": "error", "message": "Conversation introuvable."}, status=404)
+    _ct = ""
+    for m in reversed(conv.messages or []):
+        if m.get("from") == "user" and (m.get("text") or "").strip():
+            _ct = m["text"]
+            break
+    _spc = MESSENGER_PAGE_TO_SALESPAGE.get(str(conv.page_id or ""),
+                                           MESSENGER_DEFAULT_SALESPAGE)
+    try:
+        cards = _build_category_carousel(_ct, _spc) or []
+    except Exception:
+        cards = []
+    if not cards:
+        return JsonResponse({"status": "error",
+                             "message": "Aucun produit à afficher."}, status=400)
+    try:
+        ok = _messenger_send_carousel(conv.page_id, conv.sender_id, cards,
+                                      conv.platform or "messenger")
+    except Exception as e:
+        return JsonResponse({"status": "error", "message": str(e)[:200]}, status=500)
+    if not ok:
+        return JsonResponse({"status": "error", "message": "Échec d'envoi (Meta)."}, status=502)
+    try:
+        mm = conv.messages or []
+        mm.append({"from": "page", "text": "[carrousel : %d produits]" % len(cards),
+                   "ts": "", "mid": "", "carousel": True, "manual": True})
+        conv.messages = mm
+        conv.save(update_fields=["messages", "updated_at"])
+    except Exception:
+        pass
+    return JsonResponse({"status": "ok", "count": len(cards)})
 
 
 @login_required(login_url="/login/")
