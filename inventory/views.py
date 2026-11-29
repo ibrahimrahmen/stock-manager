@@ -256,6 +256,81 @@ def _clean_ad_text(text):
     return "\n".join(kept)[:500].strip()
 
 
+# --- REEL PRICE NOTEBOOK (Solution A) ----------------------------------------
+# A story reply (story:<id>) carries no caption, but the SAME reel was often
+# shared earlier WITH its caption (e.g. zayd shared the Bomber reel -> "119 DT").
+# We remember each reel's caption keyed by its media/asset id, so any later story
+# reply to that reel is answered for free, even when its own message is just
+# "Prix". The book lives in config as {reel_id: {caption, at}}.
+def _reel_book_get():
+    import json as _json
+    try:
+        return _json.loads(_cfg("reel_price_book", "") or "{}")
+    except Exception:
+        return {}
+
+
+def _remember_reel_caption(reel_id, caption):
+    """Store a reel's caption in the notebook IF it has exactly ONE product price
+    (so we never remember an ambiguous caption). Keyed by the reel media/asset id."""
+    import json as _json
+    reel_id = str(reel_id or "").strip()
+    cap = (caption or "").strip()
+    if not reel_id or not cap:
+        return
+    try:
+        if len(_extract_ad_prices(_clean_ad_text(cap))) != 1:
+            return
+    except Exception:
+        return
+    book = _reel_book_get()
+    prev = book.get(reel_id) or {}
+    if prev.get("caption") and len(prev["caption"]) >= len(cap):
+        return
+    try:
+        from django.utils import timezone as _tz
+        book[reel_id] = {"caption": cap, "at": _tz.now().isoformat()}
+        if len(book) > 500:  # keep it bounded: newest 500
+            book = dict(sorted(book.items(),
+                               key=lambda kv: kv[1].get("at", ""))[-500:])
+        _set_cfg("reel_price_book", _json.dumps(book))
+    except Exception:
+        pass
+
+
+def _reel_id_for_conv(conv):
+    """The reel/story media id this conversation is about, or '' — from a
+    story:<id> referral, a captured shared_post_caption's media_id, or a shared
+    attachment's ig_post_media_id / asset_id."""
+    import re as _re
+    ref = str(getattr(conv, "source_ad_ref", "") or "")
+    if ref.startswith("story:"):
+        return ref.split(":", 1)[1].strip()
+    for m in (getattr(conv, "messages", None) or []):
+        if m.get("kind") == "shared_post_caption" and m.get("media_id"):
+            return str(m["media_id"])
+    for m in (getattr(conv, "messages", None) or []):
+        if m.get("kind") == "shared_attachment_raw":
+            for att in (m.get("raw") or []):
+                pl = (att or {}).get("payload") or {}
+                _mid = pl.get("ig_post_media_id") or pl.get("id")
+                if _mid:
+                    return str(_mid)
+                _am = _re.search(r"asset_id=(\d+)", pl.get("url") or "")
+                if _am:
+                    return _am.group(1)
+    return ""
+
+
+def _reel_caption_from_book(conv):
+    """Notebook caption for this conv's reel/story, or '' (Solution A lookup)."""
+    rid = _reel_id_for_conv(conv)
+    if not rid:
+        return ""
+    rec = _reel_book_get().get(rid)
+    return (rec or {}).get("caption", "") if rec else ""
+
+
 def _ad_info_for_conv(conv, allow_fetch=True):
     """Cleaned price/size/delivery lines from the ad this conversation came
     from, or "" when there's no ad or nothing useful in it. allow_fetch=False =
@@ -304,6 +379,12 @@ def _ad_info_for_conv(conv, allow_fetch=True):
                                        _ref, allow_fetch=allow_fetch)
             if _sc:
                 return _clean_ad_text(_sc)
+        # REEL PRICE NOTEBOOK (Solution A): a STORY reply (story:<id>) carries no
+        # caption of its own, but if the SAME reel was shared earlier WITH its
+        # caption we remembered it — answer from the notebook, for free.
+        _nb = _reel_caption_from_book(conv)
+        if _nb:
+            return _clean_ad_text(_nb)
         return ""
     except Exception:
         return ""
@@ -8307,6 +8388,31 @@ def api_decider_feedback(request, pk):
     tot = ok + bad
     return JsonResponse({"status": "ok", "ok": ok, "bad": bad,
                          "pct": (round(100.0 * ok / tot) if tot else 0)})
+
+
+@login_required(login_url="/login/")
+def api_reel_book_backfill(request):
+    """One-time: scan existing conversations that already captured a shared
+    reel/post caption and seed the reel price notebook (Solution A), so story
+    replies to those reels answer immediately. Superuser. Safe to re-run."""
+    if not request.user.is_superuser:
+        return JsonResponse({"status": "error", "message": "Accès refusé."}, status=403)
+    from .models import MessengerConversation
+    n = 0
+    for c in (MessengerConversation.objects.order_by("-updated_at")
+              .only("id", "messages")[:3000]):
+        for m in (c.messages or []):
+            if (m.get("kind") == "shared_post_caption"
+                    and (m.get("text") or "").strip() and m.get("media_id")):
+                try:
+                    _remember_reel_caption(m.get("media_id"), m["text"])
+                    n += 1
+                except Exception:
+                    pass
+    book = _reel_book_get()
+    return JsonResponse({"status": "ok", "captions_seen": n,
+                         "book_size": len(book),
+                         "ids": list(book.keys())[:30]})
 
 
 @login_required(login_url="/login/")
@@ -22630,6 +22736,12 @@ def api_messenger_webhook(request):
                             "media_id": _shared_post_media or "",
                         })
                         conv.messages = _m0
+                    # Solution A: remember this reel's caption keyed by its media
+                    # id, so future STORY replies to the SAME reel are answered.
+                    try:
+                        _remember_reel_caption(_shared_post_media, _shared_caption)
+                    except Exception:
+                        pass
                 # Always keep the RAW share attachment (even when the caption fetch
                 # failed), so /api/debug-conv/ shows exactly what Meta sent and we
                 # can see why a caption didn't resolve.
