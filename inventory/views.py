@@ -2880,6 +2880,23 @@ def _resolve_ad_line_offer(conv, page, local_images, url_images):
             and _overlap(_ranked[0]) > _overlap(_ranked[1])):
         return (_ranked[0], True, "meilleur match du nom de la pub")
 
+    # TIE-BREAK with the CUSTOMER'S OWN words. Two look-alike lines can tie on the
+    # generic parts of the ad name: "Bombers Ferrari Double Face" overlaps BOTH
+    # "Veste Ferrari Double Face" and "Bombers Double Face TNF" at 3 words each
+    # (the filler "double"+"face"), so neither wins above. The customer almost
+    # always names the one they mean — "prix FERRARI". If exactly one shortlisted
+    # offer carries a distinctive word the customer actually typed, that's it.
+    if len(_ranked) >= 2 and _overlap(_ranked[0]) >= 2:
+        _utext0 = " ".join(m.get("text", "") for m in (conv.messages or [])
+                           if m.get("from") == "user").lower()
+        _cwords = [w for w in _re.split(r"[^a-z0-9]+", _utext0)
+                   if len(w) >= 4 and w not in _generic]
+        if _cwords:
+            _hits = [o for o in cands
+                     if any(cw in (o.name or "").lower() for cw in _cwords)]
+            if len(_hits) == 1:
+                return (_hits[0], True, "mot du client dans le nom de l'offre")
+
     # Several offers in this line (e.g. "Pull Vintage" + "Ensemble Vintage").
     def _is_ensemble(o):
         nm = (o.name or "").lower()
