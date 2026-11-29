@@ -556,9 +556,12 @@ _FR_DAYS = ["lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanc
 
 
 def _customer_lang(conv):
-    """'fr' when the customer clearly writes in French (so the bot answers in
-    French), otherwise 'tn' (Tunisian arabizi/Arabic) — the default. Reads the
-    customer's own messages across the whole thread."""
+    """The language to answer this customer in, from their own messages:
+      - 'fr' : clearly French (so a francophone isn't given arabizi)
+      - 'ar' : mostly ARABIC SCRIPT (so someone who doesn't read arabizi gets
+               proper Arabic)
+      - 'tn' : Tunisian arabizi (Latin script) — the default
+    Reads the whole thread."""
     import re as _re
     low = " ".join((m.get("text") or "")
                    for m in (getattr(conv, "messages", None) or [])
@@ -567,8 +570,12 @@ def _customer_lang(conv):
         return "tn"
     if "français" in low or "francais" in low:   # explicit request wins
         return "fr"
-    if _re.search(r"[؀-ۿ]", low):        # arabic script -> tn
-        return "tn"
+    # Mostly Arabic script -> answer in Arabic (not arabizi). A couple of Arabic
+    # letters sprinkled into arabizi doesn't count — require it to dominate.
+    _arab = len(_re.findall(r"[؀-ۿ]", low))
+    _latin = len(_re.findall(r"[a-z]", low))
+    if _arab >= 3 and _arab >= _latin:
+        return "ar"
     _tn = len(_re.findall(r"\b\w*[379]\w+\b", low))  # words using 3/7/9 as letters
     for w in ("mte3", "bech", "khouya", "barcha", "famma", "chnowa", "9ade",
               "ch7al", "7abbit", " 3la", "3andi", "nheb", "n7eb", "chwaya",
@@ -592,6 +599,13 @@ MESSENGER_GREETING_FR = ("Bonjour 🤍 pour passer commande, envoyez-nous votre 
                          "taille, votre adresse et votre numéro, et notre "
                          "équipe vous contactera.")
 
+# Arabic-script variants, for customers who write in Arabic (not arabizi).
+_AR_DAYS = ["الإثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعة", "السبت", "الأحد"]
+MESSENGER_ASK_INFO_ARABIC = ("باش نكمّلو الطلبية 🤍 ابعثلنا العنوان، القياس "
+                             "واللون.")
+MESSENGER_GREETING_ARABIC = ("سلام 🤍 باش تعمل طلبية ابعثلنا القياس، العنوان "
+                             "ونمرة تليفونك، والفريق باش يتواصل معاك.")
+
 
 def _order_agent_line(conv):
     """What to say on an 'order' intent — judged from the WHOLE conversation, not
@@ -610,7 +624,9 @@ def _order_agent_line(conv):
         _all = ""
     if _extract_tn_phone(_all):
         # Number given, but address / size still missing -> nudge for those.
-        return (MESSENGER_ASK_INFO_FR if _customer_lang(conv) == "fr"
+        _l = _customer_lang(conv)
+        return (MESSENGER_ASK_INFO_FR if _l == "fr"
+                else MESSENGER_ASK_INFO_ARABIC if _l == "ar"
                 else MESSENGER_ASK_INFO_AR)
     return "Bech t3adi commande ab3athelna taille, adresse w noumrouk 🤍"
 
@@ -891,10 +907,14 @@ def _price_agent_trace(conv, page, allow_vision=True, allow_photo_tiers=True,
             trace["cost_est"] = ("~0,01–0,03 DT" if allow_photo_tiers
                                  else "0 DT (gratuit)")
         else:
-            if _customer_lang(conv) == "fr":
+            _lq = _customer_lang(conv)
+            if _lq == "fr":
                 trace["reply"] = ("Bonjour 🤍 envoyez-nous une photo de l'article "
                                   "qui vous intéresse pour qu'on vous donne le "
                                   "prix exact.")
+            elif _lq == "ar":
+                trace["reply"] = ("سلام خويا 🤍 ابعثلنا تصويرة متاع السلعة اللي "
+                                  "تحبها باش نعطيوك السوم بالضبط.")
             else:
                 trace["reply"] = ("Aslema khouya 🤍 ab3athelna taswira mte3 el "
                                   "article eli 7abbito bech na3tiwek el prix bel "
@@ -1740,14 +1760,17 @@ def _order_confirm_tn(now=None, lang="tn"):
     now = now or (_dt.datetime.now(tz) if tz else _dt.datetime.now())
     minutes = now.hour * 60 + now.minute
     if minutes >= 17 * 60:
-        when, when_fr = "ghodwa", "demain"
+        when, when_fr, when_ar = "ghodwa", "demain", "غدوة"
     elif minutes < 10 * 60:
-        when, when_fr = "ba3ed el 10", "après 10h"
+        when, when_fr, when_ar = "ba3ed el 10", "après 10h", "بعد العاشرة"
     else:
-        when, when_fr = "chwaya ekher", "sous peu"
+        when, when_fr, when_ar = "chwaya ekher", "sous peu", "بعد شوية"
     if lang == "fr":
         return ("Nous avons bien reçu votre commande 🤍 notre équipe vous "
                 "contactera %s pour confirmer." % when_fr)
+    if lang == "ar":
+        return ("وصلنا طلبك خويا 🤍 الفريق باش يكلمك %s باش نأكّدو الطلبية"
+                % when_ar)
     return ("Wselna talabek khouya 🤍 fari9na bech ykalmek %s bech "
             "nconfirmiw el commande" % when)
 
@@ -2043,6 +2066,9 @@ def _delivery_promise_tn(now=None, lang="tn"):
     if lang == "fr":
         return ("Livraison %s ou %s inchallah 🤍"
                 % (_FR_DAYS[d1.weekday()], _FR_DAYS[d2.weekday()]))
+    if lang == "ar":
+        return ("توصلك إن شاء الله نهار %s ولا %s 🤍"
+                % (_AR_DAYS[d1.weekday()], _AR_DAYS[d2.weekday()]))
     days = f"nhar {_TN_DAYS[d1.weekday()]} walla {_TN_DAYS[d2.weekday()]}"
 
     # A delivery-time question just needs the answer — no "Okey khouya" prefix.
@@ -8049,8 +8075,10 @@ def _decider_dispatch(conv, page=None):
     _lang = _customer_lang(conv)
     if intk == "greeting":
         if not any(mm.get("greeting") for mm in (conv.messages or [])):
-            return ((MESSENGER_GREETING_FR if _lang == "fr"
-                     else MESSENGER_GREETING_AR), "greeting")
+            _g = (MESSENGER_GREETING_FR if _lang == "fr"
+                  else MESSENGER_GREETING_ARABIC if _lang == "ar"
+                  else MESSENGER_GREETING_AR)
+            return (_g, "greeting")
         return (None, "greeting")
     if intk == "faq":
         try:
@@ -23363,8 +23391,9 @@ def api_messenger_webhook(request):
                     _greeted_elsewhere = any(
                         any(mm.get("greeting") for mm in (oc.messages or []))
                         for oc in _recent)
-                    _greet = (MESSENGER_GREETING_FR
-                              if _customer_lang(conv) == "fr"
+                    _gl = _customer_lang(conv)
+                    _greet = (MESSENGER_GREETING_FR if _gl == "fr"
+                              else MESSENGER_GREETING_ARABIC if _gl == "ar"
                               else MESSENGER_GREETING_AR)
                     if not _greeted_elsewhere and _messenger_send_text(
                             page_id, sender_id, _greet, platform):
@@ -23502,8 +23531,10 @@ def api_messenger_webhook(request):
                                         (isinstance(m, dict) and m.get("addr_followup"))
                                         for m in (_c.messages or []))
                                     if not _already:
-                                        _ask = (MESSENGER_ASK_INFO_FR
-                                                if _customer_lang(_c) == "fr"
+                                        _al = _customer_lang(_c)
+                                        _ask = (MESSENGER_ASK_INFO_FR if _al == "fr"
+                                                else MESSENGER_ASK_INFO_ARABIC
+                                                if _al == "ar"
                                                 else MESSENGER_ASK_INFO_AR)
                                         if _messenger_send_text(pg, sn, _ask, plat):
                                             _c.refresh_from_db()
