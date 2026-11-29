@@ -8464,7 +8464,9 @@ def api_conversations_live(request):
         # ("warini el pulls", "chnowa 3andkom"), build cards (image+name+price).
         # Cheap — _build_category_carousel returns None early with no browse word.
         carousel = []
-        if waiting:   # _build_category_carousel returns None cheaply if not a browse
+        # Browse cards only — never on an order-in-progress (so "warini wahda
+        # taille M" during an order doesn't pop a carousel over the order status).
+        if waiting and intk in ("product", "availability", "other", "greeting"):
             _ctc = ""
             for _mm in reversed(c.messages or []):
                 if _mm.get("from") == "user" and (_mm.get("text") or "").strip():
