@@ -331,6 +331,51 @@ def _reel_caption_from_book(conv):
     return (rec or {}).get("caption", "") if rec else ""
 
 
+_IG_OG_CACHE = {}
+
+
+def _fetch_instagram_og(url, allow_fetch=True):
+    """Open a public Instagram post/reel LINK and pull its og:image (thumbnail)
+    and og:description (caption). This is how we 'see' a reel shared as a link
+    only (Instagram gave us no image/caption). Best-effort — IG may serve a login
+    wall, so it can return {}. Cached per URL (one real fetch)."""
+    import re as _re
+    url = (url or "").strip()
+    if not url:
+        return {}
+    if url in _IG_OG_CACHE:
+        return _IG_OG_CACHE[url]
+    if not allow_fetch:
+        return {}
+    out = {}
+    try:
+        import urllib.request as _ureq
+        import html as _htmlmod
+        req = _ureq.Request(url, headers={
+            "User-Agent": ("Mozilla/5.0 (compatible; facebookexternalhit/1.1; "
+                           "+http://www.facebook.com/externalhit_uatext.php)"),
+            "Accept-Language": "fr,ar,en;q=0.8"})
+        with _ureq.urlopen(req, timeout=10) as r:
+            _html = r.read().decode("utf-8", "replace")
+
+        def _meta(prop):
+            m = _re.search(
+                r'<meta[^>]+property=["\']og:%s["\'][^>]+content=["\']([^"\']+)["\']'
+                % prop, _html)
+            if not m:
+                m = _re.search(
+                    r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:%s["\']'
+                    % prop, _html)
+            return _htmlmod.unescape(m.group(1)) if m else ""
+        _img, _desc = _meta("image"), _meta("description")
+        if _img or _desc:
+            out = {"image": _img, "caption": _desc}
+    except Exception:
+        out = {}
+    _IG_OG_CACHE[url] = out
+    return out
+
+
 def _ad_info_for_conv(conv, allow_fetch=True):
     """Cleaned price/size/delivery lines from the ad this conversation came
     from, or "" when there's no ad or nothing useful in it. allow_fetch=False =
@@ -379,6 +424,10 @@ def _ad_info_for_conv(conv, allow_fetch=True):
                                        _ref, allow_fetch=allow_fetch)
             if _sc:
                 return _clean_ad_text(_sc)
+            # Open the shared LINK and read the publication's caption directly.
+            _og = _fetch_instagram_og(_ref[len("share:"):], allow_fetch=allow_fetch)
+            if _og.get("caption"):
+                return _clean_ad_text(_og["caption"])
         # REEL PRICE NOTEBOOK (Solution A): a STORY reply (story:<id>) carries no
         # caption of its own, but if the SAME reel was shared earlier WITH its
         # caption we remembered it — answer from the notebook, for free.
@@ -732,6 +781,23 @@ def _price_agent_trace(conv, page, allow_vision=True, allow_photo_tiers=True,
             for m in (getattr(conv, "messages", None) or []))
         or str(getattr(conv, "source_ad_ref", "") or "").startswith("share:"))
     _has_shared_caption = _is_shared_post
+
+    # AI opens the shared LINK: a reel shared as a link only has no image/caption
+    # we captured. Fetch the Instagram page's thumbnail so Vision can SEE it (the
+    # caption is read separately in _ad_info_for_conv). Only when we're allowed to
+    # fetch/analyze (on-demand Analyser / live), never on the cache-only wall.
+    _share_ref = str(getattr(conv, "source_ad_ref", "") or "")
+    if (allow_photo_tiers and allow_ad_fetch and not img_urls and not local_imgs
+            and _share_ref.startswith("share:")):
+        try:
+            _og0 = _fetch_instagram_og(_share_ref[len("share:"):],
+                                       allow_fetch=allow_ad_fetch)
+        except Exception:
+            _og0 = {}
+        if _og0.get("image"):
+            img_urls = [_og0["image"]]
+            has_photo = True
+            trace["has_photo"] = True
 
     # A RAW customer PHOTO (uploaded directly, not a shared post) is the strongest
     # signal of what they want RIGHT NOW — even if they arrived from a different
