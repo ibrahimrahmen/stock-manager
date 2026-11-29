@@ -370,7 +370,11 @@ def _extract_ad_prices(txt):
     import re as _re
     low = (txt or "").lower()
     prices = []
-    for mm in _re.finditer(r"(\d{2,4})\s*(?:dt|dinar|dinars|tnd|د\.?ت|دينار)", low):
+    # Match a product price written as "59 DT", "59dt", "59 TND", AND the Tunisian
+    # millime form "59.000 DT" / "59,900 DT" (the ".000"/",900" is decimals, not a
+    # thousands group) — the leading 2–4 digits ARE the dinar amount in both cases.
+    for mm in _re.finditer(
+            r"(\d{2,4})(?:[.,]\d{3})?\s*(?:dt|dinar|dinars|tnd|د\.?ت|دينار)", low):
         try:
             v = int(mm.group(1))
         except Exception:
@@ -585,7 +589,7 @@ def _price_agent_trace(conv, page, allow_vision=True, allow_photo_tiers=True,
                 _pr = _extract_ad_prices(_adtxt)
             except Exception:
                 _pr = []
-            _snip = " ".join(_adtxt.split())[:140]
+            _snip = " ".join(_adtxt.split())[:400]
             s1b["why"] = ("pub lue: « %s… » — prix trouvés: %s (0 ou plusieurs = "
                           "on ne devine pas)" % (_snip, _pr or "aucun"))
         elif not _has_token:
