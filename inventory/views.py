@@ -645,8 +645,11 @@ def _customer_burst_text(conv):
             if [u for u in (m.get("images") or []) if u and u != "local"]:
                 had_photo = True
             # A shared reel/post is a product inquiry even with no image/text.
+            # Its text is only the share link (not a real question), so flag the
+            # photo but DON'T feed the link into intent classification.
             if m.get("kind") == "shared_reel":
                 had_photo = True
+                continue
             if (m.get("text") or "").strip():
                 parts.append(m["text"])
         elif frm == "page":
@@ -22735,7 +22738,13 @@ def api_messenger_webhook(request):
                                                    for x in _mm):
                                             _mm.append({
                                                 "from": "user", "kind": "shared_reel",
-                                                "text": "",
+                                                # Show the reel LINK so a human can
+                                                # open it when we couldn't fetch the
+                                                # image/caption (Instagram gave only
+                                                # the link).
+                                                "text": ("🎬 Reel partagé : %s"
+                                                         % _info["link"]),
+                                                "link": _info["link"],
                                                 "images": [_img] if _img else [],
                                                 "ts": "", "mid": ""})
                                             _c.messages = _mm
