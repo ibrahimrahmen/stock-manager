@@ -23048,7 +23048,8 @@ def api_messenger_webhook(request):
                 _price_only_on = _price_only_enabled(_sp_here)
                 _price_q = (_price_only_on and bool((text or "").strip())
                             and any(k in (text or "").lower()
-                                    for k in _PRICE_QUESTION_KWS))
+                                    for k in (_PRICE_QUESTION_KWS
+                                              + _AVAIL_QUESTION_KWS)))
                 # Cross-worker idempotency (especially Instagram): Meta often
                 # delivers the SAME incoming message to several gunicorn workers
                 # at once, and each one sent its own FAQ/price/welcome reply — so
@@ -23088,7 +23089,7 @@ def api_messenger_webhook(request):
                             _ans = _faq_answer(text, None) or ""
                         elif _dint == "delivery":
                             _ans = _delivery_promise_tn(lang=_lang) or ""
-                        elif _dint == "price" and _price_only_on:
+                        elif _dint in ("price", "availability") and _price_only_on:
                             # PRICE AGENT (Barats only). A customer PHOTO is read
                             # FIRST (fingerprint = free, then Vision = AI) and
                             # overrides the ad they came from — because the photo
@@ -23364,6 +23365,12 @@ def api_messenger_webhook(request):
                 greeting_env = os.environ.get("MESSENGER_GREETING_ENABLED", "1")
                 _already_greeted_here = any(
                     m.get("greeting") for m in (conv.messages or []))
+                # The welcome greeting is a FIRST-contact message. If we've ALREADY
+                # replied anything in this chat (a price, an FAQ...), the customer
+                # is engaged — never answer their next question with the order
+                # greeting (that's what mis-fired on "3andkom bomber b tarbocha").
+                _already_replied_here = any(
+                    m.get("from") == "page" for m in (conv.messages or []))
                 # When the AI bot is ON, let IT handle greetings too (with the
                 # 20s debounce), so we never fire a SEPARATE instant canned
                 # greeting mid-conversation. The deterministic greeting is only
@@ -23378,7 +23385,8 @@ def api_messenger_webhook(request):
                         and (text or "").strip()
                         and not has_phone_now
                         and not conv.auto_replied
-                        and not _already_greeted_here):
+                        and not _already_greeted_here
+                        and not _already_replied_here):
                     from django.utils import timezone as _tzg
                     from datetime import timedelta as _tdg
                     # Avoid re-greeting the same person across their threads in
