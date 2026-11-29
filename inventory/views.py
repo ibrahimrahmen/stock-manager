@@ -579,9 +579,17 @@ def _price_agent_trace(conv, page, allow_vision=True, allow_photo_tiers=True,
     # pointing at (e.g. zayd shared the Bomber reel whose caption says "119 DT").
     # That caption is free and trustworthy, so it takes priority over the photo
     # tiers — never run Vision on a shared reel's video thumbnail.
-    _has_shared_caption = any(
-        (m.get("kind") == "shared_post_caption") and (m.get("text") or "").strip()
-        for m in (getattr(conv, "messages", None) or []))
+    # A shared reel/post is NOT a raw photo: its "image" is often a VIDEO frame a
+    # fingerprint/Vision can't read, and its price lives in the CAPTION. Detect it
+    # broadly — a captured caption, a shared_reel/attachment marker, OR a
+    # "share:<url>" referral — so it always routes to the caption/ad tier, never
+    # to the photo tiers.
+    _is_shared_post = (
+        any((m.get("kind") in ("shared_post_caption", "shared_reel",
+                                "shared_attachment_raw"))
+            for m in (getattr(conv, "messages", None) or []))
+        or str(getattr(conv, "source_ad_ref", "") or "").startswith("share:"))
+    _has_shared_caption = _is_shared_post
 
     # A RAW customer PHOTO (uploaded directly, not a shared post) is the strongest
     # signal of what they want RIGHT NOW — even if they arrived from a different
