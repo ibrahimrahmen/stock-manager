@@ -1439,6 +1439,7 @@ _CONFIG_SECTIONS = [
         ("agent_provider", "Interrupteur de secours : mettez 'claude' pour forcer l'agent à rester sur Claude MÊME si la clé OpenAI est remplie. Vide = GPT dès que la clé OpenAI existe.", False),
         ("OPENAI_MODEL", "Modèle GPT pour le décideur + les réponses (déf. gpt-4o-mini — le moins cher).", False),
         ("OPENAI_VISION_MODEL", "Modèle GPT pour l'analyse des photos (déf. gpt-4o-mini, qui voit les images).", False),
+        ("OPENAI_VISION_STRONG_MODEL", "Modèle GPT FORT pour re-vérifier une photo quand la correspondance est faible (< 90%). Déf. gpt-6.1-terra. Plus cher, utilisé seulement sur les photos douteuses.", False),
         ("bot_use_vision", "Analyse des photos par le bot (1 = oui / 0 = non). Mettez 0 pour NE PLUS envoyer les photos clients à Claude (le bot répond en texte seulement) — c'est ce qui coûte cher.", False),
         ("ANTHROPIC_VISION_STRONG_MODEL", "Modèle fort pour les photos difficiles (déf. Sonnet, cher). Mettez claude-haiku-4-5-20251001 pour payer Haiku seulement.", False),
         ("GEMINI_API_KEY", "Clé API Gemini", True),
@@ -2683,9 +2684,14 @@ def _offers_data_for_conv(conv, limit=60):
 
 
 def _vision_model_strong():
-    """The STRONGER model to escalate to when the cheap model isn't confident on
-    a photo. Configurable via ANTHROPIC_VISION_STRONG_MODEL; defaults to Sonnet.
-    Escalation is skipped automatically when this equals the base vision model."""
+    """The STRONGER model to escalate to when the cheap model isn't confident
+    (or scores a weak correspondence) on a photo. On OpenAI (agent on GPT) it
+    defaults to gpt-6.1-terra, configurable via OPENAI_VISION_STRONG_MODEL; on
+    Claude it defaults to Sonnet (ANTHROPIC_VISION_STRONG_MODEL). Escalation is
+    skipped automatically when this equals the base vision model."""
+    if _agent_on():
+        return (_cfg("OPENAI_VISION_STRONG_MODEL", "")
+                or "gpt-6.1-terra").strip()
     return (_cfg("ANTHROPIC_VISION_STRONG_MODEL", "") or "claude-sonnet-5").strip()
 
 
@@ -2698,22 +2704,37 @@ def _bot_vision_enabled():
         "0", "off", "false", "no", "")
 
 
+VISION_ESCALATE_SCORE = 90  # below this correspondence %, re-check on the strong model
+
+
 def _match_product_by_image(local_images, url_images, offers_data):
-    """Haiku-first, escalate-to-Sonnet-on-failure wrapper. Runs the cheap model;
-    only if it is NOT confident (or found no candidate) does it re-run the match
-    with the stronger model — so you pay for the strong model ONLY on the hard
-    look-alike photos (e.g. the two Casa sets), not on every photo."""
+    """Cheap-model-first, escalate-to-STRONG-on-weak-match wrapper. Runs the cheap
+    model; it re-runs on the stronger model (gpt-6.1-terra on OpenAI) when the
+    cheap result is NOT confident, found no candidate, OR scored a weak
+    correspondence (< VISION_ESCALATE_SCORE %, the owner's rule). So you pay for
+    the strong model ONLY on uncertain photos, and a low-confidence match always
+    gets a second, stronger opinion before it's shown."""
     base = _match_product_by_image_once(local_images, url_images, offers_data)
     try:
         strong = _vision_model_strong()
         if strong and strong != _vision_model():
             b = base or {}
-            needs = ((not b.get("name")) or (not b.get("confident"))) and not b.get("_not_product")
+            _bscore = b.get("score")
+            _weak_score = (_bscore is not None and _bscore < VISION_ESCALATE_SCORE)
+            needs = ((not b.get("name")) or (not b.get("confident"))
+                     or _weak_score) and not b.get("_not_product")
             if needs:
                 s = _match_product_by_image_once(
                     local_images, url_images, offers_data, model=strong)
-                if s and s.get("name") and (s.get("confident") or not b.get("name")):
-                    return s
+                if s and s.get("name"):
+                    _sscore = s.get("score")
+                    # Take the strong model's answer when it's confident, when the
+                    # cheap model had no name, or when its correspondence score is
+                    # at least as high as the cheap one's — i.e. it didn't do worse.
+                    if (s.get("confident") or not b.get("name")
+                            or _sscore is None or _bscore is None
+                            or _sscore >= _bscore):
+                        return s
     except Exception:
         pass
     return base
