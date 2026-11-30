@@ -65,6 +65,10 @@
   .scbadge.sc-hi{background:var(--greenbg);color:var(--green);}
   .scbadge.sc-mid{background:#fff3cd;color:#9a6b00;}
   .scbadge.sc-lo{background:#fdecea;color:#b3261e;}
+  .mdlbadge{display:inline-block;padding:0 6px;border-radius:9px;font-size:10px;
+    font-weight:700;margin-left:4px;vertical-align:middle;background:#e7e0ff;
+    color:#5b3ec8;}
+  .mdlbadge.mdl-fb{background:#fdecea;color:#b3261e;}
   .anreply{border-radius:8px;padding:5px 8px;margin-top:5px;font-size:12px;white-space:pre-wrap;}
   .anreply.ok{background:var(--greenbg);color:var(--green);}
   .anreply.ask{background:var(--graybg);color:var(--ink);}
@@ -182,8 +186,19 @@ function analysisHtml(tr, id){
     let d = s.found?('<b>'+esc(s.offer||'')+'</b>'):esc(s.why||'');
     if(s.score!==undefined && s.score!==null){
       const sc = s.score;
-      const cls = sc>=70?'sc-hi':(sc>=40?'sc-mid':'sc-lo');
+      const cls = sc>=90?'sc-hi':(sc>=70?'sc-mid':'sc-lo');
       d += ' <span class="scbadge '+cls+'">correspondance '+sc+'%</span>';
+    }
+    if(s.model){
+      // Which model ACTUALLY answered — luna (cheap) vs terra (strong re-check).
+      // claude/gpt-4o = a fallback (terra id invalid / OpenAI hiccup).
+      let mlbl = s.model, mcls='';
+      const ml = (''+s.model).toLowerCase();
+      if(ml.indexOf('terra')>=0){ mlbl='terra (fort)'; }
+      else if(ml.indexOf('luna')>=0){ mlbl='luna'; }
+      else if(ml.indexOf('claude')>=0||ml.indexOf('haiku')>=0||ml.indexOf('sonnet')>=0){ mlbl='⚠️ '+s.model+' (secours)'; mcls=' mdl-fb'; }
+      else if(ml.indexOf('gpt')>=0){ mlbl=s.model; }
+      d += ' <span class="mdlbadge'+mcls+'">🧠 '+esc(mlbl)+'</span>';
     }
     h+='<div class="anstep">'+ic+' '+esc(s.name)+' — '+d+'</div>';
   });

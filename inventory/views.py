@@ -869,9 +869,13 @@ def _price_agent_trace(conv, page, allow_vision=True, allow_photo_tiers=True,
                 except Exception:
                     _res = None
                 _vscore = (_res or {}).get("score")
+                _vmodel = (_res or {}).get("vision_model")
                 if _vscore is not None:
                     trace["vision_score"] = _vscore
                     s3["score"] = _vscore
+                if _vmodel:
+                    trace["vision_model"] = _vmodel
+                    s3["model"] = _vmodel
                 if _res and _res.get("confident") and _res.get("offer"):
                     offer, by = _res["offer"], "vision"
                     s3["found"] = True
@@ -2879,11 +2883,15 @@ def _match_product_by_image_once(local_images, url_images, offers_data, model=No
             "une virgule, puis un SCORE de 0 à 100 = à quel point la photo "
             "correspond À CE produit (100 = identique sûr, 70 = probable, "
             "40 = douteux, 0 = aucun). Ex: '3,sur,92' ou '5,pasur,55'.")
+        _ubox = []
         pick = _claude_generate(pick_prompt2, max_tokens=14, temperature=0.0,
                                 image_urls=url_images or None,
                                 local_images=local_images or None,
-                                max_images=1, model=_mdl)
+                                max_images=1, model=_mdl, usedbox=_ubox)
         pick = (pick or "").strip().lower()
+        # The model that ACTUALLY answered (so a failed gpt-6.1-terra that fell
+        # back to Claude is reported as Claude, not falsely as terra).
+        _used_mdl = _ubox[-1] if _ubox else _mdl
         m = _re.search(r"\d+", pick)
         if not m:
             return {"_seen": seen, "_no_candidate": True}
@@ -2902,7 +2910,8 @@ def _match_product_by_image_once(local_images, url_images, offers_data, model=No
             except Exception:
                 _score = None
         return {"name": chosen["name"], "price": chosen["price"],
-                "confident": confident, "_seen": seen, "score": _score}
+                "confident": confident, "_seen": seen, "score": _score,
+                "model": _used_mdl}
     except Exception:
         return None
 
@@ -3588,7 +3597,7 @@ def _identify_offer_for_conv(conv, page=None, persist=False):
     out = {"name": None, "price": None, "confident": False, "_seen": "",
            "offer": None, "note": "", "match_local": match_local,
            "match_urls": match_urls, "_has_customer_photo": has_customer_photo,
-           "score": None}
+           "score": None, "vision_model": None}
 
     # STEP 1 — is the product image the AD's product?
     is_ad_product = False
@@ -3672,9 +3681,12 @@ def _identify_offer_for_conv(conv, page=None, persist=False):
             if _m2.get("name") and (_m2.get("confident") or not match.get("name")):
                 match = _m2
         out["_seen"] = match.get("_seen", "") or ""
-        # Correspondence score (0-100) from the visual pick, surfaced to the UI.
+        # Correspondence score (0-100) + which model produced it (luna vs terra),
+        # surfaced to the UI so the operator sees if the strong model re-checked.
         if match.get("score") is not None:
             out["score"] = match.get("score")
+        if match.get("model"):
+            out["vision_model"] = match.get("model")
         if match.get("name"):
             cat_offer = (
                 Offer.objects.filter(name__iexact=match["name"], is_active=True).first()
@@ -5462,7 +5474,8 @@ def _agent_generate(prompt, **kwargs):
 
 def _openai_generate(prompt, max_tokens=1024, temperature=0.0, cached_prefix=None,
                      image_urls=None, local_images=None, max_images=3,
-                     errbox=None, system=None, model=None, timeout=15):
+                     errbox=None, system=None, model=None, timeout=15,
+                     usedbox=None):
     """Call the OpenAI Chat Completions API. Returns text or None. Mirrors
     _claude_generate so it is a drop-in for the agent (decider / sales replies /
     photo Vision). Reads OPENAI_API_KEY. Images go as base64 data URLs. On ANY
@@ -5484,7 +5497,7 @@ def _openai_generate(prompt, max_tokens=1024, temperature=0.0, cached_prefix=Non
             local_images=local_images, max_images=max_images, errbox=errbox,
             system=system,
             model=os.environ.get("ANTHROPIC_MODEL", "claude-haiku-4-5-20251001"),
-            timeout=timeout)
+            timeout=timeout, usedbox=usedbox)
 
     if not api_key:
         return _claude_fallback("OPENAI_API_KEY manquant — bascule Claude")
@@ -5554,6 +5567,8 @@ def _openai_generate(prompt, max_tokens=1024, temperature=0.0, cached_prefix=Non
             if _ch:
                 txt = ((_ch[0].get("message") or {}).get("content") or "").strip()
             if txt:
+                if usedbox is not None:
+                    usedbox.append(model)  # the OpenAI model that actually answered
                 return txt
             break  # empty → fall back to Claude
         except Exception as e:
@@ -5601,7 +5616,7 @@ def _vision_model():
             or os.environ.get("ANTHROPIC_MODEL", "claude-haiku-4-5-20251001")).strip()
 
 
-def _claude_generate(prompt, max_tokens=1024, temperature=0.0, cached_prefix=None, image_urls=None, local_images=None, max_images=3, errbox=None, system=None, model=None, timeout=15):
+def _claude_generate(prompt, max_tokens=1024, temperature=0.0, cached_prefix=None, image_urls=None, local_images=None, max_images=3, errbox=None, system=None, model=None, timeout=15, usedbox=None):
     """Call the Anthropic Claude API. Returns response text or None on failure.
     Replaces Gemini for DM order extraction and transliteration. Uses
     ANTHROPIC_API_KEY. On rate limit (429) it bails out immediately so a worker
@@ -5625,7 +5640,8 @@ def _claude_generate(prompt, max_tokens=1024, temperature=0.0, cached_prefix=Non
                 prompt, max_tokens=max_tokens, temperature=temperature,
                 cached_prefix=cached_prefix, image_urls=image_urls,
                 local_images=local_images, max_images=max_images,
-                errbox=errbox, system=system, model=model, timeout=timeout)
+                errbox=errbox, system=system, model=model, timeout=timeout,
+                usedbox=usedbox)
         model = None
     api_key = _cfg("ANTHROPIC_API_KEY", "").strip()
     if not api_key:
@@ -5769,6 +5785,8 @@ def _claude_generate(prompt, max_tokens=1024, temperature=0.0, cached_prefix=Non
             blocks = rd.get("content") or []
             txt = "".join(b.get("text", "") for b in blocks if b.get("type") == "text").strip()
             if txt:
+                if usedbox is not None:
+                    usedbox.append(model)  # the Claude model that actually answered
                 return txt
             break  # Claude returned empty → fall back to Gemini below.
         except Exception as e:
