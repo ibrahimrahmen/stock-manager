@@ -2070,6 +2070,68 @@ def _delayed_autoreply(conv_id, page_id, sender_id, text, platform=""):
     threading.Thread(target=_worker, daemon=True).start()
 
 
+def _delayed_price_autoreply(conv_id, page_id, sender_id, platform=""):
+    """Resolve the price AND send it AFTER the delay — not at message time.
+
+    Why: the ad referral and a shared post's caption are often delivered in a
+    SEPARATE webhook event (sometimes a different gunicorn worker) than the
+    "9adeh / Prix / بقداش" text. Resolving inline at message time then saw no
+    ad/caption yet and stayed silent — so the price showed on the wall but never
+    auto-sent. Resolving here, ~10s later, the ad/caption is committed and the
+    price resolves. Only the SAFE results (ad / ad_text / fingerprint / ask_photo)
+    are sent. Stays silent if a human (or anyone) already replied to the last
+    customer message, so it never double-texts."""
+    import threading
+    import time as _t
+
+    def _worker():
+        try:
+            _t.sleep(MESSENGER_AUTOREPLY_DELAY)
+            from .models import (MessengerConversation as _MC,
+                                 SalesPage as _SP)
+            _c = _MC.objects.filter(pk=conv_id).first()
+            if not _c:
+                return
+            msgs = _c.messages or []
+            # Index of the customer's LAST real (text/photo) message.
+            _lu = -1
+            for _i in range(len(msgs) - 1, -1, -1):
+                _m = msgs[_i]
+                if _m.get("from") == "user" and (
+                        (_m.get("text") or "").strip()
+                        or [u for u in (_m.get("images") or [])
+                            if u and u != "local"]):
+                    _lu = _i
+                    break
+            # Already answered after it (human echo OR our own)? -> stay silent.
+            for _m in msgs[_lu + 1:]:
+                if _m.get("from") == "page" and (_m.get("text") or "").strip():
+                    return
+            sp_id = MESSENGER_PAGE_TO_SALESPAGE.get(
+                str(_c.page_id or ""), MESSENGER_DEFAULT_SALESPAGE)
+            if not _price_only_enabled(sp_id):
+                return
+            _pg = _SP.objects.filter(pk=sp_id).first()
+            _tr = _price_agent_trace(_c, _pg, allow_vision=False,
+                                     allow_photo_tiers=True)
+            if _tr.get("resolved_by") not in (
+                    "ad", "ad_text", "fingerprint", "ask_photo"):
+                return
+            _ans = _tr.get("reply") or ""
+            if not _ans:
+                return
+            if _messenger_send_text(page_id, sender_id, _ans, platform):
+                mm = _c.messages or []
+                mm.append({"from": "page", "text": _ans, "ts": "",
+                           "mid": "", "faq": _ans})
+                _c.messages = mm
+                _c.save(update_fields=["messages", "updated_at"])
+        except Exception:
+            pass
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
 def _faq_answer(text, conv=None):
     """Return a canned answer for a common question, or '' if none matches.
 
@@ -23918,22 +23980,20 @@ def api_messenger_webhook(request):
                             # operator clicks 🔍 Analyser on the wall and sends with
                             # the 📤 button. So no paid Vision call per message, and
                             # the AI never messages a customer on its own.
+                            # Resolve + send in the BACKGROUND after the delay (not
+                            # inline): the ad referral / shared caption often lands
+                            # in a separate webhook event, so resolving now would see
+                            # nothing and stay silent (price on the wall, never sent).
+                            # The delayed resolver re-reads the settled conversation
+                            # and sends only the safe results. We mark the message as
+                            # handled so greeting/marhbé/etc. don't also fire.
                             try:
-                                from .models import SalesPage as _SP
-                                _pg = _SP.objects.filter(pk=_sp_here).first()
-                                _tr = _price_agent_trace(
-                                    conv, _pg, allow_vision=False,
-                                    allow_photo_tiers=True)
-                                # ask_photo = couldn't resolve a product AND the
-                                # customer sent NO photo -> auto-ask for a photo so
-                                # the chat moves forward (it's a request for info,
-                                # not a price guess). need_human (photo sent but
-                                # unidentified) and silence stay as-is.
-                                if _tr.get("resolved_by") in (
-                                        "ad", "ad_text", "fingerprint", "ask_photo"):
-                                    _ans = _tr.get("reply") or ""
+                                _faq_fired = True
+                                _delayed_price_autoreply(
+                                    conv.id, page_id, sender_id, platform)
                             except Exception:
-                                _ans = ""
+                                pass
+                            _ans = ""  # handled by the delayed resolver, not inline
                         if _ans:
                             _already = any(m.get("faq") == _ans
                                            for m in (conv.messages or []))
