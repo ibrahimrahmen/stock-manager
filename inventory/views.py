@@ -1982,6 +1982,7 @@ _PRICE_QUESTION_KWS = (
     "kadeh", "kadech", "kdh", "kdeh", "kdech", "bkadeh", "bkadech", "b kadeh",
     "gadeh", "gadech", "gadach", "gidach", "gidech", "gdh", "gdah", "gdach",
     "bgadeh", "bgadech", "bgadach", "bgdh", "bgdach", "bgidach", "bgidech",
+    "bgdech", "bgdeh", "bgdich", "b9dich", "9dich", "kdich",
     "9added", "9added", "bech9adeh", "ch9adeh", "ch9adech",
     "prix", "price", "thaman", "combien", "chhal", "ch7al", "che7al",
     "9addeh", "9addech", "9adch", "9edch", "b9adch", "b9edch", "9adach",
@@ -8666,12 +8667,24 @@ def _classify_intent(conv):
     # it's free and consistent in the webhook AND on the wall.
     if not last_photo and _is_bare_ack(text):
         return ("ack", "🤍 ok")
+    _ai = None
     try:
         _ai = _ai_intent_from_cache(conv)
-        if _ai:
-            return _ai
+    except Exception:
+        _ai = None
+    # PRICE safety net: a clear price keyword (bgdech / prix / 9adeh / بقداش...)
+    # must go to the PRICE agent — which gives the price or asks for a photo —
+    # and NEVER to the generic AI brain, which otherwise answers a dead-end
+    # "l'agent yjawebek 3al prix". So a price keyword overrides an AI guess of
+    # other / product / greeting (but not a real order/exchange/delivery intent).
+    try:
+        if _has_price_kw((text or "").lower()) and (
+                not _ai or _ai[0] in ("other", "product", "greeting")):
+            return ("price", "🏷️ prix")
     except Exception:
         pass
+    if _ai:
+        return _ai
     return _intent_from_text((text or "").lower(), last_photo, conv)
 
 
@@ -8795,8 +8808,12 @@ def _ai_fallback_brain(conv, page=None, model=None):
         "needs_human=true UNIQUEMENT pour une réclamation, un remboursement, un "
         "échange, ou un message vraiment confus. "
         "RÈGLE ABSOLUE : n'invente JAMAIS un prix, une date de livraison précise, "
-        "ni une promotion. Si on te le demande, reste vague et laisse l'agent "
-        "prix/livraison répondre — ne donne aucun chiffre toi-même. "
+        "ni une promotion — aucun chiffre de ta part. MAIS ne réponds JAMAIS par "
+        "une phrase vide du type « l'agent va te répondre sur le prix » : c'est "
+        "un non-sens qui frustre le client. Si le client demande le prix et que "
+        "tu ne connais pas le produit, demande-lui simplement une PHOTO de "
+        "l'article (ex: « ab3athelna taswira mte3 el article bech na3tiwek el "
+        "prix bel dhabt 🤍 »). "
         "NE PROMETS JAMAIS d'envoyer des photos ou vidéos réelles de l'article. "
         "Si on demande des photos réelles ou de voir le produit, réponds NOTRE "
         "politique sans rien promettre : « el quality mte3na top 🤍, tnajem ta7el "
