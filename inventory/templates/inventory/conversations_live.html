@@ -257,6 +257,7 @@ function footer(r){
   if(!r.waiting) return '<div class="sg s-done">✅ répondu — en attente du client</div>';
   // Browse request -> propose the product carousel (image + name + price).
   if(r.carousel && r.carousel.length) return carouselHtml(r);
+  if(r.intent==='ack' && r.faq_reply) return '<div class="sg s-ok">🤖 '+esc(r.faq_reply)+'</div>'+sendBtn(r.id,r.faq_reply);
   if(r.intent==='faq' && r.faq_reply) return '<div class="sg s-ok">🤖 '+esc(r.faq_reply)+'</div>'+sendBtn(r.id,r.faq_reply);
   if(r.intent==='delivery' && r.delivery_reply) return '<div class="sg s-ok">🤖 '+esc(r.delivery_reply)+'</div>'+sendBtn(r.id,r.delivery_reply);
   if(r.intent==='order'){

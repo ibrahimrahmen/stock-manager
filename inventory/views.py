@@ -8597,13 +8597,19 @@ def _classify_intent(conv):
     """Decider. When the AI router is on, use its cached decision; otherwise the
     FREE keyword router (also the fallback when the AI didn't run). The keyword
     router classifies the LATEST burst only (no stale-context widening)."""
+    text, last_photo = _customer_burst_text(conv)
+    # Bare acknowledgement ("ok" / "👍" / "باهي"...) is its OWN intent — handled
+    # by a fixed one-word 'marhbé', NEVER sent to the AI brain (which would write
+    # a long "saha w farha" reply). Short-circuited here (before the AI call) so
+    # it's free and consistent in the webhook AND on the wall.
+    if not last_photo and _is_bare_ack(text):
+        return ("ack", "🤍 ok")
     try:
         _ai = _ai_intent_from_cache(conv)
         if _ai:
             return _ai
     except Exception:
         pass
-    text, last_photo = _customer_burst_text(conv)
     return _intent_from_text((text or "").lower(), last_photo, conv)
 
 
@@ -8918,7 +8924,11 @@ def api_conversations_live(request):
             })
         intk, intlbl = _classify_intent(c)
         faq_reply = ""
-        if intk == "faq":
+        if intk == "ack":
+            # Bare acknowledgement → the fixed one-word 'marhbé', shown as the
+            # suggestion so the wall never proposes a long AI reply for an "ok".
+            faq_reply = "Marhbé khouya 🤍"
+        elif intk == "faq":
             _ct = ""
             for _mm in reversed(c.messages or []):
                 if _mm.get("from") == "user" and (_mm.get("text") or "").strip():
