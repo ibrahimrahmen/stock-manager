@@ -23609,8 +23609,16 @@ def api_messenger_webhook(request):
                             _ans = _faq_answer(text, None) or ""
                         elif _dint == "delivery":
                             _ans = _delivery_promise_tn(lang=_lang) or ""
-                        elif _dint in ("price", "availability") and _price_only_on:
-                            # PRICE AGENT (Barats only). A customer PHOTO is read
+                        elif _price_only_on and (
+                                _dint in ("price", "availability") or _price_q):
+                            # PRICE AGENT (Barats only). Trigger on the decider's
+                            # intent OR on a clear price KEYWORD (_price_q): a bare
+                            # "9adeh / Prix / بقداش" attached to an ad must always
+                            # auto-answer the ad's price, even if the decider routed
+                            # it elsewhere or the ad attribution landed a beat late.
+                            # Still SAFE: only ad / ad_text / fingerprint / ask_photo
+                            # are auto-sent below — never a Vision guess.
+                            # A customer PHOTO is read
                             # FIRST (fingerprint = free, then Vision = AI) and
                             # overrides the ad they came from — because the photo
                             # is what they're asking about NOW, even if it's a
