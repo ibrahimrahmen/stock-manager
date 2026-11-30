@@ -8398,6 +8398,26 @@ _INTENT_ORDER = ("taille", "pointure", "adresse", "3inwen", "3enwen", "noumrou",
                  "commende", "commonde", "kommande", "je commande", "3adit",
                  "3adet", "3adi commande", "n3adi", "na3di", "nehb n3adi",
                  "nheb n3adi", "nheb ncommandi", "commandi", "commender")
+# ARABIC-SCRIPT buying-intent verbs (the arabizi set above misses them). "3adda /
+# n3addi (commande)" = to place an order, written نعدّي/نعدي; a customer who says
+# « باهي تا نعدي » after a price means "ok I'll go ahead and order". Kept to clear
+# order verbs so it never collides with a delivery question.
+_INTENT_ORDER_AR = ("نعدي", "نعدّي", "تا نعدي", "باش نعدي", "نكومندي", "نكمندي",
+                    "نكمّل الكومند", "نكمل الكومند", "نكمّل كومند", "نكمل كومند",
+                    "نعمل كومند", "نعمل الكومند", "نشري", "نحب نشري", "نحب نكومندي")
+
+
+def _has_order_signal(low):
+    """True when the text carries a clear ORDER/buy intent (arabizi OR Arabic
+    script). Used as a decider safety net so a buying signal like « باهي تا نعدي »
+    isn't misrouted to 'other'."""
+    low = low or ""
+    try:
+        if any(k in low for k in _INTENT_ORDER_AR):
+            return True
+        return any(k in low for k in _INTENT_ORDER)
+    except Exception:
+        return False
 _INTENT_GREET = ("slm", "salam", "aslema", "asslema", "3aslema", "3asslema",
                  "bonjour", "bjr", "bnj", "sbah", "sbh", "cc", "coucou", "salut",
                  "slem", "selem", "sbhkom")
@@ -8603,7 +8623,12 @@ def _classify_intent_ai(conv):
         "», « وقتاش توصل », « قداش تاخو باش توصل ». IMPORTANT: même si le client dit "
         "« nkmndi / je commande », si la vraie question est QUAND ça arrive, "
         "c'est delivery (pas order, pas other).\n"
-        "order = veut commander, ou donne taille / adresse / numéro\n"
+        "order = veut commander / passer à l'achat, ou donne taille / adresse / "
+        "numéro. Le verbe tunisien « 3adda/n3addi (commande) » = passer commande, "
+        "écrit « نعدّي / نعدي » : « باهي تا نعدي », « بش نعدي », « n3addi », "
+        "« nkammel el commande », « نكمّل الكومند », « نشري / nchri » = order. "
+        "ATTENTION: « n3addi » SEUL après un prix veut dire « je veux commander » "
+        "(order), SAUF si la vraie question est QUAND ça arrive (alors delivery).\n"
         "exchange = échange ou retour\n"
         "faq = question fixe: qualité, où êtes-vous, PHOTOS RÉELLES / vraies "
         "photos / voir le produit réel, vérifier/ouvrir le colis avant de payer, "
@@ -8705,6 +8730,17 @@ def _classify_intent(conv):
         if _has_price_kw((text or "").lower()) and (
                 not _ai or _ai[0] in ("other", "product", "greeting")):
             return ("price", "🏷️ prix")
+    except Exception:
+        pass
+    # ORDER safety net: a clear buy signal (« باهي تا نعدي », « n3addi commande »,
+    # or given taille/adresse/numéro) must reach the ORDER agent — which sends the
+    # how-to-order line — and not die in the generic 'other'/'greeting' bucket.
+    # Only overrides a weak AI guess (other/greeting); a real price/delivery/
+    # exchange/product intent is left untouched.
+    try:
+        if _has_order_signal((text or "").lower()) and (
+                not _ai or _ai[0] in ("other", "greeting")):
+            return ("order", "📝 commande")
     except Exception:
         pass
     if _ai:
@@ -23999,6 +24035,15 @@ def api_messenger_webhook(request):
                             _ans = _faq_answer(text, None) or ""
                         elif _dint == "delivery":
                             _ans = _delivery_promise_tn(lang=_lang) or ""
+                        elif _dint == "order":
+                            # Buying signal ("بش نعدي كومند" / gave size+address):
+                            # send the fixed how-to-order line (size, address,
+                            # number). _order_agent_line stays silent if the order
+                            # is already complete, and nudges only for the missing
+                            # details otherwise. Order COLLECTION still happens via
+                            # Claude extraction — this only tells the customer what
+                            # to send. Deduped like every FAQ reply below.
+                            _ans = _order_agent_line(conv) or ""
                         elif _price_only_on and (
                                 _dint in ("price", "availability") or _price_q):
                             # PRICE AGENT (Barats only). Trigger on the decider's
