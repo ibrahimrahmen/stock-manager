@@ -8168,6 +8168,55 @@ _AI_DECIDER_INTENTS = {
 }
 
 
+def _decider_score_since():
+    """Datetime the decider score counts from (set on a reset), or None."""
+    try:
+        s = (_cfg("decider_score_since", "") or "").strip()
+        if not s:
+            return None
+        from django.utils.dateparse import parse_datetime
+        return parse_datetime(s)
+    except Exception:
+        return None
+
+
+def _decider_lessons_text():
+    """The AI decider's LEARNED lessons: recent operator corrections (❌ with the
+    right agent) turned into few-shot lines, so it stops repeating mistakes on
+    your customers' phrasings. Cached 5 min to avoid a query per message."""
+    from django.core.cache import cache as _cc
+    try:
+        hit = _cc.get("decider_lessons_v1")
+        if hit is not None:
+            return hit
+    except Exception:
+        hit = None
+    txt = ""
+    try:
+        from .models import DeciderFeedback as _DF
+        rows = (_DF.objects.filter(verdict="bad")
+                .exclude(correct_intent="").exclude(message="")
+                .order_by("-created_at")[:25])
+        lines, seen = [], set()
+        for r in rows:
+            k = (r.message[:50].lower(), r.correct_intent)
+            if k in seen:
+                continue
+            seen.add(k)
+            lines.append('"%s" -> %s'
+                         % (r.message[:120].replace("\n", " "), r.correct_intent))
+        if lines:
+            txt = ("\n\nLEÇONS (corrections de l'équipe sur des cas réels — "
+                   "respecte-les) :\n" + "\n".join(lines[:20]))
+    except Exception:
+        txt = ""
+    try:
+        _cc.set("decider_lessons_v1", txt, 300)
+    except Exception:
+        pass
+    return txt
+
+
 def _ai_decider_enabled(conv):
     """True when the AI intent router is on for this conversation's page. Config
     'ai_decider_on' (default ON) gates it; scoped to Barats (PRICE_ONLY pages)."""
@@ -8238,6 +8287,10 @@ def _classify_intent_ai(conv):
         "greeting = juste un bonjour et rien d'autre\n"
         "other = autre chose ou pas clair\n"
         "Réponds UNIQUEMENT par le mot exact, en minuscules.")
+    try:
+        system += _decider_lessons_text()
+    except Exception:
+        pass
     try:
         out = _claude_generate("\n".join(lines[-10:]), max_tokens=5,
                                temperature=0.0, system=system, model=None,
@@ -8697,8 +8750,12 @@ def api_conversations_live(request):
     _score = {"ok": 0, "bad": 0, "pct": 0}
     try:
         from .models import DeciderFeedback as _DF
-        _ok = _DF.objects.filter(verdict="ok").count()
-        _bad = _DF.objects.filter(verdict="bad").count()
+        _since = _decider_score_since()
+        _sqs = _DF.objects.all()
+        if _since:
+            _sqs = _sqs.filter(created_at__gte=_since)
+        _ok = _sqs.filter(verdict="ok").count()
+        _bad = _sqs.filter(verdict="bad").count()
         _tot = _ok + _bad
         _score = {"ok": _ok, "bad": _bad,
                   "pct": (round(100.0 * _ok / _tot) if _tot else 0)}
@@ -8809,6 +8866,13 @@ def api_decider_feedback(request, pk):
         return JsonResponse({"status": "error", "message": "Verdict invalide."}, status=400)
     from .models import MessengerConversation, DeciderFeedback
     conv = MessengerConversation.objects.filter(pk=pk).first()
+    # The customer's latest message (for learning examples): passed in, else read it.
+    _msg = (_b.get("message") or "").strip()
+    if not _msg and conv:
+        for m in reversed(conv.messages or []):
+            if m.get("from") == "user" and (m.get("text") or "").strip():
+                _msg = m["text"]
+                break
     DeciderFeedback.objects.create(
         conv_id=pk,
         sender_name=((getattr(conv, "sender_name", "") or "")[:120] if conv else ""),
@@ -8817,12 +8881,46 @@ def api_decider_feedback(request, pk):
         verdict=verdict,
         note=(_b.get("note") or "")[:300],
         by_user=(getattr(request.user, "username", "") or "")[:120],
+        message=_msg[:400],
+        correct_intent=(_b.get("correct") or "")[:40],
     )
-    ok = DeciderFeedback.objects.filter(verdict="ok").count()
-    bad = DeciderFeedback.objects.filter(verdict="bad").count()
+    if (_b.get("correct") or "").strip():
+        try:
+            from django.core.cache import cache as _lc
+            _lc.delete("decider_lessons_v1")   # new lesson -> refresh immediately
+        except Exception:
+            pass
+    _since = _decider_score_since()
+    _qs = DeciderFeedback.objects.all()
+    if _since:
+        _qs = _qs.filter(created_at__gte=_since)
+    ok = _qs.filter(verdict="ok").count()
+    bad = _qs.filter(verdict="bad").count()
     tot = ok + bad
     return JsonResponse({"status": "ok", "ok": ok, "bad": bad,
                          "pct": (round(100.0 * ok / tot) if tot else 0)})
+
+
+@login_required(login_url="/login/")
+def api_reset_decider_score(request):
+    """Reset the decider score window to NOW (non-destructive — old ratings are
+    kept, just not counted), so you can measure the AI decider from a clean start.
+    GET returns the current lesson count. Superuser."""
+    if not request.user.is_superuser:
+        return JsonResponse({"status": "error", "message": "Accès refusé."}, status=403)
+    from .models import DeciderFeedback
+    if request.method == "POST":
+        from django.utils import timezone as _tz
+        _set_cfg("decider_score_since", _tz.now().isoformat())
+        try:
+            from django.core.cache import cache as _lc
+            _lc.delete("decider_lessons_v1")
+        except Exception:
+            pass
+    _lessons = (DeciderFeedback.objects.filter(verdict="bad")
+                .exclude(correct_intent="").count())
+    return JsonResponse({"status": "ok", "since": _cfg("decider_score_since", ""),
+                         "lessons": _lessons})
 
 
 @login_required(login_url="/login/")

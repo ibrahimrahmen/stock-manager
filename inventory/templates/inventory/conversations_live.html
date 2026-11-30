@@ -80,6 +80,9 @@
     padding:3px 9px;font-size:13px;cursor:pointer;line-height:1;}
   .fbbtn.fb-ok.on{background:var(--greenbg);border-color:var(--green);}
   .fbbtn.fb-bad.on{background:var(--redbg,#fde8e8);border-color:var(--red,#dc2626);}
+  .corrbtn{border:0.5px solid var(--border);background:var(--bluebg,#eef4ff);color:var(--ink);
+    border-radius:7px;padding:3px 8px;font-size:11px;cursor:pointer;margin:2px 2px 0 0;}
+  .corrbtn:hover{border-color:var(--blue,#2563eb);}
   .carPrev{display:flex;gap:6px;overflow-x:auto;margin-top:6px;padding-bottom:2px;}
   .carCard{flex:0 0 92px;border:0.5px solid var(--border);border-radius:8px;overflow:hidden;background:#fff;}
   .carCard img{width:92px;height:92px;object-fit:cover;display:block;}
@@ -303,22 +306,43 @@ function fbBar(r){
   return '<div class="fbbar"><span class="fbnote">'+note+'</span>'
     +mk('ok','✅','fb-ok')+mk('bad','❌','fb-bad')+'</div>';
 }
-wall.addEventListener('click', async (e)=>{
-  const b=e.target.closest('.fbbtn'); if(!b) return;
-  const id=b.dataset.fid, v=b.dataset.fb;
+const FB_INTENTS=[['price','prix'],['availability','dispo'],['product','produit'],
+  ['delivery','livraison'],['order','commande'],['exchange','échange'],
+  ['faq','faq'],['greeting','accueil'],['other','autre']];
+async function sendFb(id, v, intent, sug, correct){
   try{
     const r=await fetch('/api/decider-feedback/'+id+'/',{method:'POST',credentials:'include',
       headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({verdict:v,intent:b.dataset.fint||'',
-        suggest:decodeURIComponent(b.dataset.fsug||'')})});
-    const j=await r.json();
-    if(j.status==='ok'){
-      const bar=b.closest('.fbbar');
-      if(bar){ bar.querySelectorAll('.fbbtn').forEach(x=>x.classList.toggle('on',x.dataset.fb===v));
-        const n=bar.querySelector('.fbnote'); if(n) n.textContent=(v==='ok'?'✅ noté correct':'❌ noté faux'); }
-      setScore(j);
-    }
+      body:JSON.stringify({verdict:v,intent:intent||'',suggest:sug||'',correct:correct||''})});
+    const j=await r.json(); if(j.status==='ok') setScore(j);
   }catch(err){}
+}
+wall.addEventListener('click', async (e)=>{
+  // ❌ -> ask the CORRECT agent (becomes a lesson). ✅ -> record directly.
+  const pick=e.target.closest('.corrbtn');
+  if(pick){
+    const bar=pick.closest('.fbbar');
+    await sendFb(pick.dataset.cid, 'bad', pick.dataset.cint||'',
+      decodeURIComponent(pick.dataset.csug||''), pick.dataset.cval);
+    if(bar) bar.innerHTML='<span class="fbnote">✅ appris : '+esc(pick.textContent)+'</span>';
+    return;
+  }
+  const b=e.target.closest('.fbbtn'); if(!b) return;
+  const id=b.dataset.fid, v=b.dataset.fb, intent=b.dataset.fint||'', sug=b.dataset.fsug||'';
+  const bar=b.closest('.fbbar');
+  if(v==='ok'){
+    await sendFb(id,'ok',intent,decodeURIComponent(sug),'');
+    if(bar){ bar.querySelectorAll('.fbbtn').forEach(x=>x.classList.add('on'));
+      const n=bar.querySelector('.fbnote'); if(n) n.textContent='✅ noté correct'; }
+    return;
+  }
+  // ❌ -> show the correct-agent picker inline
+  if(bar){
+    bar.innerHTML='<span class="fbnote">le bon agent ?</span>'
+      + FB_INTENTS.map(([val,lbl])=>'<button class="corrbtn" data-cval="'+val
+        +'" data-cid="'+id+'" data-cint="'+esc(intent)+'" data-csug="'+sug
+        +'">'+lbl+'</button>').join('');
+  }
 });
 function setScore(s){
   const el=document.getElementById('score'); if(!el||!s) return;

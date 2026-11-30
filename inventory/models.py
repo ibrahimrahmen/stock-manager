@@ -2287,6 +2287,10 @@ class DeciderFeedback(models.Model):
     verdict     = models.CharField(max_length=8, choices=VERDICTS)
     note        = models.CharField(max_length=300, blank=True)
     by_user     = models.CharField(max_length=120, blank=True)
+    # Learning: the customer's message + the CORRECT intent (set on a ❌), so the
+    # AI decider can read past corrections as examples and stop repeating them.
+    message        = models.CharField(max_length=400, blank=True)
+    correct_intent = models.CharField(max_length=40, blank=True)
     created_at  = models.DateTimeField(auto_now_add=True)
 
     class Meta:

@@ -211,6 +211,7 @@ urlpatterns = [
     path("api/ai-fallback-on-conv/<int:pk>/", views.api_ai_fallback_on_conv, name="api_ai_fallback_on_conv"),
     path("api/send-proposed/<int:pk>/", views.api_send_proposed, name="api_send_proposed"),
     path("api/decider-feedback/<int:pk>/", views.api_decider_feedback, name="api_decider_feedback"),
+    path("api/decider-reset-score/", views.api_reset_decider_score, name="api_reset_decider_score"),
     path("api/reel-book-backfill/", views.api_reel_book_backfill, name="api_reel_book_backfill"),
     path("api/send-carousel/<int:pk>/", views.api_send_carousel, name="api_send_carousel"),
     path("api/clean-media-attr/", views.api_clean_media_attr, name="api_clean_media_attr"),
