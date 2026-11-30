@@ -344,6 +344,8 @@ async function load(){
     document.getElementById('count').textContent=j.count+(document.getElementById('showall').checked?' au total':' en attente');
     document.getElementById('updated').textContent='maj '+new Date().toLocaleTimeString('fr-FR');
     setScore(j.decider_score);
+    { const _s=document.getElementById('score');
+      if(_s) _s.textContent = (j.ai_decider?'🤖 décideur IA · ':'') + _s.textContent.replace(/^🤖 décideur IA · /,''); }
     // remember scroll positions of open threads
     const pos={};
     document.querySelectorAll('.cvm').forEach(el=>{

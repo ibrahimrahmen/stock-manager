@@ -8159,12 +8159,158 @@ def _intent_from_text(low, has_photo, conv, allow_greeting=True):
     return ("other", "💬 autre")
 
 
+_AI_DECIDER_INTENTS = {
+    "price": ("price", "🏷️ prix"), "availability": ("availability", "📦 dispo"),
+    "product": ("product", "🖼️ produit"), "delivery": ("delivery", "🚚 livraison"),
+    "order": ("order", "📝 commande"), "exchange": ("exchange", "🔁 échange"),
+    "faq": ("faq", "🤖 FAQ"), "greeting": ("greeting", "👋 bonjour"),
+    "other": ("other", "💬 autre"),
+}
+
+
+def _ai_decider_enabled(conv):
+    """True when the AI intent router is on for this conversation's page. Config
+    'ai_decider_on' (default ON) gates it; scoped to Barats (PRICE_ONLY pages)."""
+    try:
+        if str(_cfg("ai_decider_on", "1")).strip().lower() in (
+                "0", "off", "false", "no", ""):
+            return False
+        sp = MESSENGER_PAGE_TO_SALESPAGE.get(
+            str(getattr(conv, "page_id", "") or ""), MESSENGER_DEFAULT_SALESPAGE)
+        return int(sp) in (PRICE_ONLY_SALESPAGES or {3})
+    except Exception:
+        return False
+
+
+def _conv_last_user_key(conv):
+    """A stable key for the customer's latest message (mid, else ts+text)."""
+    for m in reversed(conv.messages or []):
+        if m.get("from") == "user":
+            return (m.get("mid") or (str(m.get("ts", ""))
+                    + (m.get("text", "") or "")[:24]))
+    return ""
+
+
+def _classify_intent_ai(conv):
+    """AI intent router: a CHEAP model reads the recent chat and returns ONE word
+    = which agent. Returns (key,label) or None on any failure / over the daily cap
+    (caller then falls back to the keyword router). One short call per message."""
+    from django.core.cache import cache as _cc
+    import datetime as _dt
+    _k = "ai_decider_calls:%s" % _dt.date.today().isoformat()
+    try:
+        cap = int(_cfg("ai_decider_daily_cap_calls", "5000") or 5000)
+        if (_cc.get(_k) or 0) >= cap:
+            return None
+    except Exception:
+        pass
+    lines, has_client = [], False
+    for m in (conv.messages or [])[-10:]:
+        frm = m.get("from", "")
+        txt = (m.get("text") or "").strip()
+        if not txt:
+            if [u for u in (m.get("images") or []) if u and u != "local"]:
+                txt = "[photo]"
+            elif m.get("kind") in ("shared_reel", "shared_post_caption"):
+                txt = "[reel partagé]"
+            else:
+                continue
+        if m.get("from") == "system":
+            continue
+        who = "CLIENT" if frm == "user" else "NOUS"
+        if who == "CLIENT":
+            has_client = True
+        lines.append("%s: %s" % (who, txt[:200]))
+    if not has_client:
+        return None
+    system = (
+        "Tu es le routeur d'une boutique de vêtements tunisienne (Barats). Lis la "
+        "conversation et réponds par UN SEUL MOT = l'intention du DERNIER message "
+        "du CLIENT, parmi exactement:\n"
+        "price = demande le prix / combien\n"
+        "availability = demande si c'est disponible (sans couleur/modèle précis)\n"
+        "product = veut voir des produits, ou demande une couleur / un modèle / "
+        "une variante précise\n"
+        "delivery = demande le délai / quand ça arrive / la livraison\n"
+        "order = veut commander, ou donne taille / adresse / numéro\n"
+        "exchange = échange ou retour\n"
+        "faq = question fixe (qualité, où êtes-vous, voir avant de payer, merci)\n"
+        "greeting = juste un bonjour et rien d'autre\n"
+        "other = autre chose ou pas clair\n"
+        "Réponds UNIQUEMENT par le mot exact, en minuscules.")
+    try:
+        out = _claude_generate("\n".join(lines[-10:]), max_tokens=5,
+                               temperature=0.0, system=system, model=None,
+                               timeout=12)
+    except Exception:
+        out = None
+    if not out:
+        return None
+    try:
+        _cc.incr(_k)
+    except Exception:
+        try:
+            _cc.set(_k, 1, 90000)
+        except Exception:
+            pass
+    w = out.strip().lower().split()[0] if out.strip() else ""
+    return _AI_DECIDER_INTENTS.get(w)
+
+
+def _ai_decide_and_cache(conv):
+    """Run the AI router ONCE for the latest message and cache (conv,last-mid)->
+    intent, so the wall and routing reuse it without re-spending. Returns the
+    cached/fresh (key,label) or None."""
+    if not _ai_decider_enabled(conv):
+        return None
+    from django.core.cache import cache as _cc
+    key = _conv_last_user_key(conv)
+    if not key:
+        return None
+    ck = "ai_intent:%s:%s" % (getattr(conv, "id", "x"), key)
+    try:
+        hit = _cc.get(ck)
+        if hit:
+            return tuple(hit) if isinstance(hit, list) else hit
+    except Exception:
+        hit = None
+    res = _classify_intent_ai(conv)
+    if res:
+        try:
+            _cc.set(ck, list(res), 86400)
+        except Exception:
+            pass
+    return res
+
+
+def _ai_intent_from_cache(conv):
+    """The AI router's decision for the latest message, if one was cached by the
+    live run. Read-only — never calls the model (safe for the wall feed)."""
+    if not _ai_decider_enabled(conv):
+        return None
+    from django.core.cache import cache as _cc
+    key = _conv_last_user_key(conv)
+    if not key:
+        return None
+    try:
+        hit = _cc.get("ai_intent:%s:%s" % (getattr(conv, "id", "x"), key))
+        if hit:
+            return tuple(hit) if isinstance(hit, list) else hit
+    except Exception:
+        pass
+    return None
+
+
 def _classify_intent(conv):
-    """FREE keyword router. Returns (key, label). Classifies the customer's
-    LATEST burst ONLY — it never widens to older messages, because that made it
-    answer the latest message with a STALE earlier intent (e.g. a new "how do I
-    order?" got the previous "price" answer). Anything the keywords can't place
-    becomes 'other', which the AI then handles reading the full context."""
+    """Decider. When the AI router is on, use its cached decision; otherwise the
+    FREE keyword router (also the fallback when the AI didn't run). The keyword
+    router classifies the LATEST burst only (no stale-context widening)."""
+    try:
+        _ai = _ai_intent_from_cache(conv)
+        if _ai:
+            return _ai
+    except Exception:
+        pass
     text, last_photo = _customer_burst_text(conv)
     return _intent_from_text((text or "").lower(), last_photo, conv)
 
@@ -8559,8 +8705,15 @@ def api_conversations_live(request):
             r["fb"] = _last.get(r["id"], "")
     except Exception:
         pass
+    _ai_dec = False
+    try:
+        _ai_dec = (str(_cfg("ai_decider_on", "1")).strip().lower()
+                   not in ("0", "off", "false", "no", ""))
+    except Exception:
+        _ai_dec = False
     return JsonResponse({"status": "ok", "count": len(rows), "rows": rows,
-                         "hours": hours, "decider_score": _score})
+                         "hours": hours, "decider_score": _score,
+                         "ai_decider": _ai_dec})
 
 
 @login_required(login_url="/login/")
@@ -23114,6 +23267,17 @@ def api_messenger_webhook(request):
                 conv_text_all = " ".join(
                     (m.get("text") or "") for m in (conv.messages or []))
                 has_phone_now = bool(_extract_tn_phone(conv_text_all))
+
+                # AI DECIDER: when on (Barats), run the AI router ONCE for this
+                # incoming message and cache its decision, so every _classify_intent
+                # below (routing) and the wall reuse it with no extra model call.
+                # Falls back to the keyword router on any failure / over the cap.
+                if not is_echo and not _reply_dup and (
+                        (text or "").strip() or images):
+                    try:
+                        _ai_decide_and_cache(conv)
+                    except Exception:
+                        pass
 
                 # --- Auto-reply bot (Étape 1): answer questions in Tunisian
                 # Arabic BEFORE a phone number arrives. Gated by env flag. The
