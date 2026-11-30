@@ -8867,6 +8867,13 @@ def _ai_fallback_brain(conv, page=None, model=None):
         "AUTONOMIE : réponds toi-même à la plupart des messages. Mets "
         "needs_human=true UNIQUEMENT pour une réclamation, un remboursement, un "
         "échange, ou un message vraiment confus. "
+        "COMMANDE (TRÈS IMPORTANT) : si le client VEUT COMMANDER / est prêt à "
+        "acheter / demande comment commander / dit qu'il va passer commande (ex: "
+        "« باهي تا نعدي », « بش نعدي », « n3addi », « kifech n3addi commande », "
+        "« نشري », « je commande »), NE rédige PAS ta propre réponse — mets "
+        "wants_order=true et laisse reply vide (\"\"). Le système enverra lui-même "
+        "la phrase FIXE qui demande la taille, l'adresse et le numéro. Tu ne dois "
+        "JAMAIS réécrire cette demande toi-même. "
         "RÈGLE ABSOLUE : n'invente JAMAIS un prix, une date de livraison précise, "
         "ni une promotion — aucun chiffre de ta part. MAIS ne réponds JAMAIS par "
         "une phrase vide du type « l'agent va te répondre sur le prix » : c'est "
@@ -8893,8 +8900,9 @@ def _ai_fallback_brain(conv, page=None, model=None):
         "STYLE : très court (une ligne, style SMS ~6 à 14 mots), chaleureux, "
         "direct, un seul 🤍 à la fin. "
         "Réponds UNIQUEMENT en JSON : "
-        '{"needs_human": true|false, "summary": "<ce que veut le client, 1 ligne '
-        'en français>", "reply": "<réponse courte dans la langue du client>"}'
+        '{"needs_human": true|false, "wants_order": true|false, "summary": "<ce '
+        'que veut le client, 1 ligne en français>", "reply": "<réponse courte '
+        'dans la langue du client, ou \"\" si wants_order=true>"}'
     )
     prompt = "Conversation:\n%s\n\nJSON:" % transcript
     errbox = []
@@ -8925,8 +8933,22 @@ def _ai_fallback_brain(conv, page=None, model=None):
     # Defensive: a reply that still looks like JSON/our own schema is never sent.
     if _rep.startswith("{") or '"needs_human"' in _rep or '"summary"' in _rep:
         _rep = ""
+    # ORDER HANDOFF: the brain UNDERSTOOD the client wants to order, but it must
+    # NOT answer in its own words — the owner's rule is that an order intent always
+    # gets the FIXED how-to-order FAQ line (taille + adresse + numéro). So when the
+    # brain flags wants_order, we REPLACE its free text with that fixed line (empty
+    # only if the order is already complete). This is the "send it to the FAQ"
+    # behaviour: GPT classifies, the fixed reply answers.
+    _wants_order = bool(d.get("wants_order", False))
+    if _wants_order and not bool(d.get("needs_human", False)):
+        try:
+            _fixed = _order_agent_line(conv) or ""
+        except Exception:
+            _fixed = ""
+        _rep = _fixed
     return {
         "needs_human": bool(d.get("needs_human", True)),
+        "wants_order": _wants_order,
         "summary": (d.get("summary") or "").strip()[:300],
         "reply": _rep,
         "model": _used,
