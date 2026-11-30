@@ -8589,6 +8589,14 @@ def api_conversations_live(request):
     kept = []
     for c in qs:
         msgs = c.messages or []
+        # Which page texts appear MORE THAN ONCE = Meta echoes of our own sends.
+        # (A human team reply has unique text, so it is NOT treated as an echo.)
+        _pcount = {}
+        for _m in msgs:
+            if _m.get("from") == "page":
+                _tt = " ".join((_m.get("text") or "").split())
+                if _tt:
+                    _pcount[_tt] = _pcount.get(_tt, 0) + 1
         last = None
         for m in reversed(msgs):
             # SYSTEM notes (ad referral, shared-post caption, raw attachment) are
@@ -8596,16 +8604,15 @@ def api_conversations_live(request):
             # think WE spoke last and wrongly show "répondu".
             if m.get("from") == "system":
                 continue
-            # Meta ECHOES our own sends back (a real mid, no marker) and the FB
-            # page's NATIVE auto-replies also arrive as page messages — neither is
-            # a genuine reply from OUR system, so skip them. Otherwise an echo
-            # buries a customer who is actually still waiting (e.g. Njeh's "3adit
-            # commende" looked answered by an echo of an earlier prompt). Our own
-            # sends have mid="" and a marker (faq/bot/manual/greeting/…).
+            # Skip only a Meta ECHO of our own send: a page message with a real
+            # mid, no marker, AND whose text DUPLICATES an earlier page message
+            # (so it's a re-delivery, not a genuine reply). A human team reply
+            # has unique text and IS kept (so handled chats don't look waiting).
             if (m.get("from") == "page" and m.get("mid")
                     and not (m.get("faq") or m.get("bot") or m.get("manual")
                              or m.get("greeting") or m.get("autoreply")
-                             or m.get("phonefix") or m.get("carousel"))):
+                             or m.get("phonefix") or m.get("carousel"))
+                    and _pcount.get(" ".join((m.get("text") or "").split()), 0) > 1):
                 continue
             # A PHOTO (image, no text) is a real message too — a customer whose
             # last action was sending a photo is WAITING on us. Looking only at
@@ -8901,6 +8908,7 @@ def api_decider_feedback(request, pk):
                          "pct": (round(100.0 * ok / tot) if tot else 0)})
 
 
+@csrf_exempt
 @login_required(login_url="/login/")
 def api_reset_decider_score(request):
     """Reset the decider score window to NOW (non-destructive — old ratings are
