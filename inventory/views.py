@@ -3777,6 +3777,40 @@ def _is_trivial_ack(text):
     return core == ""
 
 
+_ACK_WORDS = {
+    # Tunisian / French "ok / fine / thanks-ish / got it" — a pure acknowledgement
+    "ok", "oki", "oki", "okey", "okay", "oky", "okk", "okkk", "oke",
+    "daccord", "dacor", "dakor", "dacord", "dac",
+    "sahit", "sa7it", "sahhit", "sahha", "sa7a", "s7a",
+    "nishan", "nichan", "nishen", "tmem", "tamem", "tmam", "tamam",
+    "baraka", "barkallah", "mrigel", "top", "parfait", "nickel", "bien",
+    "bon", "mzyen", "mezyen", "behi", "behy",
+    "باهي", "اوكي", "اوك", "صحيت", "صحة", "نيشان", "تمام", "بركة", "توب",
+    "مريڨل", "مزيان",
+}
+
+
+def _is_bare_ack(text):
+    """True for a throwaway acknowledgement — emoji/symbol only, or just a short
+    'ok' / 'sahit' / 'باهي' / 'd'accord' (≤2 ack words, nothing else). The
+    customer is only acknowledging, so a one-word 'marhbé' is friendlier than
+    silence and is NEVER the spammy repeated ASK (it carries no order request).
+    'merci' is deliberately NOT here — it already gets the thanks FAQ reply."""
+    t = (text or "").strip()
+    if not t:
+        return False
+    if _is_trivial_ack(t):  # emoji / symbols only
+        return True
+    import re as _r
+    core = _r.sub(r"[^\w]+", " ", t, flags=_r.UNICODE).strip().lower()
+    if not core:
+        return True
+    words = core.split()
+    if not words or len(words) > 2:
+        return False
+    return all(w in _ACK_WORDS for w in words)
+
+
 def _bot_reply(conv):
     """Generate a short Tunisian-Arabic bot reply to the latest customer
     message, using the conversation so far. Returns the reply text or None.
@@ -23892,6 +23926,29 @@ def api_messenger_webhook(request):
                                                    _ans, platform)
                 except Exception:
                     pass
+
+                # Bare acknowledgement ("ok" / "👍" / "باهي" / "sahit"...) that
+                # nothing else answered: a warm one-word "marhbé" is friendlier
+                # than silence — and it is NEVER the spammy repeated ASK, because
+                # it carries no order request. Deduped (two acks in a row don't
+                # both get a marhbé) and Barats-only. The 10s _delayed_autoreply
+                # still cancels if a human replies first.
+                if (_price_only_on and not _faq_fired and not is_echo
+                        and not _reply_dup and not images
+                        and _is_bare_ack(text)):
+                    _acked = any(
+                        m.get("from") == "page" and m.get("ack")
+                        for m in (conv.messages or [])[-4:])
+                    if not _acked:
+                        _amsg = "Marhbé khouya 🤍"
+                        _faq_fired = True
+                        _mm = conv.messages or []
+                        _mm.append({"from": "page", "text": _amsg, "ts": "",
+                                    "mid": "", "ack": True})
+                        conv.messages = _mm
+                        conv.save(update_fields=["messages", "updated_at"])
+                        _delayed_autoreply(conv.id, page_id, sender_id,
+                                           _amsg, platform)
 
                 # Incomplete phone: the customer clearly tried to send their
                 # number but it's not a valid 8-digit Tunisian mobile (e.g. only
