@@ -2108,46 +2108,69 @@ def _delayed_price_autoreply(conv_id, page_id, sender_id, platform=""):
 
     def _worker():
         try:
-            _t.sleep(MESSENGER_AUTOREPLY_DELAY)
             from .models import (MessengerConversation as _MC,
                                  SalesPage as _SP)
-            _c = _MC.objects.filter(pk=conv_id).first()
-            if not _c:
-                return
-            msgs = _c.messages or []
-            # Index of the customer's LAST real (text/photo) message.
-            _lu = -1
-            for _i in range(len(msgs) - 1, -1, -1):
-                _m = msgs[_i]
-                if _m.get("from") == "user" and (
-                        (_m.get("text") or "").strip()
-                        or [u for u in (_m.get("images") or [])
-                            if u and u != "local"]):
-                    _lu = _i
-                    break
-            # Already answered after it (human echo OR our own)? -> stay silent.
-            for _m in msgs[_lu + 1:]:
-                if _m.get("from") == "page" and (_m.get("text") or "").strip():
+            # RETRY over ~a minute, not one shot: the ad referral for an IG
+            # OPEN_THREAD ad (and a shared post's caption) often attributes a few
+            # seconds AFTER the "Prix?" text, and a Meta ad-copy fetch can fail
+            # transiently. A single 10s resolve then saw no price and gave up,
+            # leaving the price on the wall but never auto-sent. So we re-resolve a
+            # few times until the ad/price lands, stopping as soon as we send or a
+            # human replies. Cheap results (ad/fingerprint) hit on the first pass;
+            # only ad_text (needs the Meta fetch) uses the later passes.
+            _waits = [MESSENGER_AUTOREPLY_DELAY, 15, 25]  # ~10s, 25s, 50s total
+            for _attempt, _w in enumerate(_waits):
+                _t.sleep(_w)
+                _c = _MC.objects.filter(pk=conv_id).first()
+                if not _c:
                     return
-            sp_id = MESSENGER_PAGE_TO_SALESPAGE.get(
-                str(_c.page_id or ""), MESSENGER_DEFAULT_SALESPAGE)
-            if not _price_only_enabled(sp_id):
-                return
-            _pg = _SP.objects.filter(pk=sp_id).first()
-            _tr = _price_agent_trace(_c, _pg, allow_vision=False,
-                                     allow_photo_tiers=True)
-            if _tr.get("resolved_by") not in (
-                    "ad", "ad_text", "fingerprint", "ask_photo"):
-                return
-            _ans = _tr.get("reply") or ""
-            if not _ans:
-                return
-            if _messenger_send_text(page_id, sender_id, _ans, platform):
-                mm = _c.messages or []
-                mm.append({"from": "page", "text": _ans, "ts": "",
-                           "mid": "", "faq": _ans})
-                _c.messages = mm
-                _c.save(update_fields=["messages", "updated_at"])
+                msgs = _c.messages or []
+                # Index of the customer's LAST real (text/photo) message.
+                _lu = -1
+                for _i in range(len(msgs) - 1, -1, -1):
+                    _m = msgs[_i]
+                    if _m.get("from") == "user" and (
+                            (_m.get("text") or "").strip()
+                            or [u for u in (_m.get("images") or [])
+                                if u and u != "local"]):
+                        _lu = _i
+                        break
+                # Already answered after it (human echo OR our own)? -> stop.
+                _answered = any(
+                    _m.get("from") == "page" and (_m.get("text") or "").strip()
+                    for _m in msgs[_lu + 1:])
+                if _answered:
+                    return
+                sp_id = MESSENGER_PAGE_TO_SALESPAGE.get(
+                    str(_c.page_id or ""), MESSENGER_DEFAULT_SALESPAGE)
+                if not _price_only_enabled(sp_id):
+                    return
+                _pg = _SP.objects.filter(pk=sp_id).first()
+                _tr = _price_agent_trace(_c, _pg, allow_vision=False,
+                                         allow_photo_tiers=True)
+                _by = _tr.get("resolved_by")
+                _ans = _tr.get("reply") or ""
+                # A real PRICE answer (ad / ad_text / fingerprint) sends on any
+                # pass. ask_photo (no price found) is the WEAK fallback — only send
+                # it on the LAST pass, so a late-landing ad price still wins over
+                # "send us a photo".
+                _is_price_ans = _by in ("ad", "ad_text", "fingerprint")
+                if _is_price_ans and _ans:
+                    if _messenger_send_text(page_id, sender_id, _ans, platform):
+                        mm = _c.messages or []
+                        mm.append({"from": "page", "text": _ans, "ts": "",
+                                   "mid": "", "faq": _ans})
+                        _c.messages = mm
+                        _c.save(update_fields=["messages", "updated_at"])
+                    return
+                if _by == "ask_photo" and _ans and _attempt == len(_waits) - 1:
+                    if _messenger_send_text(page_id, sender_id, _ans, platform):
+                        mm = _c.messages or []
+                        mm.append({"from": "page", "text": _ans, "ts": "",
+                                   "mid": "", "faq": _ans})
+                        _c.messages = mm
+                        _c.save(update_fields=["messages", "updated_at"])
+                    return
         except Exception:
             pass
 
