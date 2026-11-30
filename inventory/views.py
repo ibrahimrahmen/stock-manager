@@ -856,14 +856,23 @@ def _price_agent_trace(conv, page, allow_vision=True, allow_photo_tiers=True,
                     _res = _identify_offer_for_conv(conv, page)
                 except Exception:
                     _res = None
+                _vscore = (_res or {}).get("score")
+                if _vscore is not None:
+                    trace["vision_score"] = _vscore
+                    s3["score"] = _vscore
                 if _res and _res.get("confident") and _res.get("offer"):
                     offer, by = _res["offer"], "vision"
                     s3["found"] = True
                     s3["offer"] = _res["offer"].name
+                    if _vscore is not None:
+                        s3["why"] = "correspondance %s%%" % _vscore
                 else:
                     s3["found"] = False
-                    s3["why"] = ((_res or {}).get("note")
-                                 or "pas sûr du produit sur la photo")
+                    _wh = ((_res or {}).get("note")
+                           or "pas sûr du produit sur la photo")
+                    if _vscore is not None:
+                        _wh = "%s (correspondance %s%%)" % (_wh, _vscore)
+                    s3["why"] = _wh
             else:
                 s3["tried"] = False
                 s3["found"] = False
@@ -2808,11 +2817,13 @@ def _match_product_by_image_once(local_images, url_images, offers_data, model=No
             "colle."
         )
         pick_prompt2 = (pick_prompt
-            + "\n\nFormat: le numéro, une virgule, puis 'sur' si la "
-            "caractéristique distinctive colle nettement, ou 'pasur' si "
-            "plusieurs candidats ont le même motif et tu hésites vraiment. "
-            "Ex: '3,sur' ou '5,pasur'.")
-        pick = _claude_generate(pick_prompt2, max_tokens=12, temperature=0.0,
+            + "\n\nFormat: le numéro, une virgule, 'sur' si la "
+            "caractéristique distinctive colle nettement ou 'pasur' si "
+            "plusieurs candidats ont le même motif et tu hésites vraiment, "
+            "une virgule, puis un SCORE de 0 à 100 = à quel point la photo "
+            "correspond À CE produit (100 = identique sûr, 70 = probable, "
+            "40 = douteux, 0 = aucun). Ex: '3,sur,92' ou '5,pasur,55'.")
+        pick = _claude_generate(pick_prompt2, max_tokens=14, temperature=0.0,
                                 image_urls=url_images or None,
                                 local_images=local_images or None,
                                 max_images=1, model=_mdl)
@@ -2825,8 +2836,17 @@ def _match_product_by_image_once(local_images, url_images, offers_data, model=No
             return {"_seen": seen, "_no_candidate": True}
         chosen = candidates[idx - 1]
         confident = ("pasur" not in pick and "pas sur" not in pick)
+        # Correspondence score = the LAST number in the reply (0-100). The first
+        # number is the candidate index, so take the trailing one; clamp to 0-100.
+        _score = None
+        _nums = _re.findall(r"\d+", pick)
+        if len(_nums) >= 2:
+            try:
+                _score = max(0, min(100, int(_nums[-1])))
+            except Exception:
+                _score = None
         return {"name": chosen["name"], "price": chosen["price"],
-                "confident": confident, "_seen": seen}
+                "confident": confident, "_seen": seen, "score": _score}
     except Exception:
         return None
 
@@ -3486,7 +3506,8 @@ def _identify_offer_for_conv(conv, page=None, persist=False):
 
     out = {"name": None, "price": None, "confident": False, "_seen": "",
            "offer": None, "note": "", "match_local": match_local,
-           "match_urls": match_urls, "_has_customer_photo": has_customer_photo}
+           "match_urls": match_urls, "_has_customer_photo": has_customer_photo,
+           "score": None}
 
     # STEP 1 — is the product image the AD's product?
     is_ad_product = False
@@ -3570,6 +3591,9 @@ def _identify_offer_for_conv(conv, page=None, persist=False):
             if _m2.get("name") and (_m2.get("confident") or not match.get("name")):
                 match = _m2
         out["_seen"] = match.get("_seen", "") or ""
+        # Correspondence score (0-100) from the visual pick, surfaced to the UI.
+        if match.get("score") is not None:
+            out["score"] = match.get("score")
         if match.get("name"):
             cat_offer = (
                 Offer.objects.filter(name__iexact=match["name"], is_active=True).first()

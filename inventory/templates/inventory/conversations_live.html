@@ -60,6 +60,11 @@
   .anbox{margin-top:6px;border:0.5px solid var(--border);border-radius:8px;padding:7px 8px;background:#fff;}
   .anstep{font-size:11px;color:var(--muted);margin:2px 0;}
   .anstep b{color:var(--ink);}
+  .scbadge{display:inline-block;padding:0 6px;border-radius:9px;font-size:10px;
+    font-weight:700;margin-left:4px;vertical-align:middle;}
+  .scbadge.sc-hi{background:var(--greenbg);color:var(--green);}
+  .scbadge.sc-mid{background:#fff3cd;color:#9a6b00;}
+  .scbadge.sc-lo{background:#fdecea;color:#b3261e;}
   .anreply{border-radius:8px;padding:5px 8px;margin-top:5px;font-size:12px;white-space:pre-wrap;}
   .anreply.ok{background:var(--greenbg);color:var(--green);}
   .anreply.ask{background:var(--graybg);color:var(--ink);}
@@ -174,7 +179,12 @@ function analysisHtml(tr, id){
   (tr.steps||[]).forEach(s=>{
     if(s.tier===0) return;
     const ic = s.found?'✅':(s.tried===false?'⚪':'❌');
-    const d = s.found?('<b>'+esc(s.offer||'')+'</b>'):esc(s.why||'');
+    let d = s.found?('<b>'+esc(s.offer||'')+'</b>'):esc(s.why||'');
+    if(s.score!==undefined && s.score!==null){
+      const sc = s.score;
+      const cls = sc>=70?'sc-hi':(sc>=40?'sc-mid':'sc-lo');
+      d += ' <span class="scbadge '+cls+'">correspondance '+sc+'%</span>';
+    }
     h+='<div class="anstep">'+ic+' '+esc(s.name)+' — '+d+'</div>';
   });
   const ok = ['ad','ad_text','fingerprint','vision'].includes(tr.resolved_by);
