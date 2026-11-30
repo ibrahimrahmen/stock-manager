@@ -2415,7 +2415,7 @@ def _describe_product_image(product):
     description or '' on failure."""
     try:
         vs = list(product.variants.filter(image__isnull=False)
-                  .exclude(image="")[:3])
+                  .exclude(image="")[:10])
         paths = []
         labels = []
         for v in vs:
@@ -2461,7 +2461,8 @@ def _describe_product_image(product):
                     t = t[len(junk):]
             return t.strip().lstrip("#:").strip()
         desc = _claude_generate(prompt, max_tokens=250, temperature=0.2,
-                                local_images=paths)
+                                local_images=paths, max_images=10,
+                                model=_vision_model())
         desc = _clean_desc(desc)
         if desc:
             product.description = desc[:500]
@@ -8685,8 +8686,14 @@ def _ai_fallback_brain(conv, page=None, model=None):
         "RÈGLE ABSOLUE : n'invente JAMAIS un prix, une date de livraison précise, "
         "ni une promotion. Si on te le demande, reste vague et laisse l'agent "
         "prix/livraison répondre — ne donne aucun chiffre toi-même. "
-        "LANGUE : réponds dans la langue du client — arabizi tunisien par défaut, "
-        "français s'il écrit en français, arabe s'il écrit en arabe. "
+        "LANGUE : réponds dans la langue du client — tunisien (darija) par défaut "
+        "en arabizi (lettres latines), français s'il écrit en français. S'IL ÉCRIT "
+        "EN ARABE, réponds en ARABE TUNISIEN (darija), JAMAIS en arabe "
+        "classique/MSA — tu parles comme un vendeur tunisien dans un DM, pas comme "
+        "un livre. Darija obligatoire : dis 'اي'/'ايه' (PAS 'نعم'), 'تنجم' (PAS "
+        "'تستطيع'/'يمكنك'), 'برشا' (PAS 'كثيرا'), 'توة'/'تو' (PAS 'الآن'), "
+        "'الكولي', 'متاع', 'باهي', 'نحكيولك'. INTERDIT l'arabe classique : jamais "
+        "'نعم، سوف، الآن، يمكنك، حضرتك، سوف نقوم'. "
         "STYLE : très court (une ligne, style SMS ~6 à 14 mots), chaleureux, "
         "direct, un seul 🤍 à la fin. "
         "Réponds UNIQUEMENT en JSON : "
@@ -19731,6 +19738,25 @@ def api_product_create(request):
             _save_product_variants(request, p)
     except Exception as e:
         return JsonResponse({"status": "error", "message": str(e)[:200]}, status=400)
+    # AUTO-DESCRIPTION: if the user left the description blank, write it from the
+    # photos they just uploaded — so every new product is Vision-ready without a
+    # manual "Générer" click (test AND production, since this is the one create
+    # endpoint). Runs in the background so saving stays instant; the text fills
+    # in a few seconds later. Reads up to 10 photos (all colours).
+    if not (p.description or "").strip():
+        def _auto_desc(pid):
+            try:
+                from .models import Product as _P
+                _pp = _P.objects.filter(pk=pid).first()
+                if _pp:
+                    _describe_product_image(_pp)
+            except Exception:
+                pass
+        try:
+            import threading as _th
+            _th.Thread(target=_auto_desc, args=(p.id,), daemon=True).start()
+        except Exception:
+            pass
     log_action(request.user, AuditLog.CREATE,
                description=f"Produit créé : {name} ({code})", request=request,
                target_model="Product", target_id=p.id)
@@ -19815,7 +19841,7 @@ def api_product_generate_description(request):
     tmp_paths = []
     imgs = request.FILES.getlist("image")  # one per colour variant with a photo
     if imgs:
-        for im in imgs[:4]:  # cap at 4 photos to control vision cost
+        for im in imgs[:10]:  # read all the offer's photos (ceiling 10)
             suffix = _os.path.splitext(im.name)[1] or ".jpg"
             fd, tp = tempfile.mkstemp(suffix=suffix)
             with _os.fdopen(fd, "wb") as fh:
@@ -19829,7 +19855,7 @@ def api_product_generate_description(request):
         if pid:
             from .models import ProductVariant
             for v in (ProductVariant.objects.filter(product_id=pid)
-                      .exclude(image="").exclude(image__isnull=True)[:4]):
+                      .exclude(image="").exclude(image__isnull=True)[:10]):
                 try:
                     local_images.append(v.image.path)
                 except Exception:
@@ -19845,12 +19871,12 @@ def api_product_generate_description(request):
             if o and not local_images:  # fall back to the offer's product photos
                 for op in o.products.all():
                     for v in (ProductVariant.objects.filter(product_id=op.product_id)
-                              .exclude(image="").exclude(image__isnull=True)[:4]):
+                              .exclude(image="").exclude(image__isnull=True)[:10]):
                         try:
                             local_images.append(v.image.path)
                         except Exception:
                             pass
-                    if len(local_images) >= 4:
+                    if len(local_images) >= 10:
                         break
     if not local_images:
         return JsonResponse({"status": "error",
@@ -19879,7 +19905,8 @@ def api_product_generate_description(request):
     errs = []
     try:
         text = _claude_generate(prompt, max_tokens=500, temperature=0.3,
-                                local_images=local_images, max_images=4, errbox=errs)
+                                local_images=local_images, max_images=10,
+                                errbox=errs, model=_vision_model())
     finally:
         for tp in tmp_paths:
             try:
@@ -19893,7 +19920,7 @@ def api_product_generate_description(request):
     return JsonResponse({"status": "ok", "description": text.strip()})
 
 
-def _offer_desc_photos(offer, cap=4):
+def _offer_desc_photos(offer, cap=10):
     """All local photo paths for an offer, best-for-matching first: the per-colour
     OfferImage photos (the ensemble worn together), then the offer's main image,
     then the products' variant photos as a fallback. Capped to control vision
@@ -19934,7 +19961,7 @@ def _offer_desc_photos(offer, cap=4):
     return paths[:cap]
 
 
-def _generate_offer_description(offer, cap=4):
+def _generate_offer_description(offer, cap=10):
     """Write a DISTINCTIVE, design-focused English description of an offer FROM
     its photos, so the text matcher can tell it apart from look-alikes. Returns
     (text, "") on success or (None, reason). Describes the DESIGN that identifies

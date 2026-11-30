@@ -351,8 +351,9 @@ async function generateDescription(){
   let nImages = 0;
   for(const row of document.querySelectorAll('#variants-wrap .variant-row')){
     if(row.dataset.removed === '1') continue;
-    const f = row.querySelector('.v-image').files[0];
-    if(f && nImages < 4){ fd.append('image', f); nImages++; }  // all colours
+    const vi = row.querySelector('.v-image');
+    const f = vi && vi.files[0];
+    if(f && nImages < 10){ fd.append('image', f); nImages++; }  // all photos
   }
   if(nImages === 0){
     if(editingId){ fd.append('product_id', editingId); }  // uses saved variant photos
@@ -367,6 +368,20 @@ async function generateDescription(){
   }catch(e){ alert('Réseau : '+e.message); }
   finally{ btn.disabled = false; btn.textContent = orig; }
 }
+
+// AUTO-GENERATE: when the user adds a colour photo and the description is still
+// empty, write it automatically (no need to click « Générer »). Debounced so
+// adding several photos in a row triggers ONE generation that reads them all.
+let _autoDescTimer = null;
+document.getElementById('variants-wrap').addEventListener('change', function(e){
+  const t = e.target;
+  if(!t || !t.classList || !t.classList.contains('v-image')) return;
+  if(!t.files || !t.files[0]) return;
+  const desc = document.getElementById('p-desc');
+  if(desc && desc.value.trim()) return;  // keep a description the user typed
+  clearTimeout(_autoDescTimer);
+  _autoDescTimer = setTimeout(generateDescription, 1500);
+});
 
 async function archiveProduct(id, name, isArchived){
   if(!confirm((isArchived?'Réactiver':'Archiver')+` le produit « ${name} » ?`)) return;
