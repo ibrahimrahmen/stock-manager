@@ -1414,6 +1414,10 @@ _CONFIG_SECTIONS = [
     ("Intelligence artificielle", "✨", [
         ("ANTHROPIC_API_KEY", "Clé API Claude (Anthropic)", True),
         ("ANTHROPIC_MODEL", "Modèle Claude (déf. claude-haiku-4-5-20251001 — le moins cher)", False),
+        ("OPENAI_API_KEY", "Clé API OpenAI (GPT). Dès qu'elle est remplie, l'AGENT (décideur + réponses vente + analyse photo) passe sur GPT. La collecte des commandes reste sur Claude.", True),
+        ("agent_provider", "Interrupteur de secours : mettez 'claude' pour forcer l'agent à rester sur Claude MÊME si la clé OpenAI est remplie. Vide = GPT dès que la clé OpenAI existe.", False),
+        ("OPENAI_MODEL", "Modèle GPT pour le décideur + les réponses (déf. gpt-4o-mini — le moins cher).", False),
+        ("OPENAI_VISION_MODEL", "Modèle GPT pour l'analyse des photos (déf. gpt-4o-mini, qui voit les images).", False),
         ("bot_use_vision", "Analyse des photos par le bot (1 = oui / 0 = non). Mettez 0 pour NE PLUS envoyer les photos clients à Claude (le bot répond en texte seulement) — c'est ce qui coûte cher.", False),
         ("ANTHROPIC_VISION_STRONG_MODEL", "Modèle fort pour les photos difficiles (déf. Sonnet, cher). Mettez claude-haiku-4-5-20251001 pour payer Haiku seulement.", False),
         ("GEMINI_API_KEY", "Clé API Gemini", True),
@@ -5204,13 +5208,191 @@ def _downscale_for_vision(raw, max_edge=1024, quality=80):
         return None
 
 
+def _is_openai_model(m):
+    """True when a model name belongs to OpenAI (GPT / o-series). Used to route
+    _claude_generate calls that carry such a model to the OpenAI API instead."""
+    m = (m or "").strip().lower()
+    return m.startswith(("gpt-", "gpt4", "gpt5", "o1", "o3", "o4",
+                         "chatgpt", "ft:gpt"))
+
+
+def _agent_on():
+    """True when the customer-facing AGENT (decider + sales replies + photo
+    Vision) should run on OpenAI/GPT instead of Claude.
+
+    Rule: ON as soon as an OpenAI key is configured — unless the operator set
+    the kill-switch `agent_provider` to 'claude' to force a stay on Claude even
+    with a key present. Order capture + the rule agents NEVER consult this; they
+    always stay on Claude."""
+    try:
+        if str(_cfg("agent_provider", "")).strip().lower() in (
+                "claude", "anthropic", "off", "0", "no"):
+            return False
+        return bool(_cfg("OPENAI_API_KEY", "").strip())
+    except Exception:
+        return False
+
+
+def _openai_model():
+    """GPT model for the decider + sales replies (cheap default: gpt-4o-mini)."""
+    return (_cfg("OPENAI_MODEL", "")
+            or os.environ.get("OPENAI_MODEL", "")
+            or "gpt-4o-mini").strip()
+
+
+def _openai_vision_model():
+    """GPT model for photo analysis (gpt-4o-mini sees images and is cheap)."""
+    return (_cfg("OPENAI_VISION_MODEL", "")
+            or _cfg("OPENAI_MODEL", "")
+            or "gpt-4o-mini").strip()
+
+
+def _agent_generate(prompt, **kwargs):
+    """THE CONVERSATIONAL AGENT model. Decider + sales replies call this instead
+    of _claude_generate: it runs on OpenAI when the owner switched the provider
+    (key present + no kill-switch), otherwise on Claude. Photo Vision routes
+    itself through _vision_model(). Order capture must NOT call this."""
+    if _agent_on() and not kwargs.get("model"):
+        kwargs["model"] = _openai_model()
+    return _claude_generate(prompt, **kwargs)
+
+
+def _openai_generate(prompt, max_tokens=1024, temperature=0.0, cached_prefix=None,
+                     image_urls=None, local_images=None, max_images=3,
+                     errbox=None, system=None, model=None, timeout=15):
+    """Call the OpenAI Chat Completions API. Returns text or None. Mirrors
+    _claude_generate so it is a drop-in for the agent (decider / sales replies /
+    photo Vision). Reads OPENAI_API_KEY. Images go as base64 data URLs. On ANY
+    OpenAI failure it falls back to Claude, so the bot never goes silent because
+    OpenAI had a hiccup or ran out of credit."""
+    import urllib.request as _ureq
+    import json as _json
+    import base64 as _b64
+    api_key = _cfg("OPENAI_API_KEY", "").strip()
+    if not prompt:
+        return None
+
+    def _claude_fallback(tag):
+        if errbox is not None:
+            errbox.append(tag)
+        return _claude_generate(
+            prompt, max_tokens=max_tokens, temperature=temperature,
+            cached_prefix=cached_prefix, image_urls=image_urls,
+            local_images=local_images, max_images=max_images, errbox=errbox,
+            system=system,
+            model=os.environ.get("ANTHROPIC_MODEL", "claude-haiku-4-5-20251001"),
+            timeout=timeout)
+
+    if not api_key:
+        return _claude_fallback("OPENAI_API_KEY manquant — bascule Claude")
+    model = (model or _openai_model()).strip()
+
+    _img_parts = []
+
+    def _append_img(_raw):
+        _ds = _downscale_for_vision(_raw)
+        if _ds is not None:
+            _raw, _mt = _ds
+        elif _raw[:3] == b"\xff\xd8\xff":
+            _mt = "image/jpeg"
+        elif _raw[:8] == b"\x89PNG\r\n\x1a\n":
+            _mt = "image/png"
+        elif _raw[:6] in (b"GIF87a", b"GIF89a"):
+            _mt = "image/gif"
+        elif _raw[:4] == b"RIFF" and _raw[8:12] == b"WEBP":
+            _mt = "image/webp"
+        else:
+            _mt = "image/jpeg"
+        _img_parts.append({
+            "type": "image_url",
+            "image_url": {"url": "data:%s;base64,%s" % (
+                _mt, _b64.b64encode(_raw).decode("ascii"))},
+        })
+
+    for _u in (image_urls or [])[:max_images]:
+        if not _u:
+            continue
+        try:
+            _ireq = _ureq.Request(_u, headers={"User-Agent": "Mozilla/5.0"})
+            with _ureq.urlopen(_ireq, timeout=10) as _ir:
+                _append_img(_ir.read())
+        except Exception:
+            continue
+    for _lp in (local_images or [])[:max_images]:
+        if not _lp:
+            continue
+        try:
+            with open(_lp, "rb") as _lf:
+                _append_img(_lf.read())
+        except Exception:
+            continue
+
+    _utext = prompt if not cached_prefix else (cached_prefix + "\n\n" + prompt)
+    _ucontent = ([{"type": "text", "text": _utext}] + _img_parts
+                 if _img_parts else _utext)
+    messages = []
+    if system:
+        messages.append({"role": "system", "content": system})
+    messages.append({"role": "user", "content": _ucontent})
+    body = {"model": model, "messages": messages, "max_tokens": max_tokens}
+    if temperature is not None:
+        body["temperature"] = temperature
+    data = _json.dumps(body).encode("utf-8")
+    url = "https://api.openai.com/v1/chat/completions"
+    for retry in range(3):
+        try:
+            req = _ureq.Request(url, data=data, method="POST")
+            req.add_header("Content-Type", "application/json")
+            req.add_header("Authorization", "Bearer " + api_key)
+            with _ureq.urlopen(req, timeout=timeout) as resp:
+                rd = _json.loads(resp.read().decode("utf-8"))
+            _ch = rd.get("choices") or []
+            txt = ""
+            if _ch:
+                txt = ((_ch[0].get("message") or {}).get("content") or "").strip()
+            if txt:
+                return txt
+            break  # empty → fall back to Claude
+        except Exception as e:
+            es = str(e)
+            try:
+                if hasattr(e, "read"):
+                    es = es + " | " + e.read().decode("utf-8", "replace")[:300]
+            except Exception:
+                pass
+            _esl = es.lower()
+            # Newer models: some reject `temperature`, some want
+            # `max_completion_tokens` instead of `max_tokens`. Adapt and retry.
+            if "temperature" in _esl and "temperature" in body and retry < 2:
+                body.pop("temperature", None)
+                data = _json.dumps(body).encode("utf-8")
+                continue
+            if "max_completion_tokens" in _esl and "max_tokens" in body and retry < 2:
+                body["max_completion_tokens"] = body.pop("max_tokens")
+                data = _json.dumps(body).encode("utf-8")
+                continue
+            if errbox is not None:
+                errbox.append(es[:400])
+            if "429" in es:
+                break
+            if (("500" in es or "502" in es or "503" in es)
+                    or ("timed out" in _esl and timeout <= 15)) and retry < 2:
+                import time as _t
+                _t.sleep(1 + retry)
+                continue
+            break
+    return _claude_fallback("→ bascule Claude")
+
+
 def _vision_model():
     """Model for the photo-identification steps (describe + pick + classify).
-    Defaults to the same model as everything else (Haiku, cheap), but can be set
-    to a STRONGER model via config ANTHROPIC_VISION_MODEL so hard look-alike
-    photo calls (e.g. two very similar 'Casa' sets) are decided by a better
-    model, while normal text replies stay on the cheap model. Cost rises only on
-    the few photo calls, not on every message."""
+    When the agent runs on OpenAI (_agent_on) this returns a GPT vision model so
+    photo recognition moves to GPT; _claude_generate then routes it to the
+    OpenAI API automatically. Otherwise it stays on Claude (Haiku by default,
+    or a stronger model via ANTHROPIC_VISION_MODEL for hard look-alike photos).
+    Cost rises only on the few photo calls, not on every message."""
+    if _agent_on():
+        return _openai_vision_model()
     return (_cfg("ANTHROPIC_VISION_MODEL", "")
             or _cfg("ANTHROPIC_MODEL", "")
             or os.environ.get("ANTHROPIC_MODEL", "claude-haiku-4-5-20251001")).strip()
@@ -5227,9 +5409,22 @@ def _claude_generate(prompt, max_tokens=1024, temperature=0.0, cached_prefix=Non
     for large unchanging context like the full delegation list."""
     import urllib.request as _ureq
     import json as _json
-    api_key = _cfg("ANTHROPIC_API_KEY", "").strip()
     if not prompt:
         return None
+    # ROUTE TO OPENAI — the conversational agent (decider, sales replies, photo
+    # Vision) passes a GPT / o-series model here when the owner switched the
+    # provider. Order capture + the rule agents keep their Claude model, so they
+    # stay on Claude. If the OpenAI key is missing we drop the GPT model and let
+    # Claude answer, so nothing ever breaks mid-switch.
+    if model and _is_openai_model(model):
+        if _cfg("OPENAI_API_KEY", "").strip():
+            return _openai_generate(
+                prompt, max_tokens=max_tokens, temperature=temperature,
+                cached_prefix=cached_prefix, image_urls=image_urls,
+                local_images=local_images, max_images=max_images,
+                errbox=errbox, system=system, model=model, timeout=timeout)
+        model = None
+    api_key = _cfg("ANTHROPIC_API_KEY", "").strip()
     if not api_key:
         # No Claude key at all → use Gemini (text-only) directly.
         if errbox is not None:
@@ -8292,9 +8487,9 @@ def _classify_intent_ai(conv):
     except Exception:
         pass
     try:
-        out = _claude_generate("\n".join(lines[-10:]), max_tokens=5,
-                               temperature=0.0, system=system, model=None,
-                               timeout=12)
+        out = _agent_generate("\n".join(lines[-10:]), max_tokens=5,
+                              temperature=0.0, system=system, model=None,
+                              timeout=12)
     except Exception:
         out = None
     if not out:
@@ -8500,9 +8695,13 @@ def _ai_fallback_brain(conv, page=None, model=None):
     )
     prompt = "Conversation:\n%s\n\nJSON:" % transcript
     errbox = []
-    out = _claude_generate(prompt, max_tokens=700, temperature=0.0,
-                           system=system, timeout=25, errbox=errbox, model=model)
-    _used = (model or _cfg("ANTHROPIC_MODEL", "")
+    # When the owner switched the agent to OpenAI, the sales reply runs on GPT —
+    # even if a caller passed a Claude model override (that override was only a
+    # Claude-side default). Otherwise honour the caller's model.
+    _mdl = _openai_model() if _agent_on() else model
+    out = _agent_generate(prompt, max_tokens=700, temperature=0.0,
+                          system=system, timeout=25, errbox=errbox, model=_mdl)
+    _used = (_mdl or _cfg("ANTHROPIC_MODEL", "")
              or os.environ.get("ANTHROPIC_MODEL", "claude-haiku-4-5-20251001"))
     if not out:
         return {"error": (errbox[0] if errbox else "pas de réponse IA"), "model": _used}
