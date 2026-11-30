@@ -539,15 +539,27 @@ def _ad_price_line(conv, allow_fetch=True):
         txt = _ad_info_for_conv(conv, allow_fetch=allow_fetch) or ""
     except Exception:
         txt = ""
-    if not txt:
-        return ""
-    prices = _extract_ad_prices(txt)
-    if len(prices) != 1:
-        return ""
-    name = _ad_product_name_from_copy(txt, prices[0])
-    if name:
-        return "%s %s Dt + %s dt livraison" % (name, prices[0], _LIVRAISON_FEE_DT)
-    return "%s Dt + %s dt livraison" % (prices[0], _LIVRAISON_FEE_DT)
+    if txt:
+        prices = _extract_ad_prices(txt)
+        if len(prices) == 1:
+            name = _ad_product_name_from_copy(txt, prices[0])
+            if name:
+                return "%s %s Dt + %s dt livraison" % (
+                    name, prices[0], _LIVRAISON_FEE_DT)
+            return "%s Dt + %s dt livraison" % (prices[0], _LIVRAISON_FEE_DT)
+    # FALLBACK: the price is written in the ad's HEADLINE / campaign name itself
+    # (« L'élégance à seulement 109 DT ! »), which the customer literally clicked.
+    # Free (no Meta call) and authoritative. Only when it carries ONE price, and
+    # we quote the bare number — a slogan is not a product name, so don't guess one.
+    try:
+        _camp = ((getattr(conv, "source_campaign_name", "") or "")
+                 or (getattr(conv, "source_campaign", "") or "")).strip()
+        _cp = _extract_ad_prices(_camp) if _camp else []
+        if len(_cp) == 1:
+            return "%s Dt + %s dt livraison" % (_cp[0], _LIVRAISON_FEE_DT)
+    except Exception:
+        pass
+    return ""
 
 
 def _ad_product_name_from_copy(txt, price):
@@ -3314,14 +3326,39 @@ def _resolve_ad_line_offer(conv, page, local_images, url_images):
     _linked = _linked_offer_for_conv(conv)
     if _linked:
         return (_linked, True, "offre liée à la pub")
-    camp = ((getattr(conv, "source_campaign_name", "") or "")
-            or (getattr(conv, "source_campaign", "") or "")).lower()
+
+    # Strip accents BEFORE splitting on [^a-z0-9]. Otherwise an accented word in
+    # the ad headline shatters into fragments that falsely substring-match an
+    # offer name: « L'élégance à seulement 109 DT ! » -> "élégance" became the
+    # fragment "gance", which matched "Ensemble ElGANCE Ling" and auto-quoted the
+    # wrong product/price. Deaccented, "élégance" stays "elegance" — a generic
+    # marketing word (in _WEAK) that correctly fails the distinctive-word guard,
+    # so a headline ad falls through to reading the real price from the ad copy.
+    import unicodedata as _ud0
+
+    def _da(s):
+        try:
+            s = _ud0.normalize("NFKD", s or "")
+            return "".join(c for c in s if not _ud0.combining(c))
+        except Exception:
+            return s or ""
+
+    def _oname(o):
+        return _da((o.name or "").lower())
+
+    camp = _da(((getattr(conv, "source_campaign_name", "") or "")
+                or (getattr(conv, "source_campaign", "") or "")).lower())
     _generic = {"next", "generation", "traffic", "barats", "arrow", "handsome",
                 "primefit", "publicite", "publicité", "publication", "nouvelle",
                 "prix", "pull", "ensemble", "tenue", "pack", "group", "groupe",
                 "image", "ventes", "vente", "collection", "sportswear", "story",
                 "reel", "post", "promo", "offre", "test", "copie", "copy",
-                "prospect", "multi", "video", "converty"}
+                "prospect", "multi", "video", "converty",
+                # Marketing-headline filler — a word in the ad's SLOGAN, not a
+                # product name ("L'élégance à seulement 109 DT !").
+                "seulement", "elegance", "qualite", "qualité", "livraison",
+                "gratuite", "gratuit", "offert", "offerte", "nouveau", "promotion",
+                "disponible", "maintenant", "commande", "commandez"}
     words = [w for w in _re.split(r"[^a-z0-9]+", camp)
              if len(w) >= 4 and w not in _generic]
     if not words:
@@ -3340,14 +3377,14 @@ def _resolve_ad_line_offer(conv, page, local_images, url_images):
              "winter", "summer", "chic", "simple", "sport", "classic",
              "classique", "intemporel", "streetwear", "elegance", "premium"}
     def _distinct_hits(o):
-        nm = (o.name or "").lower()
+        nm = _oname(o)
         return [w for w in words if w in nm and w not in _WEAK]
     # The AD defines the line, so search ALL active offers by the line word — an
     # ensemble variant may not be attached to this page even though the ad sells
     # it (e.g. Ensemble Vintage runs on a Next Generation ad but is only page-
     # assigned to Barats). Prefer page-assigned offers, but never miss the line.
     all_line = [o for o in Offer.objects.filter(is_active=True).distinct()
-                if any(w in (o.name or "").lower() for w in words)]
+                if any(w in _oname(o) for w in words)]
     if not all_line:
         return (None, False, "")
     _onpage_ids = {o.id for o in all_line
@@ -3371,7 +3408,7 @@ def _resolve_ad_line_offer(conv, page, local_images, url_images):
     # Only a UNIQUE strong winner (>=2 shared words, strictly ahead of the next)
     # is trusted; otherwise fall through to the single/ensemble logic below.
     def _overlap(o):
-        nm = (o.name or "").lower()
+        nm = _oname(o)
         return sum(1 for w in words if w in nm)
     _ranked = sorted(cands, key=_overlap, reverse=True)
     if (len(_ranked) >= 2 and _overlap(_ranked[0]) >= 2
@@ -3386,19 +3423,19 @@ def _resolve_ad_line_offer(conv, page, local_images, url_images):
     # always names the one they mean — "prix FERRARI". If exactly one shortlisted
     # offer carries a distinctive word the customer actually typed, that's it.
     if len(_ranked) >= 2 and _overlap(_ranked[0]) >= 2:
-        _utext0 = " ".join(m.get("text", "") for m in (conv.messages or [])
-                           if m.get("from") == "user").lower()
+        _utext0 = _da(" ".join(m.get("text", "") for m in (conv.messages or [])
+                               if m.get("from") == "user").lower())
         _cwords = [w for w in _re.split(r"[^a-z0-9]+", _utext0)
                    if len(w) >= 4 and w not in _generic and w not in _WEAK]
         if _cwords:
             _hits = [o for o in cands
-                     if any(cw in (o.name or "").lower() for cw in _cwords)]
+                     if any(cw in _oname(o) for cw in _cwords)]
             if len(_hits) == 1:
                 return (_hits[0], True, "mot du client dans le nom de l'offre")
 
     # Several offers in this line (e.g. "Pull Vintage" + "Ensemble Vintage").
     def _is_ensemble(o):
-        nm = (o.name or "").lower()
+        nm = _oname(o)
         if any(k in nm for k in ("ensemble", "tenue", "pack", "3pcs", "2pcs", "pcs")):
             return True
         try:
