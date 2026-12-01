@@ -1090,15 +1090,10 @@ def _price_agent_trace(conv, page, allow_vision=True, allow_photo_tiers=True,
     # only when the photo tiers actually ran (so the cache-only wall never writes),
     # and only on a real conversation row.
     try:
-        _idname = ""
         if by in ("vision", "fingerprint") and offer:
-            _idname = offer.name
+            trace["identified_product"] = offer.name
         elif trace.get("test_product"):
-            _idname = trace["test_product"]
-        if (_idname and allow_photo_tiers and getattr(conv, "pk", None)
-                and (getattr(conv, "identified_offer", "") or "") != _idname):
-            conv.identified_offer = _idname
-            conv.save(update_fields=["identified_offer", "updated_at"])
+            trace["identified_product"] = trace["test_product"]
     except Exception:
         pass
     if trace["resolved_by"] is None:
@@ -2328,6 +2323,14 @@ def _delayed_price_autoreply(conv_id, page_id, sender_id, platform=""):
                 # attribution), so there's at most ONE paid Vision call per photo.
                 _tr = _price_agent_trace(_c, _pg, allow_vision=(_attempt == 0),
                                          allow_photo_tiers=True, force_price=True)
+                # Remember a photo identification (identify once, reuse as text).
+                try:
+                    _idp = (_tr.get("identified_product") or "").strip()
+                    if _idp and (getattr(_c, "identified_offer", "") or "") != _idp:
+                        _c.identified_offer = _idp
+                        _c.save(update_fields=["identified_offer", "updated_at"])
+                except Exception:
+                    pass
                 _by = _tr.get("resolved_by")
                 _ans = _tr.get("reply") or ""
                 # A real PRICE answer (ad / ad_text / fingerprint) sends on any
@@ -10874,6 +10877,12 @@ def api_price_agent_on_conv(request, pk):
             _fp = False
         trace = _price_agent_trace(conv, page, allow_vision=True,
                                    allow_photo_tiers=True, force_price=_fp)
+        # Remember a photo identification on the conversation (identify once,
+        # reuse as text in later notes). Only a photo-driven match.
+        _idp = (trace.get("identified_product") or "").strip()
+        if _idp and (getattr(conv, "identified_offer", "") or "") != _idp:
+            conv.identified_offer = _idp
+            conv.save(update_fields=["identified_offer", "updated_at"])
         return JsonResponse({"status": "ok", "trace": trace})
     except Exception as e:
         return JsonResponse({"status": "error", "message": str(e)[:200]}, status=500)
