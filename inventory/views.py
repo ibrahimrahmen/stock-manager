@@ -1474,6 +1474,7 @@ _CONFIG_SECTIONS = [
         ("agent_provider", "Interrupteur de secours : mettez 'claude' pour forcer l'agent à rester sur Claude MÊME si la clé OpenAI est remplie. Vide = GPT dès que la clé OpenAI existe.", False),
         ("OPENAI_MODEL", "Modèle GPT pour les réponses au client (déf. gpt-4o-mini). Peut être gpt-6-luna.", False),
         ("OPENAI_DECIDER_MODEL", "Modèle GPT du 'décideur' qui trie chaque message (déf. gpt-4o-mini — rapide). À garder rapide : il tourne sur CHAQUE message, pas besoin d'un modèle de raisonnement.", False),
+        ("OPENAI_DECIDER_STRONG_MODEL", "Modèle FORT du décideur, utilisé SEULEMENT quand le rapide n'est pas sûr ('autre'). Déf. gpt-6-luna (raisonne la série de messages). Vide = gpt-6-luna.", False),
         ("OPENAI_VISION_MODEL", "Modèle GPT pour l'analyse des photos (déf. gpt-4o-mini, qui voit les images).", False),
         ("OPENAI_VISION_STRONG_MODEL", "Modèle GPT FORT pour re-vérifier une photo quand la correspondance est faible (< 90%). Déf. gpt-6.1-terra. Plus cher, utilisé seulement sur les photos douteuses.", False),
         ("bot_use_vision", "Analyse des photos par le bot (1 = oui / 0 = non). Mettez 0 pour NE PLUS envoyer les photos clients à Claude (le bot répond en texte seulement) — c'est ce qui coûte cher.", False),
@@ -9040,8 +9041,12 @@ def _classify_intent_ai(conv):
         return None
     system = (
         "Tu es le routeur d'une boutique de vêtements tunisienne (Barats). Lis la "
-        "conversation et réponds par UN SEUL MOT = l'intention du DERNIER message "
-        "du CLIENT, parmi exactement:\n"
+        "conversation et réponds par UN SEUL MOT = l'intention de la DERNIÈRE "
+        "SÉRIE de messages du CLIENT. Le client écrit souvent en PLUSIEURS bulles "
+        "d'affilée : COMBINE ses messages consécutifs de la fin en UNE seule "
+        "demande avant de décider, ne te base pas seulement sur la dernière bulle "
+        "(ex: « Prix » puis « pour le noir » = UNE demande de prix ; « n7eb nchri » "
+        "puis « taille L » puis l'adresse = order). Choisis parmi exactement:\n"
         "price = demande le prix / combien\n"
         "availability = demande si c'est disponible (sans couleur/modèle précis)\n"
         "product = veut voir des produits, ou demande une couleur / un modèle / "
@@ -9071,16 +9076,42 @@ def _classify_intent_ai(conv):
         system += _decider_lessons_text()
     except Exception:
         pass
+    _prompt = "\n".join(lines[-10:])
+
+    def _decide_once(_model, _mt=5):
+        # The decider needs room when it runs on a REASONING model (luna): a tiny
+        # cap leaves it empty. gpt-4o-mini stops early anyway, so a bigger cap is
+        # free there.
+        try:
+            _is_r = (_model or "").lower().startswith(("gpt-6", "gpt-5.", "o1", "o3", "o4"))
+        except Exception:
+            _is_r = False
+        _o = _agent_generate(_prompt, max_tokens=(2000 if _is_r else _mt),
+                             temperature=0.0, system=system, model=_model,
+                             timeout=(45 if _is_r else 12))
+        _w = (_o or "").strip().lower().split()[0] if (_o and _o.strip()) else ""
+        return _AI_DECIDER_INTENTS.get(_w), _w
+
     try:
-        # Run the decider on the FAST classifier model (gpt-4o-mini), not the
-        # reasoning reply/vision model — it only needs to pick one category, and
-        # it runs on every message, so speed matters more than reasoning here.
-        out = _agent_generate("\n".join(lines[-10:]), max_tokens=5,
-                              temperature=0.0, system=system,
-                              model=_decider_model(), timeout=12)
+        # FAST classifier first (gpt-4o-mini) — it runs on every message.
+        res, w = _decide_once(_decider_model())
     except Exception:
-        out = None
-    if not out:
+        res, w = None, ""
+    # Escalate ONLY the unclear ones to the reasoning model (luna): when the cheap
+    # model is unsure ("other"/blank), luna re-reads the combined burst and often
+    # resolves it — the cheap-first, strong-on-doubt pattern (like photo luna→terra),
+    # so the easy 90% stay fast/cheap and only the hard bursts pay for reasoning.
+    if (res is None or w in ("", "other")) and _agent_on():
+        try:
+            _strong = (_cfg("OPENAI_DECIDER_STRONG_MODEL", "")
+                       or _openai_model()).strip()  # defaults to gpt-6-luna
+            if _strong and _strong != (_decider_model() or ""):
+                res2, w2 = _decide_once(_strong)
+                if res2 and w2 not in ("", "other"):
+                    res, w = res2, w2
+        except Exception:
+            pass
+    if res is None and not w:
         return None
     try:
         _cc.incr(_k)
@@ -9089,8 +9120,7 @@ def _classify_intent_ai(conv):
             _cc.set(_k, 1, 90000)
         except Exception:
             pass
-    w = out.strip().lower().split()[0] if out.strip() else ""
-    return _AI_DECIDER_INTENTS.get(w)
+    return res
 
 
 def _ai_decide_and_cache(conv):
