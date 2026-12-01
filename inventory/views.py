@@ -2051,7 +2051,7 @@ MESSENGER_ASK_INFO_AR = (
 
 # Seconds to wait before sending the confirmation, so we don't cut the customer
 # off while they are still typing their address / size / colour.
-MESSENGER_AUTOREPLY_DELAY = int(os.environ.get("MESSENGER_AUTOREPLY_DELAY", "10"))
+MESSENGER_AUTOREPLY_DELAY = int(os.environ.get("MESSENGER_AUTOREPLY_DELAY", "20"))
 
 # FAQ quick answers (no bot needed). Each entry: (keywords, reply).
 # Each entry: (keywords, reply). A reply of None means "compute dynamically"
