@@ -10121,14 +10121,29 @@ def api_brain_note_on_conv(request, pk):
         _at = (order.status_note_at.strftime("%d/%m %H:%M")
                if order.status_note_at else "")
         log = [{"text": order.status_note, "at": _at, "by": ""}]
+    # Idempotent: replace a previous luna note instead of stacking duplicates.
+    log = [e for e in log if (e.get("by") or "") != "🤖 luna"]
     log.append({"text": note[:1500],
                 "at": _tz.now().strftime("%d/%m %H:%M"),
                 "by": "🤖 luna"})
     order.notes_log = log
     order.status_note = note[:300]
     order.status_note_at = _tz.now()
+    # Also drop it in the order's free-text Notes (shown on the order detail
+    # page), appended under a clear "🤖 luna" header so it never overwrites a note
+    # the team already wrote there.
+    _hdr = "🤖 luna — %s" % _tz.now().strftime("%d/%m %H:%M")
+    _block = "%s\n%s" % (_hdr, note)
+    _existing = order.notes or ""
+    # Drop a previous luna block (everything from a prior "🤖 luna —" header on)
+    # so re-running doesn't stack copies; keep any human text before it.
+    _ix = _existing.find("🤖 luna —")
+    if _ix >= 0:
+        _existing = _existing[:_ix].rstrip()
+    order.notes = ((_existing + "\n\n" + _block).strip() if _existing
+                   else _block)[:4000]
     order.save(update_fields=["notes_log", "status_note", "status_note_at",
-                              "updated_at"])
+                              "notes", "updated_at"])
     return JsonResponse({"status": "ok", "order_id": order.id, "note": note})
 
 
