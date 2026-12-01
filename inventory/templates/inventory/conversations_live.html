@@ -346,10 +346,16 @@ function footer(r){
     else h+='<button class="anbtn" data-id="'+r.id+'">🔍 Analyser (photo + IA) — rien n\'est envoyé</button>';
     return h;
   }
-  // Keyword decider couldn't give a canned answer (exchange / product / unclear)
-  // -> offer the SMART FALLBACK brain on demand (sends nothing).
+  // No canned answer -> let the SMART brain answer (on demand, sends nothing).
+  // Never dead-end: availability without a price answer (e.g. "which sizes do you
+  // have?"), and any faq the keyword list couldn't answer, also get the brain —
+  // it knows the stock sizes, open-before-pay, quality, etc. and reads misspelt
+  // Tunisian, so the operator always has a reply to send instead of silence.
   let h='<div class="sg s-rt">🧭 décide → '+esc(ACTION[r.intent]||ACTION.other)+'</div>';
-  if(['other','exchange','product'].includes(r.intent)){
+  const brainOk = ['other','exchange','product','availability'].includes(r.intent)
+                  || (r.intent==='faq' && !r.faq_reply)
+                  || (r.intent==='delivery' && !r.delivery_reply);
+  if(brainOk){
     if(aiAnswers[r.id]) h+=aiHtml(aiAnswers[r.id]);
     else h+='<button class="aibtn" data-aid="'+r.id+'">🧠 Réponse IA — rien n\'est envoyé</button>';
   }
