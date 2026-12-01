@@ -1913,23 +1913,43 @@ def _order_confirm_tn(now=None, lang="tn"):
             "nconfirmiw el commande" % when)
 
 
+def _is_real_size(s):
+    """True only when `s` is an actual CLOTHING size — a letter size (S..XXXXL)
+    or a shoe size 34-46. Rejects the age/weight/random numbers the AI extraction
+    sometimes mislabels as a size: a customer saying « taille, 3omri 15 » (age 15)
+    or « nouzin 58 » (weight 58) must NOT make the order look size-complete."""
+    s = (s or "").strip().lower().replace(" ", "")
+    s = s.replace("taille", "").replace("size", "").strip()
+    if s in ("xs", "s", "m", "l", "x", "xl", "xxl", "xxxl", "xxxxl",
+             "2xl", "3xl", "4xl"):
+        return True
+    if s.isdigit():
+        try:
+            return 34 <= int(s) <= 46  # shoe size range
+        except Exception:
+            return False
+    return False
+
+
 def _order_has_size(conv, po):
-    """True if the order has a SIZE — from its order lines, the AI-extracted
-    items (most reliable: the AI already parsed e.g. size 'L'), or a size token
-    in the customer's messages (XL/XXL, 'taille/pointure', Arabic مقاس, shoe
-    34-46, or a message that is JUST a letter size S/M/L/X)."""
+    """True if the order has a REAL clothing SIZE — from its order lines, the
+    AI-extracted items, or a size token in the customer's messages. The size must
+    be a genuine size (letter S..XXXXL or shoe 34-46), never an age/weight the AI
+    may have mislabelled."""
     import re as _re
     try:
-        if po is not None and po.lines.exclude(size="").exists():
-            return True
+        if po is not None:
+            for _ln in po.lines.exclude(size=""):
+                if _is_real_size(getattr(_ln, "size", "")):
+                    return True
     except Exception:
         pass
-    # The extraction already captured a size (e.g. 'L') even when no product
-    # line was created — trust it.
+    # The extraction may have captured a size (e.g. 'L') — trust it, but only if
+    # it is a REAL size (not "15" = age, not "58" = weight).
     try:
         ex = getattr(conv, "extracted", None) or {}
         for it in (ex.get("items") or []):
-            if (it.get("size") or "").strip():
+            if _is_real_size(it.get("size")):
                 return True
     except Exception:
         pass
