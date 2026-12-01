@@ -918,15 +918,22 @@ def _price_agent_trace(conv, page, allow_vision=True, allow_photo_tiers=True,
                 s3["cost"] = "0"
             trace["steps"].append(s3)
 
-    if _photo_first:
-        _run_photo_tiers()
+    # A GENUINE ad click (real source_ad_id) is the strongest, FREE signal of what
+    # the customer wants: they literally tapped this ad, and the ad names the
+    # product and carries the price. The "photo" on such a thread is almost always
+    # the ad's OWN creative (same product), so analysing it adds nothing and used
+    # to bury the ad price behind "Analyser (photo + IA)". So for a real ad click
+    # the AD decides FIRST, before any photo analysis — and it auto-sends.
+    _real_ad = bool(str(getattr(conv, "source_ad_id", "") or "").strip())
+    _ad_first = _real_ad and not _has_shared_caption
 
-    # AD DECIDES — only when a photo did NOT already name the product. When a
-    # photo was sent AND we were allowed to analyze it, we deliberately do NOT
-    # fall back to the ad (the photo may be a different product than the ad) — it
-    # goes to a human instead. The ad path still runs when there's no photo, and
-    # on the wall (photo tiers disabled) to show a suggestion.
-    if not offer and not _photo_first:
+    def _run_ad_tiers():
+        """Resolve the price from the AD the customer clicked: the explicit
+        ad->offer link / ad-name match (free, DB), then the price written in the
+        ad copy (free, Meta read). Sets the outer offer/by, appends trace steps,
+        and returns True when it already wrote a FINAL answer (ad_text) so the
+        caller should return the trace immediately."""
+        nonlocal offer, by
         # TIER 1 — AD LINK (free, DB only)
         s1 = {"tier": 1, "name": "Lien de la pub", "tried": True, "cost": "0"}
         try:
@@ -955,7 +962,7 @@ def _price_agent_trace(conv, page, allow_vision=True, allow_photo_tiers=True,
                 s1b["found"] = True
                 s1b["offer"] = _adline
                 trace["steps"].append(s1b)
-                return trace
+                return True
             s1b["found"] = False
             # Say WHY it failed so the operator knows the real blocker.
             _adtxt = ""
@@ -982,6 +989,31 @@ def _price_agent_trace(conv, page, allow_vision=True, allow_photo_tiers=True,
                               "dans nos pubs synchronisées (ou compte Meta illisible)"
                               % _camp[:40])
             trace["steps"].append(s1b)
+        return False
+
+    # 1) GENUINE ad click -> the ad decides first (before any photo analysis).
+    if _ad_first and not offer:
+        if _run_ad_tiers():
+            return trace
+
+    # 2) RAW photo (no genuine ad to trust): identify the photo first.
+    if _photo_first and not _ad_first and not offer:
+        _run_photo_tiers()
+
+    # 3) AD DECIDES — when a photo did NOT already name the product and we did not
+    # already run the ad tiers for a genuine ad click above. When a raw photo was
+    # sent AND we were allowed to analyze it, we deliberately do NOT fall back to
+    # the ad (the photo may be a different product than the ad) — it goes to a
+    # human instead. The ad path still runs when there's no photo, and on the wall
+    # (photo tiers disabled) to show a suggestion.
+    if not offer and not _photo_first and not _ad_first:
+        if _run_ad_tiers():
+            return trace
+
+    # 4) Ad-first click whose ad did NOT resolve: now let the photo try as the
+    # fallback (fingerprint + Vision when allowed).
+    if _ad_first and not offer and _photo_first:
+        _run_photo_tiers()
 
     # SHARED image post whose caption gave no price: the shared "image" may be a
     # still PHOTO of the product (not a video), so try fingerprint + Vision now as
@@ -3633,7 +3665,14 @@ def _resolve_ad_line_offer(conv, page, local_images, url_images):
     # A shared raw frame (source_ad_ref == "media:shared") is NOT an ad — any
     # campaign name on it is an unreliable image guess, so never name-match it to
     # a product (that auto-sent wrong prices). Let the photo tiers decide instead.
-    if str(getattr(conv, "source_ad_ref", "") or "") == "media:shared":
+    # EXCEPTION: a GENUINE ad click (IG OPEN_THREAD from ADS) also arrives with
+    # source_ad_ref == "media:shared" because the ad's creative is attached as a
+    # shared media frame — but it ALSO carries a real source_ad_id and the ad's
+    # real title in source_campaign_name. In that case the campaign name IS
+    # authoritative (it came straight from ads_context_data.ad_title), so we must
+    # name-match it. Only bail when there is NO real ad id behind the share.
+    if (str(getattr(conv, "source_ad_ref", "") or "") == "media:shared"
+            and not str(getattr(conv, "source_ad_id", "") or "").strip()):
         return (None, False, "image partagée — on analyse la photo, pas de pub")
     # AUTHORITATIVE: an ad linked to exactly one offer answers instantly, with no
     # name-guessing (this is what fixes a descriptive ad name matching several
