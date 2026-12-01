@@ -4306,8 +4306,13 @@ _ACK_WORDS = {
     "nishan", "nichan", "nishen", "tmem", "tamem", "tmam", "tamam",
     "baraka", "barkallah", "mrigel", "top", "parfait", "nickel", "bien",
     "bon", "mzyen", "mezyen", "behi", "behy",
-    "باهي", "اوكي", "اوك", "صحيت", "صحة", "نيشان", "تمام", "بركة", "توب",
-    "مريڨل", "مزيان",
+    # "understood / we're on the same page / got it" — a pure closing ack, NOT a
+    # new question. Without these, "okay metfehmine" escaped the ack short-circuit
+    # and the decider re-proposed the delivery answer the team had already given.
+    "metfehmine", "metfehmin", "metfahmin", "metfahmine", "metfhmin",
+    "fhemt", "fhimt", "fahmt", "fhemtek", "fhemtk", "nfhemt", "compris",
+    "comprit", "comprise", "understood", "noted", "vu",
+    "متفاهمين", "فهمت", "فهمناك", "مفهوم",
 }
 
 
