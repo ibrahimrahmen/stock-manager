@@ -883,7 +883,11 @@ def _price_agent_trace(conv, page, allow_vision=True, allow_photo_tiers=True,
             if _bot_vision_enabled() and allow_vision:
                 s3["tried"] = True
                 try:
-                    _res = _identify_offer_for_conv(conv, page)
+                    # persist=True: a CONFIDENT photo match is remembered on the
+                    # conversation (identified_offer), so the note/analysis reuses
+                    # it as text later — identify the photo once, never re-run
+                    # Vision just to write a note.
+                    _res = _identify_offer_for_conv(conv, page, persist=True)
                 except Exception:
                     _res = None
                 _vscore = (_res or {}).get("score")
@@ -10073,7 +10077,13 @@ def _brain_analyze_for_note(conv):
             continue
         who = "CLIENT" if frm == "user" else "NOUS"
         lines.append("%s: %s" % (who, txt[:300]))
-    transcript = "\n".join(lines[-80:])
+    # Reuse the photo the Vision step already identified (identify once, free
+    # here): so luna's note KNOWS what the photo was, without re-analysing it.
+    _idf = (getattr(conv, "identified_offer", "") or "").strip()
+    if _idf:
+        lines.append("(SYSTÈME: la photo envoyée par le client a été identifiée "
+                     "comme « %s ».)" % _idf)
+    transcript = "\n".join(lines[-82:])
     if not transcript:
         return ""
     system = (
@@ -10147,9 +10157,11 @@ def api_brain_note_on_conv(request, pk):
     return JsonResponse({"status": "ok", "order_id": order.id, "note": note})
 
 
-def _write_luna_note_on_order(order, note):
-    """Append luna's note to an order's note log + free-text notes, idempotently
-    (replaces a previous luna note, never a human one)."""
+def _write_luna_note_on_order(order, note, by="🤖 luna"):
+    """Append a luna note to an order's note log + free-text notes, idempotently:
+    replaces a PREVIOUS note with the SAME `by` label (so re-running doesn't
+    stack), and never touches a human note or a luna note with a different label.
+    `by` lets different luna jobs (summary vs 'demande spéciale') coexist."""
     from django.utils import timezone as _tz
     if not order or not note:
         return
@@ -10158,21 +10170,69 @@ def _write_luna_note_on_order(order, note):
         _at = (order.status_note_at.strftime("%d/%m %H:%M")
                if order.status_note_at else "")
         log = [{"text": order.status_note, "at": _at, "by": ""}]
-    log = [e for e in log if (e.get("by") or "") != "🤖 luna"]
+    log = [e for e in log if (e.get("by") or "") != by]
     log.append({"text": note[:1500], "at": _tz.now().strftime("%d/%m %H:%M"),
-                "by": "🤖 luna"})
+                "by": by})
     order.notes_log = log
     order.status_note = note[:300]
     order.status_note_at = _tz.now()
-    _block = "🤖 luna — %s\n%s" % (_tz.now().strftime("%d/%m %H:%M"), note)
+    _hdr = "%s —" % by
+    _block = "%s %s\n%s" % (_hdr, _tz.now().strftime("%d/%m %H:%M"), note)
     _existing = order.notes or ""
-    _ix = _existing.find("🤖 luna —")
+    _ix = _existing.find(_hdr)
     if _ix >= 0:
         _existing = _existing[:_ix].rstrip()
     order.notes = ((_existing + "\n\n" + _block).strip() if _existing
                    else _block)[:4000]
     order.save(update_fields=["notes_log", "status_note", "status_note_at",
                               "notes", "updated_at"])
+
+
+def _brain_special_demands(conv):
+    """LUNA scans the conversation for SPECIAL customer demands the team must know
+    for the order — a wanted delivery day/time, "call me after 2pm", "I'm
+    travelling Thursday", address instructions, gift wrap, any insistence. Returns
+    a SHORT French note (1-3 lines), or '' when there's nothing special to flag."""
+    lines = []
+    for m in (conv.messages or []):
+        frm = m.get("from", "")
+        txt = (m.get("text") or "").strip()
+        if not txt:
+            if [u for u in (m.get("images") or []) if u and u != "local"]:
+                txt = "[photo]"
+            else:
+                continue
+        if frm == "system":
+            continue
+        who = "CLIENT" if frm == "user" else "NOUS"
+        lines.append("%s: %s" % (who, txt[:300]))
+    _idf = (getattr(conv, "identified_offer", "") or "").strip()
+    if _idf:
+        lines.append("(SYSTÈME: la photo du client a été identifiée comme "
+                     "« %s ».)" % _idf)
+    transcript = "\n".join(lines[-82:])
+    if not transcript:
+        return ""
+    system = (
+        "Tu lis une conversation entre un client et la boutique Barats. Trouve "
+        "UNIQUEMENT les DEMANDES SPÉCIALES que l'équipe doit connaître pour bien "
+        "traiter la commande : un JOUR ou une HEURE de livraison souhaités, "
+        "« appelez-moi après 14h », le client VOYAGE tel jour, des instructions "
+        "d'adresse ou de livraison, un emballage cadeau, ou toute insistance "
+        "particulière. N'INVENTE RIEN — base-toi seulement sur ce que le client a "
+        "écrit. S'il n'y a AUCUNE demande spéciale, réponds EXACTEMENT le mot : "
+        "AUCUNE. Sinon, écris la ou les demande(s) en 1 à 3 lignes COURTES, en "
+        "français, factuel, sans titre."
+    )
+    try:
+        out = _agent_generate(transcript, max_tokens=1200, temperature=0.1,
+                              system=system, timeout=40)
+    except Exception:
+        out = ""
+    out = (out or "").strip()
+    if not out or out.strip(" .!").upper().startswith("AUCUNE"):
+        return ""
+    return out
 
 
 def _auto_select_all_returns(exchange, original):
@@ -26447,6 +26507,22 @@ def api_messenger_webhook(request):
                                                     "autoreply": True})
                                         _c.messages = _mm
                                         _c.save(update_fields=["messages", "auto_replied", "updated_at"])
+                                    # Order complete -> scan for SPECIAL DEMANDS
+                                    # (wanted delivery day, "call after 2pm",
+                                    # travelling, address instructions...) and drop
+                                    # them in the order note for the team. Runs once
+                                    # per order (the confirm_sent guard above), and
+                                    # AFTER the customer's confirmation is sent, so
+                                    # the luna call never delays their reply.
+                                    try:
+                                        if _c.pending_order:
+                                            _sd = _brain_special_demands(_c)
+                                            if _sd:
+                                                _write_luna_note_on_order(
+                                                    _c.pending_order, _sd,
+                                                    by="🤖 luna · demande")
+                                    except Exception:
+                                        pass
                                 else:
                                     # Address missing -> nudge once for it + size.
                                     _already = any(
