@@ -3110,23 +3110,37 @@ def _match_product_by_image_once(local_images, url_images, offers_data, model=No
         # written in English, so an English description keyword-matches them
         # (a French description of a pink Casa set never matched the English
         # 'pink ... jacquard' offer text).
+        # Describe in FRENCH, because the catalogue offer descriptions are now
+        # written in French (the staff regen uses the French description model).
+        # An ENGLISH description keyword-matched almost nothing in a French
+        # catalogue, so the right product (e.g. « Ensemble Velour », French name +
+        # French desc) never reached the visual shortlist. We still append a
+        # BILINGUAL keyword line so offers with English-ish names (Linen OutFit,
+        # Old Money...) keep matching too.
         seen_prompt = (
-            "Look at the image. FIRST: is it a photo of a GARMENT for sale "
-            "(outfit, set, sweater, shorts, shoes)? If it is NOT a clear "
-            "garment (a celebrity, a meme, a screenshot, a brand logo with no "
-            "clear garment), reply ONLY the word 'NON' and nothing else.\n"
-            "If YES, do not write 'YES' — describe the garment precisely IN "
-            "ENGLISH (2 sentences max). MANDATORY: (1) exact type (two-piece "
-            "set polo+trousers, sweater/pull, sleeveless vest/gilet, shorts, "
-            "shirt...), (2) ALL the colours (use plain English colour words: "
-            "pink, black, white, cream, blue, green...), (3) any visible "
-            "logo/brand (Nike, Zara, FC Barcelone, Jordan, Ralph, Casa...), "
-            "(4) the EXACT pattern and its shape: distinguish HORIZONTAL vs "
-            "VERTICAL stripes, geometric/jacquard (greek key, diamonds, "
-            "squares), camouflage, plain, ribbed/knit, crochet, (5) collar "
-            "type (polo, crew, high) and sleeves (short/long). Be precise "
-            "about the pattern — it is what distinguishes similar products. "
-            "Just the description."
+            "Regarde l'image. D'ABORD: est-ce la photo d'un VÊTEMENT à vendre "
+            "(ensemble, pull, gilet, short, chemise, chaussures) ? Si ce "
+            "N'EST PAS un vêtement clair (une célébrité, un meme, une capture "
+            "d'écran, un logo sans vêtement), réponds UNIQUEMENT le mot 'NON' "
+            "et rien d'autre.\n"
+            "Si OUI, ne réponds pas 'OUI' — décris le vêtement avec PRÉCISION, "
+            "EN FRANÇAIS (2 phrases max). OBLIGATOIRE: (1) le TYPE exact "
+            "(ensemble 2 pièces chemise+pantalon / polo+pantalon, pull/sweat, "
+            "gilet sans manches, short, chemise...), (2) TOUTES les couleurs "
+            "(mots simples: gris, noir, blanc, crème, bleu, vert, beige, "
+            "marron, rose...), (3) la MATIÈRE visible (velours, velours "
+            "côtelé, lin, jean/denim, maille tricotée, laine, polaire...), "
+            "(4) tout LOGO/marque visible (Nike, Zara, FC Barcelone, Jordan, "
+            "Ralph, Casa...), (5) le MOTIF exact et sa forme: rayures "
+            "VERTICALES vs HORIZONTALES, jacquard géométrique (grecque, "
+            "losanges, carrés), camouflage, uni, côtelé/nervuré, crochet, "
+            "(6) le col (polo, rond, montant) et les manches (courtes/longues). "
+            "Sois précis sur le motif ET la matière — c'est ce qui distingue "
+            "les produits similaires. À LA FIN, ajoute une ligne « KEYWORDS: » "
+            "avec 6 à 10 mots-clés EN FRANÇAIS ET EN ANGLAIS (type, couleurs, "
+            "matière, motif), ex: « KEYWORDS: ensemble set, gris grey, velours "
+            "côtelé corduroy, rayures verticales vertical stripes, chemise "
+            "shirt, pantalon trousers »."
         )
         # Big cap because the STRONG model (gpt-6.1-terra) is a REASONING model:
         # it spends tokens on internal reasoning BEFORE the visible answer, so a
