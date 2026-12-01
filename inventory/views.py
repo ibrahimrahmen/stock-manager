@@ -876,6 +876,9 @@ def _price_agent_trace(conv, page, allow_vision=True, allow_photo_tiers=True,
                 if _vmodel:
                     trace["vision_model"] = _vmodel
                     s3["model"] = _vmodel
+                if (_res or {}).get("visual"):
+                    trace["vision_visual"] = True
+                    s3["visual"] = True
                 if _res and _res.get("confident") and _res.get("offer"):
                     offer, by = _res["offer"], "vision"
                     s3["found"] = True
@@ -3711,7 +3714,7 @@ def _identify_offer_for_conv(conv, page=None, persist=False):
     out = {"name": None, "price": None, "confident": False, "_seen": "",
            "offer": None, "note": "", "match_local": match_local,
            "match_urls": match_urls, "_has_customer_photo": has_customer_photo,
-           "score": None, "vision_model": None}
+           "score": None, "vision_model": None, "visual": False}
 
     # STEP 1 — is the product image the AD's product?
     is_ad_product = False
@@ -3801,6 +3804,8 @@ def _identify_offer_for_conv(conv, page=None, persist=False):
             out["score"] = match.get("score")
         if match.get("model"):
             out["vision_model"] = match.get("model")
+        if match.get("visual"):
+            out["visual"] = True
         if match.get("name"):
             cat_offer = (
                 Offer.objects.filter(name__iexact=match["name"], is_active=True).first()
@@ -3836,7 +3841,8 @@ def _identify_offer_for_conv(conv, page=None, persist=False):
             return {"_not_product": True}
         elif match.get("_no_candidate"):
             return {"_no_candidate": True, "_seen": match.get("_seen", ""),
-                    "vision_model": match.get("model")}
+                    "vision_model": match.get("model"),
+                    "visual": bool(match.get("visual"))}
 
     if not chosen_offer:
         return out  # nothing identified (name stays None)

@@ -189,6 +189,9 @@ function analysisHtml(tr, id){
       const cls = sc>=90?'sc-hi':(sc>=70?'sc-mid':'sc-lo');
       d += ' <span class="scbadge '+cls+'">correspondance '+sc+'%</span>';
     }
+    if(s.visual){
+      d += ' <span class="mdlbadge" style="background:#dcf0e4;color:#1a7a44;">📸 photos comparées</span>';
+    }
     if(s.model){
       // Which model ACTUALLY answered — luna (cheap) vs terra (strong re-check).
       // claude/gpt-4o = a fallback (terra id invalid / OpenAI hiccup).
