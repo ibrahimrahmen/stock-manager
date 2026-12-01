@@ -2283,8 +2283,14 @@ def _delayed_price_autoreply(conv_id, page_id, sender_id, platform=""):
                         _lu = _i
                         break
                 # Already answered after it (human echo OR our own)? -> stop.
+                # BUT skip META'S OWN automated notes ("X a répondu à votre message
+                # de bienvenue", "Bonjour X ! Dites-nous comment...") — they arrive
+                # as from="page" AFTER the customer's "Prix", so counting them as a
+                # reply made the bot think the price was already sent and stay
+                # silent. _thread_msg_flag marks exactly those "system".
                 _answered = any(
                     _m.get("from") == "page" and (_m.get("text") or "").strip()
+                    and _thread_msg_flag(_m) != "system"
                     for _m in msgs[_lu + 1:])
                 if _answered:
                     return
