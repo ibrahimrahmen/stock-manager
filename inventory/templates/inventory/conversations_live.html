@@ -69,6 +69,7 @@
     font-weight:700;margin-left:4px;vertical-align:middle;background:#e7e0ff;
     color:#5b3ec8;}
   .mdlbadge.mdl-fb{background:#fdecea;color:#b3261e;}
+  .srcline{font-size:10px;color:var(--muted);margin:2px 0 0 2px;line-height:1.35;}
   .anreply{border-radius:8px;padding:5px 8px;margin-top:5px;font-size:12px;white-space:pre-wrap;}
   .anreply.ok{background:var(--greenbg);color:var(--green);}
   .anreply.ask{background:var(--graybg);color:var(--ink);}
@@ -335,6 +336,10 @@ function footer(r){
   if((r.intent==='price'||r.intent==='availability') && r.is_price_q){
     const realAns=['ad','ad_text','fingerprint','vision'].includes(r.suggest_by);
     let h='<div class="sg '+suggClass(r.suggest_by)+'">🤖 '+esc(r.suggest)+'</div>';
+    // ALWAYS say where the guess came from (ad name / ad text / identical photo /
+    // Vision + which model + which catalogue photos) — so a guess is never a
+    // mystery and you can tell an ad-name match from a real photo match.
+    if(r.suggest_source) h+='<div class="srcline">'+esc(r.suggest_source)+'</div>';
     if(realAns) h+=sendBtn(r.id,r.suggest);
     if(analyzed[r.id]) h+=analysisHtml(analyzed[r.id], r.id);
     else if(analyzing[r.id]) h+='<button class="anbtn" disabled>⏳ analyse en cours… (~30s, un seul clic)</button>';

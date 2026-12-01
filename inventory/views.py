@@ -3740,7 +3740,20 @@ def _resolve_ad_line_offer(conv, page, local_images, url_images):
              "vert", "verte", "gris", "grise", "beige", "kaki", "marron",
              "rose", "jaune", "orange", "camel", "double", "face", "hiver",
              "winter", "summer", "chic", "simple", "sport", "classic",
-             "classique", "intemporel", "streetwear", "elegance", "premium"}
+             "classique", "intemporel", "streetwear", "elegance", "premium",
+             # GARMENT-TYPE words — a product TYPE, not an identity. "veste" is
+             # shared by every jacket in the shop, so an ad "test veste cachemire"
+             # must NOT resolve to "Veste Cuir Ralph" just because both say
+             # "veste". A confident match needs a BRAND/MODEL/distinctive word
+             # beyond the garment type. (The TNF bomber still resolves: "tnf" is
+             # the distinctive word, "bombers/double/face" are weak.)
+             "veste", "vestes", "pull", "pulls", "polo", "polos", "chemise",
+             "chemises", "pantalon", "pantalons", "robe", "robes", "jupe",
+             "jupes", "short", "shorts", "sweat", "sweats", "sweatshirt",
+             "hoodie", "manteau", "blazer", "gilet", "cardigan", "costume",
+             "survetement", "jogging", "pyjama", "tshirt", "tee", "maillot",
+             "trench", "doudoune", "parka", "pullover", "bomber", "bombers",
+             "jacket", "veston", "blouson"}
     def _distinct_hits(o):
         nm = _oname(o)
         return [w for w in words if _tok_in_name(w, nm) and w not in _WEAK]
@@ -9742,6 +9755,57 @@ def api_openai_diag(request):
     return JsonResponse(out)
 
 
+def _guess_source_label(tr):
+    """A short, plain line telling the operator WHERE a price/product guess came
+    from — so a guess is never a mystery on the wall. Says whether it came from
+    the AD NAME, the AD TEXT, an IDENTICAL photo, or Vision AI (and for Vision:
+    which model + score + which catalogue photos were compared). Returns '' when
+    nothing resolved (e.g. a photo still needs Analyser)."""
+    if not tr:
+        return ""
+    by = tr.get("resolved_by")
+    steps = tr.get("steps") or []
+
+    def _found_offer(tier):
+        for s in steps:
+            if s.get("tier") == tier and s.get("found"):
+                return s.get("offer", "")
+        return ""
+
+    if by == "ad":
+        off = _found_offer(1)
+        return ("📣 trouvé par le NOM DE LA PUB → offre « %s » (ce n'est PAS une "
+                "photo)" % off if off else "📣 trouvé par le nom de la pub")
+    if by == "ad_text":
+        return "📣 prix lu DANS LE TEXTE de la pub (ce n'est PAS une photo)"
+    if by == "fingerprint":
+        off = _found_offer(2)
+        return ("🧬 photo IDENTIQUE au catalogue → « %s »" % off if off
+                else "🧬 photo identique au catalogue")
+    if by == "vision":
+        _m = (tr.get("vision_model") or "")
+        ml = _m.lower()
+        if "terra" in ml:
+            mdl = "terra (fort)"
+        elif "luna" in ml:
+            mdl = "luna"
+        elif ml and ("claude" in ml or "haiku" in ml or "sonnet" in ml):
+            mdl = "⚠️ %s (secours)" % _m
+        else:
+            mdl = _m or "?"
+        parts = ["🤖 reconnu par PHOTO (IA Vision) · modèle %s" % mdl]
+        _sc = tr.get("vision_score")
+        if _sc is not None:
+            parts.append("correspondance %s%%" % _sc)
+        _cands = tr.get("vision_candidates") or []
+        if _cands:
+            parts.append("comparé à : %s" % " · ".join(str(c) for c in _cands[:6]))
+        return " · ".join(parts)
+    if by == "need_human" and tr.get("test_product"):
+        return "🤖 produit EN TEST reconnu sur la photo → « %s »" % tr.get("test_product")
+    return ""
+
+
 @login_required(login_url="/login/")
 def api_conversations_live(request):
     """JSON feed for the live Conversations page: ongoing Barats chats +
@@ -9935,6 +9999,7 @@ def api_conversations_live(request):
             "has_photo": bool(tr.get("has_photo")),
             "suggest": tr.get("reply", ""),
             "suggest_by": tr.get("resolved_by", ""),
+            "suggest_source": _guess_source_label(tr),
             "router": tr.get("router_note", ""),
             "is_price_q": bool(tr.get("is_price_question")),
             "intent": intk,
