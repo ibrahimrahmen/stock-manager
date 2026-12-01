@@ -6139,14 +6139,17 @@ def _openai_vision_model():
 
 
 def _decider_model():
-    """Model for the INTENT DECIDER — a fast, cheap classifier. The decider runs
-    on EVERY incoming message and only sorts it into one fixed category, so a
-    reasoning model (luna/terra) would add latency + cost to every message for no
-    gain. Default gpt-4o-mini; the customer-facing replies + vision keep the
-    richer model. Configurable via OPENAI_DECIDER_MODEL. Returns None on the
-    Claude side (uses the Claude default)."""
+    """Model for the INTENT DECIDER — runs on EVERY incoming message to sort it
+    into one fixed category. Default gpt-6-luna: per the account's pricing luna is
+    CHEAPER than gpt-4o-mini on every axis (in $0.10 vs $0.15, out $0.50 vs $0.60,
+    CACHED input $0.01 vs $0.075 — and the decider's big system prompt is cached
+    every call, where luna wins 7.5x), AND it reads misspelt Tunisian better, so
+    it misroutes less (e.g. "Ba9dch balhi" + photo). luna is a reasoning model, so
+    _decide_once already gives it a big max_tokens + longer timeout; the only cost
+    is slightly more latency per message, absorbed by the ~20s auto-reply delay.
+    Configurable via OPENAI_DECIDER_MODEL. Returns None on the Claude side."""
     if _agent_on():
-        return (_cfg("OPENAI_DECIDER_MODEL", "") or "gpt-4o-mini").strip()
+        return (_cfg("OPENAI_DECIDER_MODEL", "") or "gpt-6-luna").strip()
     return None
 
 
