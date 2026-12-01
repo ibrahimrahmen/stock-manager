@@ -2296,15 +2296,22 @@ def _delayed_price_autoreply(conv_id, page_id, sender_id, platform=""):
                 # This worker only runs for a price/availability intent, so trust
                 # that (force_price) — a misspelt "ba9dch" the keyword router
                 # misses still resolves the ad price and auto-sends.
-                _tr = _price_agent_trace(_c, _pg, allow_vision=False,
+                # RUN VISION on the FIRST pass only (the customer photo is there
+                # from the start; the later passes just wait for a late ad
+                # attribution), so there's at most ONE paid Vision call per photo.
+                _tr = _price_agent_trace(_c, _pg, allow_vision=(_attempt == 0),
                                          allow_photo_tiers=True, force_price=True)
                 _by = _tr.get("resolved_by")
                 _ans = _tr.get("reply") or ""
                 # A real PRICE answer (ad / ad_text / fingerprint) sends on any
-                # pass. ask_photo (no price found) is the WEAK fallback — only send
-                # it on the LAST pass, so a late-landing ad price still wins over
-                # "send us a photo".
-                _is_price_ans = _by in ("ad", "ad_text", "fingerprint")
+                # pass. A PHOTO (Vision) match AUTO-SENDS too, but ONLY when it is
+                # confident (correspondence >= 90%) — below that it stays
+                # propose-only on the wall (the owner confirms it). ask_photo (no
+                # price found) is the WEAK fallback — only on the LAST pass.
+                _vscore = _tr.get("vision_score")
+                _vision_ok = (_by == "vision" and _vscore is not None
+                              and _vscore >= VISION_ESCALATE_SCORE)
+                _is_price_ans = _by in ("ad", "ad_text", "fingerprint") or _vision_ok
                 if _is_price_ans and _ans:
                     if _messenger_send_text(page_id, sender_id, _ans, platform):
                         mm = _c.messages or []
