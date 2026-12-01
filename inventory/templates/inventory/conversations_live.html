@@ -125,6 +125,7 @@
     <span class="score" id="score" title="Note du décideur (✅ corrects / total)">🧭 —</span>
     <div class="bar">
       <label class="toggle"><input type="checkbox" id="showall"> Tout afficher</label>
+      <label class="toggle" title="Toutes les conversations sans réponse, même anciennes (30 jours)"><input type="checkbox" id="waiting"> À répondre (tout)</label>
       <label class="toggle"><input type="checkbox" id="auto" checked> live</label>
       <span id="updated"></span>
     </div>
@@ -428,10 +429,11 @@ function card(r){
 
 async function load(){
   try{
-    const _all=document.getElementById('showall').checked?'?all=1':'';
+    const _wait=document.getElementById('waiting').checked;
+    const _all = _wait ? '?waiting=1' : (document.getElementById('showall').checked?'?all=1':'');
     const r=await fetch('/api/conversations-live/'+_all,{credentials:'include'});
     const j=await r.json(); if(j.status!=='ok') return;
-    document.getElementById('count').textContent=j.count+(document.getElementById('showall').checked?' au total':' en attente');
+    document.getElementById('count').textContent=j.count+(_wait?' à répondre (tout)':(document.getElementById('showall').checked?' au total':' en attente'));
     document.getElementById('updated').textContent='maj '+new Date().toLocaleTimeString('fr-FR');
     setScore(j.decider_score);
     { const _s=document.getElementById('score');
@@ -494,6 +496,12 @@ let timer=null;
 function schedule(){ if(timer)clearInterval(timer); if(document.getElementById('auto').checked){ timer=setInterval(load,10000);} }
 document.getElementById('auto').onchange=schedule;
 document.getElementById('showall').onchange=load;
+// Waiting view (30-day scan) is heavy — it's on-demand, not the 10s live loop.
+// Turning it on stops auto-refresh and loads once; turning it off resumes live.
+document.getElementById('waiting').onchange=function(){
+  if(this.checked){ const a=document.getElementById('auto'); a.checked=false; }
+  schedule(); load();
+};
 load(); schedule();
 </script>
 </body>

@@ -9267,6 +9267,17 @@ def _thread_msg_flag(m):
                 or "prospect" in txt.lower()
                 or "a transféré un message" in txt):
             return "system"
+        # Meta / marketing re-engagement BLAST (a recurring-notification /
+        # sponsored "come back" message sent on behalf of the page, templated
+        # with the customer's name + product): "Salut <Name>! Vous avez vu notre
+        # <produit> ? Répondez pour plus de détails !". It is automation, NOT our
+        # reply — counting it as a reply hid waiting customers from the wall. We
+        # don't send it (no such string in our code), so match its stable parts.
+        _low = txt.lower()
+        if ("vous avez vu notre" in _low
+                or "répondez pour plus de détails" in _low
+                or "repondez pour plus de details" in _low):
+            return "system"
         return "human"
     return ""
 
@@ -10752,13 +10763,28 @@ def api_conversations_live(request):
     except Exception:
         hours = 6
     _show_all = str(request.GET.get("all") or "") in ("1", "true", "yes")
-    since = _tz.now() - _td(hours=hours)
+    # WAITING mode (?waiting=1): find EVERY unanswered chat, however old — the
+    # normal wall only looks back `hours` (max 48h), so a customer who wrote 3 days
+    # ago and never got a reply silently fell off. This scans far back (default 30
+    # days, ?days=N) with a big cap, and the keep-loop below keeps ONLY the
+    # waiting ones. Heavier, so it's an on-demand view, not the 10s auto-refresh.
+    _waiting_mode = str(request.GET.get("waiting") or "") in ("1", "true", "yes")
+    if _waiting_mode:
+        try:
+            _days = max(1, min(120, int(request.GET.get("days") or 30)))
+        except Exception:
+            _days = 30
+        since = _tz.now() - _td(days=_days)
+        _qlimit, _keepcap = 2000, 300
+    else:
+        since = _tz.now() - _td(hours=hours)
+        _qlimit, _keepcap = 150, 50
     qs = (MessengerConversation.objects
           .filter(updated_at__gte=since)
           .exclude(status=MessengerConversation.IGNORED))
     if pids:
         qs = qs.filter(page_id__in=pids)
-    qs = qs.order_by("-updated_at")[:150]
+    qs = qs.order_by("-updated_at")[:_qlimit]
     now = _tz.now()
     # Pass 1 (cheap): keep chats either WAITING on us, or answered in the last
     # 10 min. Waiting customers are ALWAYS kept, so a busy page (lots of newer
@@ -10823,11 +10849,14 @@ def api_conversations_live(request):
         # Default "En attente" view hides chats we answered that went quiet 10+
         # min ago. "Tout" view (?all=1) keeps them so completed/answered chats
         # (e.g. a placed order) stay visible.
-        if (not waiting) and mins >= 10 and not _show_all:
+        # WAITING mode = pure "à répondre": drop every answered chat, however
+        # recent. Default view only hides chats we answered that went quiet 10+
+        # min ago ("Tout" / ?all=1 keeps those too).
+        if (not waiting) and (_waiting_mode or (mins >= 10 and not _show_all)):
             continue
         kept.append((c, last, last_from, waiting, mins))
     kept.sort(key=lambda x: (0 if x[3] else 1, x[4]))
-    kept = kept[:50]
+    kept = kept[:_keepcap]
     rows = []
     for c, last, last_from, waiting, mins in kept:
         msgs = c.messages or []
