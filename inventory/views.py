@@ -2340,6 +2340,65 @@ def _delayed_price_autoreply(conv_id, page_id, sender_id, platform=""):
     threading.Thread(target=_worker, daemon=True).start()
 
 
+def _delayed_brain_autoreply(conv_id, page_id, sender_id, platform=""):
+    """Compute the LUNA brain reply AFTER the delay and auto-send it — used for
+    AVAILABILITY / size questions, which the owner wants luna to answer naturally
+    (it knows our sizes S..XXL / 40..44), not a canned line. Runs in the
+    background so the webhook stays fast. Only a SAFE reply is sent: luna must set
+    needs_human=false and not be an order hand-off. Stays silent if a human (or
+    the bot) already replied — Meta's own auto-notes are skipped."""
+    import threading
+    import time as _t
+
+    def _worker():
+        try:
+            from .models import (MessengerConversation as _MC, SalesPage as _SP)
+            _t.sleep(MESSENGER_AUTOREPLY_DELAY)
+            _c = _MC.objects.filter(pk=conv_id).first()
+            if not _c:
+                return
+            msgs = _c.messages or []
+            _lu = -1
+            for _i in range(len(msgs) - 1, -1, -1):
+                _m = msgs[_i]
+                if _m.get("from") == "user" and (
+                        (_m.get("text") or "").strip()
+                        or [u for u in (_m.get("images") or [])
+                            if u and u != "local"]):
+                    _lu = _i
+                    break
+            _answered = any(
+                _m.get("from") == "page" and (_m.get("text") or "").strip()
+                and _thread_msg_flag(_m) != "system"
+                for _m in msgs[_lu + 1:])
+            if _answered:
+                return
+            sp_id = MESSENGER_PAGE_TO_SALESPAGE.get(
+                str(_c.page_id or ""), MESSENGER_DEFAULT_SALESPAGE)
+            if not _price_only_enabled(sp_id):
+                return
+            _pg = _SP.objects.filter(pk=sp_id).first()
+            try:
+                _br = _ai_fallback_brain(_c, page=_pg)
+            except Exception:
+                _br = {}
+            if not _br or _br.get("needs_human") or _br.get("wants_order"):
+                return
+            _ans = (_br.get("reply") or "").strip()
+            if not _ans:
+                return
+            if _messenger_send_text(page_id, sender_id, _ans, platform):
+                mm = _c.messages or []
+                mm.append({"from": "page", "text": _ans, "ts": "",
+                           "mid": "", "faq": _ans})
+                _c.messages = mm
+                _c.save(update_fields=["messages", "updated_at"])
+        except Exception:
+            pass
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
 # Clothes sizes the shop actually stocks (S..XXL — no XXXL). Sneakers 40..44.
 _CLOTHES_SIZES = ["S", "M", "L", "XL", "XXL", "XXXL"]
 _SHOE_MIN, _SHOE_MAX = 40, 44
@@ -9888,6 +9947,18 @@ def _ai_fallback_brain(conv, page=None, model=None):
         "politique sans rien promettre : « el quality mte3na top 🤍, tnajem ta7el "
         "w tetfa9ed el colis 9bal ma tkhalles, ken ma3jbekch ma tekhdhouch » "
         "(qualité top, tu ouvres et vérifies le colis avant de payer). "
+        "TAILLES / DISPONIBILITÉ (TRÈS IMPORTANT, tu CONNAIS ça) : on a TOUTES les "
+        "tailles de S à XXL pour les vêtements, et du 40 au 44 pour les sneakers/"
+        "chaussures. Donc si le client demande si une taille précise est dispo "
+        "(« taille L dispo ? », « M famma ? », « تايل L موجودة ؟ »), réponds OUI "
+        "directement (ex « aah L disponible 🤍 »). S'il demande quelles tailles on "
+        "a, dis « 3andna el tailles lkol men S lel XXL 🤍 » (ou « men 40 lel 44 » "
+        "pour les sneakers). S'il ne connaît pas sa taille mais dit qu'il porte du "
+        "M (ou L...), propose-lui cette taille (« mela ekhou M 🤍, w ken majetech "
+        "mrigla nbadloulek »). S'il ne sait pas du tout, demande sa taille (cm) et "
+        "son poids (kg). NE devine PAS un stock par COULEUR précise : si on demande "
+        "si une couleur précise est en stock et tu n'es pas sûr, dis que l'équipe "
+        "confirme. "
         "LANGUE : réponds dans la langue du client — tunisien (darija) par défaut "
         "en arabizi (lettres latines), français s'il écrit en français. S'IL ÉCRIT "
         "EN ARABE, réponds en ARABE TUNISIEN (darija), JAMAIS en arabe "
@@ -25600,19 +25671,15 @@ def api_messenger_webhook(request):
                             else:
                                 _ans = _order_agent_line(conv) or ""
                         elif _dint == "availability":
-                            # A SIZE/colour availability question ("tailles
-                            # mawjoudin ?", "nelbes M") is answered from the known
-                            # size range (S..XXL / 40..44) — NOT the product price.
-                            # A bare "is it available?" (no size word) has no such
-                            # answer, so it falls through to the price agent.
-                            _av = _availability_reply(conv)
-                            if _av:
-                                _ans = _av
-                            elif _price_only_on:
-                                _faq_fired = True
-                                _delayed_price_autoreply(
-                                    conv.id, page_id, sender_id, platform)
-                                _ans = ""
+                            # AVAILABILITY / size question -> let LUNA answer it
+                            # naturally (it knows our sizes S..XXL / 40..44, so
+                            # "taille L dispo ?" -> "aah L disponible 🤍"). Computed
+                            # + sent in the background so the webhook stays fast;
+                            # only a safe, non-order reply goes out.
+                            _faq_fired = True
+                            _delayed_brain_autoreply(
+                                conv.id, page_id, sender_id, platform)
+                            _ans = ""
                         elif _price_only_on and (
                                 _dint == "price" or _price_q):
                             # PRICE AGENT (Barats only). Trigger on the decider's

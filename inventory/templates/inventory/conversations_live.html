@@ -314,7 +314,6 @@ function footer(r){
   if(r.intent==='faq' && r.faq_reply) return '<div class="sg s-ok">🤖 '+esc(r.faq_reply)+'</div>'+sendBtn(r.id,r.faq_reply);
   if(r.intent==='delivery' && r.delivery_reply) return '<div class="sg s-ok">🤖 '+esc(r.delivery_reply)+'</div>'+sendBtn(r.id,r.delivery_reply);
   if(r.intent==='feedback' && r.feedback_reply) return '<div class="sg s-ok">🤖 '+esc(r.feedback_reply)+'</div>'+sendBtn(r.id,r.feedback_reply);
-  if(r.intent==='availability' && r.availability_reply) return '<div class="sg s-ok">🤖 '+esc(r.availability_reply)+'</div>'+sendBtn(r.id,r.availability_reply);
   if(r.intent==='order'){
     if(r.order_stuck){
       // Warm lead stuck: wants to order, no details, already asked once.
