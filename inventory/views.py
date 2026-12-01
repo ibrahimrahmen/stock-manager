@@ -9371,6 +9371,42 @@ def _feedback_reply_tn(lang="tn"):
             "nchallah n7assnou fih 5ir el marra el jeya 🙏")
 
 
+def _availability_reply(conv, page=None):
+    """Answer an AVAILABILITY / size question from KNOWN facts (not live per-size
+    stock): the sizes the shop carries (clothes S..XXL, sneakers 40..44), or
+    confirm a size the customer says they wear. Returns '' for anything these
+    facts can't answer (a bare "is it available?", a specific colour-stock
+    question) so the caller falls back to the price agent / brain."""
+    import re as _r
+    try:
+        text, _ph = _customer_burst_text(conv)
+    except Exception:
+        text, _ph = "", False
+    low = (text or "").lower()
+    if not low:
+        return ""
+    _shoe = any(k in low for k in _SIZE_SHOE_CUES)
+    # "I wear / I take size X" -> confirm that size (+ free-exchange reassurance).
+    _wear = _r.search(
+        r"(?:nelbes|nalbes|nilbes|nelbs|porte|wear|je prends|ekhou|n5ou|"
+        r"نلبس|ناخو|لابس)\s*(?:du|de|taille|un|le)?\s*"
+        r"(xs|s|m|l|xl|xxl|xxxl|2xl|3xl)\b", low)
+    if _wear:
+        s = _wear.group(1).upper().replace("2XL", "XXL").replace("3XL", "XXXL")
+        return ("Mela ekhou taille %s 🤍 w ken majetech mrigla nbadloulek el "
+                "taille, mafama 7atta mochkol." % s)
+    _size_word = any(k in low for k in (
+        "taille", "tailles", "9yes", "9yas", "9is", "mkia", "mkya", "size",
+        "pointure", "تاي", "طاي", "قياس", "مقاس", "تايات", "تاية"))
+    if _size_word:
+        if _shoe:
+            return ("El pointures mte3na men 40 lel 44 🤍 9ollna pointure mte3ek "
+                    "w nkamlou el commande.")
+        return ("El tailles mte3na men S lel XXL 🤍 9ollna taille eli t7eb w "
+                "nkamlou el commande.")
+    return ""
+
+
 def _decider_score_since():
     """Datetime the decider score counts from (set on a reset), or None."""
     try:
@@ -9735,6 +9771,16 @@ def _decider_dispatch(conv, page=None):
         return (ans or None, "faq")
     if intk == "feedback":
         return (_feedback_reply_tn(lang=_lang), "feedback")
+    if intk == "availability":
+        # A SIZE question ("tailles mawjoudin ?", "nelbes M") is answered from the
+        # known size range, NOT the product price. A generic "is it available?"
+        # (no size word) returns '' and falls through to the price agent below.
+        try:
+            _av = _availability_reply(conv, page)
+        except Exception:
+            _av = ""
+        if _av:
+            return (_av, "availability")
     if intk in ("price", "availability"):
         try:
             tr = _price_agent_trace(conv, page, allow_vision=True,
@@ -10290,6 +10336,12 @@ def api_conversations_live(request):
                 feedback_reply = _feedback_reply_tn(lang=_customer_lang(c))
             except Exception:
                 feedback_reply = ""
+        availability_reply = ""
+        if intk == "availability":
+            try:
+                availability_reply = _availability_reply(c) or ""
+            except Exception:
+                availability_reply = ""
         # Product carousel (propose-only): when the customer wants to browse
         # ("warini el pulls", "chnowa 3andkom"), build cards (image+name+price).
         # Cheap — _build_category_carousel returns None early with no browse word.
@@ -10350,6 +10402,7 @@ def api_conversations_live(request):
             "order_stuck": order_stuck,
             "delivery_reply": delivery_reply,
             "feedback_reply": feedback_reply,
+            "availability_reply": availability_reply,
             "carousel": carousel,
         })
     # Decider score + each shown card's last verdict, so ratings persist across
@@ -25546,8 +25599,22 @@ def api_messenger_webhook(request):
                                 _ans = ""
                             else:
                                 _ans = _order_agent_line(conv) or ""
+                        elif _dint == "availability":
+                            # A SIZE/colour availability question ("tailles
+                            # mawjoudin ?", "nelbes M") is answered from the known
+                            # size range (S..XXL / 40..44) — NOT the product price.
+                            # A bare "is it available?" (no size word) has no such
+                            # answer, so it falls through to the price agent.
+                            _av = _availability_reply(conv)
+                            if _av:
+                                _ans = _av
+                            elif _price_only_on:
+                                _faq_fired = True
+                                _delayed_price_autoreply(
+                                    conv.id, page_id, sender_id, platform)
+                                _ans = ""
                         elif _price_only_on and (
-                                _dint in ("price", "availability") or _price_q):
+                                _dint == "price" or _price_q):
                             # PRICE AGENT (Barats only). Trigger on the decider's
                             # intent OR on a clear price KEYWORD (_price_q): a bare
                             # "9adeh / Prix / بقداش" attached to an ad must always
