@@ -21041,6 +21041,82 @@ def api_regen_test_descriptions(request):
     return JsonResponse({"status": "ok", "progress": cur})
 
 
+def _reextract_stuck_worker(hours):
+    """Re-run order extraction for conversations that carry a phone number but
+    have NO pending order yet — e.g. messages that arrived during a webhook outage
+    and were never extracted. Only touches conversations with no order, so it
+    cannot duplicate an existing order. Progress via _set_cfg."""
+    import json as _json
+    import datetime as _dt
+    from django.utils import timezone as _tz
+    from .models import MessengerConversation as _MC
+
+    def _stat(d):
+        try:
+            _set_cfg("reextract_status", _json.dumps(d))
+        except Exception:
+            pass
+
+    st = {"running": True, "scanned": 0, "extracted": 0, "filled": 0, "errors": 0}
+    try:
+        since = _tz.now() - _dt.timedelta(hours=hours)
+        qs = (_MC.objects.filter(pending_order__isnull=True,
+                                 updated_at__gte=since)
+              .order_by("-updated_at")[:400])
+        for c in qs:
+            st["scanned"] += 1
+            try:
+                _all = " ".join((m.get("text") or "") for m in (c.messages or [])
+                                if m.get("from") == "user")
+                if not _extract_tn_phone(_all):
+                    continue  # no phone -> not an order-in-progress, skip
+                _try_extract_and_create_pending(c)
+                st["extracted"] += 1
+                c.refresh_from_db()
+                if c.pending_order_id:
+                    st["filled"] += 1
+            except Exception:
+                st["errors"] += 1
+            if st["scanned"] % 5 == 0:
+                _stat(st)
+    except Exception as e:
+        st["error"] = str(e)[:150]
+    finally:
+        st["running"] = False
+        _stat(st)
+
+
+@login_required(login_url="/login/")
+def api_reextract_stuck(request):
+    """Recover orders stranded during a webhook outage: re-extract conversations
+    that have a phone but no pending order. Superuser only. GET -> progress.
+    POST (?hours=6) -> start. Never duplicates (only no-order conversations)."""
+    if not request.user.is_superuser:
+        return JsonResponse({"status": "error", "message": "Accès refusé."}, status=403)
+    import json as _json
+    if request.method == "POST":
+        try:
+            cur = _json.loads(_cfg("reextract_status", "") or "{}")
+        except Exception:
+            cur = {}
+        if cur.get("running"):
+            return JsonResponse({"status": "ok", "message": "déjà en cours",
+                                 "progress": cur})
+        try:
+            hours = max(1, min(48, int(request.GET.get("hours", "6") or 6)))
+        except Exception:
+            hours = 6
+        import threading
+        threading.Thread(target=_reextract_stuck_worker, args=(hours,),
+                         daemon=True).start()
+        return JsonResponse({"status": "ok", "message": "démarré"})
+    try:
+        cur = _json.loads(_cfg("reextract_status", "") or "{}")
+    except Exception:
+        cur = {}
+    return JsonResponse({"status": "ok", "progress": cur})
+
+
 # ---------------------------------------------------------------------------
 # IMAGE FINGERPRINTS (perceptual dHash) — free, local, no API. Near-duplicate
 # detection: a screenshot of a product photo gets an (almost) identical hash to
