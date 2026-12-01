@@ -2444,6 +2444,43 @@ def _size_guide_reply(text):
     return ""
 
 
+# "Can I OPEN / CHECK the parcel BEFORE paying?" — customers spell it a hundred
+# ways (n7el / n7l / nhel / thel / nfta7 / ouvrir  +  colis / coles  +  9bal / 9bl
+# + nkhalles / n5lss / khlas / daf3). The fixed keyword list missed the short
+# spellings (n7l, 9bl, n5lsss, coles), so the question fell through and got
+# misrouted to the delivery date. This detector matches by loose word sets.
+_OPEN_WORDS = ("n7el", "n7ell", "n7al", "n7all", "n7l", "nhel", "nhal", "nhl",
+               "thel", "t7el", "the7el", "t7al", "7ell", "nfta7", "nefta7",
+               "fta7", "fata7", "niftah", "ouvrir", "ouvre", "ouvri", "déball",
+               "deball", "unbox", "n7elou", "n7lou")
+_PARCEL_WORDS = ("colis", "coles", "colet", "coliss", "kolis", "9olis", "parcel",
+                 "carton", "cooli", "koli")
+_PAY_WORDS = ("nkhalles", "nkhales", "n5alles", "n5ales", "n5lss", "n5lsss",
+              "nkhalas", "n5alas", "khlas", "5las", "khalas", "nkhaless", "khalles",
+              "dfa3", "daf3", "ndafa3", "payer", "paye", "paiement", "n5less")
+_BEFORE_WORDS = ("9bal", "9bl", "9bel", "kbel", "kbl", "qbal", "qbl", "avant",
+                 "before")
+
+
+def _is_open_before_pay(text):
+    """True when the customer asks to OPEN / inspect the parcel BEFORE paying,
+    however they spell it. Returns the SAME reassurance as the FAQ entry."""
+    t = (text or "").lower()
+    if not t:
+        return False
+    _open = any(w in t for w in _OPEN_WORDS)
+    _parcel = any(w in t for w in _PARCEL_WORDS)
+    _pay = any(w in t for w in _PAY_WORDS)
+    _before = any(w in t for w in _BEFORE_WORDS)
+    # "open the parcel", or "open/see ... before paying", or "parcel before paying"
+    return ((_open and (_parcel or (_before and _pay)))
+            or (_parcel and _before and _pay))
+
+
+_OPEN_BEFORE_PAY_REPLY = ("Bettabi3a 🤍 tnajem the7el w tchouf colis mte3ek 9bal "
+                          "ma tkhalles, w ken ma3jbekch ma tekhdhouch.")
+
+
 def _faq_answer(text, conv=None):
     """Return a canned answer for a common question, or '' if none matches.
 
@@ -2454,6 +2491,10 @@ def _faq_answer(text, conv=None):
     low = (text or "").lower()
     if not low:
         return ""
+    # OPEN-BEFORE-PAYING reassurance BEFORE everything else — it's a very common
+    # worry and was getting misrouted to the delivery date on odd spellings.
+    if _is_open_before_pay(low):
+        return _OPEN_BEFORE_PAY_REPLY
     # SIZE guide (height+weight -> size, or ask for them) BEFORE the price check,
     # so "9adeh taille mte3i" (what's my size) isn't hijacked by the "9adeh" (how
     # much) price keyword.
@@ -9551,6 +9592,14 @@ def _classify_intent(conv):
     # never the generic brain that asks "tu veux le prix ou la dispo ?".
     if last_photo and not (text or "").strip():
         return ("price", "🏷️ prix")
+    # OPEN-BEFORE-PAYING ("n7l l colis 9bl ma n5alles ?") -> the FAQ reassurance,
+    # NEVER the delivery date. Odd spellings used to miss the keyword list and get
+    # misrouted, so catch it deterministically here (free, before the AI).
+    try:
+        if _is_open_before_pay(text):
+            return ("faq", "📦 ouvrir avant de payer")
+    except Exception:
+        pass
     # SIZE guide: "I don't know my size", "quelle taille pour moi", or a message
     # that already carries height+weight -> the FAQ path computes/asks (same logic
     # as the website size guide). Short-circuit so a "9adeh taille" isn't eaten by
