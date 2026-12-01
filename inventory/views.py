@@ -24558,6 +24558,21 @@ def api_messenger_webhook(request):
                     (m.get("text") or "") for m in (conv.messages or []))
                 has_phone_now = bool(_extract_tn_phone(conv_text_all))
 
+                # Cross-worker idempotency: Meta often delivers the SAME incoming
+                # message to several gunicorn workers at once. Claim this
+                # (conversation, message-id) ONCE in the shared DB cache; any
+                # duplicate delivery then skips ALL the auto-reply logic below.
+                # Computed HERE (before the first use) so the decider block can
+                # read it — must be claimed exactly once per message.
+                _reply_dup = False
+                if mid and not is_echo:
+                    try:
+                        from django.core.cache import cache as _rc
+                        if not _rc.add("reply_mid:%s:%s" % (conv.id, mid), 1, 900):
+                            _reply_dup = True
+                    except Exception:
+                        _reply_dup = False
+
                 # AI DECIDER: when on (Barats), run the AI router ONCE for this
                 # incoming message and cache its decision, so every _classify_intent
                 # below (routing) and the wall reuse it with no extra model call.
@@ -24751,14 +24766,9 @@ def api_messenger_webhook(request):
                 # (conversation, message-id) ONCE in the shared DB cache; any
                 # duplicate delivery then skips ALL auto-replies below. The bot
                 # path keeps its own claim too (belt and braces).
-                _reply_dup = False
-                if mid and not is_echo:
-                    try:
-                        from django.core.cache import cache as _rc
-                        if not _rc.add("reply_mid:%s:%s" % (conv.id, mid), 1, 900):
-                            _reply_dup = True
-                    except Exception:
-                        _reply_dup = False
+                # (_reply_dup is computed once, earlier — before the AI decider —
+                # so it must NOT be re-claimed here, or the second cache.add would
+                # always report a duplicate and silence every auto-reply.)
                 # FAQ first: fixed, reliable answers (open parcel, delivery
                 # timing, price-from-ad). If one fires, the bot must NOT also
                 # reply, or the customer gets two messages. This runs whether or
