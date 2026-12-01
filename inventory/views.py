@@ -879,6 +879,10 @@ def _price_agent_trace(conv, page, allow_vision=True, allow_photo_tiers=True,
                 if (_res or {}).get("visual"):
                     trace["vision_visual"] = True
                     s3["visual"] = True
+                _vcands = (_res or {}).get("visual_candidates")
+                if _vcands:
+                    trace["vision_candidates"] = _vcands
+                    s3["candidates"] = _vcands
                 if _res and _res.get("confident") and _res.get("offer"):
                     offer, by = _res["offer"], "vision"
                     s3["found"] = True
@@ -2887,6 +2891,7 @@ def _match_product_by_image_once(local_images, url_images, offers_data, model=No
             _cust_local = ([] if _cust_urls
                            else [p for p in (local_images or []) if p][:1])
             _cand_paths = [p for (_c, p) in _vis]
+            _cand_names = [c["name"] for (c, _p) in _vis]  # what we compared against
             _seas_lblv = {"summer": "été", "winter": "hiver"}
             _vlist = "\n".join(
                 "%d. %s [%s] : %s DT" % (
@@ -2927,7 +2932,8 @@ def _match_product_by_image_once(local_images, url_images, offers_data, model=No
                 if _vidx == 0 or _vidx > len(_vis):
                     # The model SAW the photos and none matched -> trust it.
                     return {"_seen": seen, "_no_candidate": True,
-                            "model": _vmdl, "visual": True}
+                            "model": _vmdl, "visual": True,
+                            "visual_candidates": _cand_names}
                 _vchosen = _vis[_vidx - 1][0]
                 _vconf = ("pasur" not in vpick and "pas sur" not in vpick)
                 _vnums = _re.findall(r"\d+", vpick)
@@ -2939,7 +2945,8 @@ def _match_product_by_image_once(local_images, url_images, offers_data, model=No
                         _vscore = None
                 return {"name": _vchosen["name"], "price": _vchosen["price"],
                         "confident": _vconf, "_seen": seen, "score": _vscore,
-                        "model": _vmdl, "visual": True}
+                        "model": _vmdl, "visual": True,
+                        "visual_candidates": _cand_names}
             # vpick unparseable -> fall through to the text pick below.
 
         # --- Step 2 FALLBACK (no catalogue photos): show the customer photo +
@@ -3806,6 +3813,8 @@ def _identify_offer_for_conv(conv, page=None, persist=False):
             out["vision_model"] = match.get("model")
         if match.get("visual"):
             out["visual"] = True
+        if match.get("visual_candidates"):
+            out["visual_candidates"] = match.get("visual_candidates")
         if match.get("name"):
             cat_offer = (
                 Offer.objects.filter(name__iexact=match["name"], is_active=True).first()
@@ -3842,7 +3851,8 @@ def _identify_offer_for_conv(conv, page=None, persist=False):
         elif match.get("_no_candidate"):
             return {"_no_candidate": True, "_seen": match.get("_seen", ""),
                     "vision_model": match.get("model"),
-                    "visual": bool(match.get("visual"))}
+                    "visual": bool(match.get("visual")),
+                    "visual_candidates": match.get("visual_candidates")}
 
     if not chosen_offer:
         return out  # nothing identified (name stays None)

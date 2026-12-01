@@ -154,6 +154,9 @@ function bubbles(msgs){
   }).join('');
 }
 const analyzed={};  // id -> full trace, so a click survives the 10s refresh
+const analyzing={};  // id -> true WHILE analysing, so the wall refresh keeps the
+                     // "en cours" state instead of resetting the button (which
+                     // made it look like nothing happened -> repeated clicks)
 function methodLabel(by){ return ({ad:'🔗 lien de la pub',ad_text:'📣 prix écrit dans la pub',
   fingerprint:'🧬 photo identique au catalogue',vision:'🤖 reconnu par IA (Vision)',
   ask_photo:'🙈 pas sûr → demande une photo',need_analysis:'photo à analyser',
@@ -204,6 +207,16 @@ function analysisHtml(tr, id){
       d += ' <span class="mdlbadge'+mcls+'">🧠 '+esc(mlbl)+'</span>';
     }
     h+='<div class="anstep">'+ic+' '+esc(s.name)+' — '+d+'</div>';
+    // Show WHICH catalogue products the photo was visually compared against, and
+    // highlight the one that was picked.
+    if(s.candidates && s.candidates.length){
+      const picked=(s.found&&s.offer)?(''+s.offer).toLowerCase():'';
+      const list=s.candidates.map(n=>{
+        const hit=(''+n).toLowerCase()===picked;
+        return hit?('<b style="color:#1a7a44;">✓ '+esc(n)+'</b>'):esc(n);
+      }).join(' · ');
+      h+='<div class="anstep" style="padding-left:16px;opacity:.85;">📸 comparé aux photos de : '+list+'</div>';
+    }
   });
   const ok = ['ad','ad_text','fingerprint','vision'].includes(tr.resolved_by);
   h+='<div class="anreply '+(ok?'ok':'ask')+'">'+(ok?'✅ ':'📷 ')+esc(tr.reply)+'</div>';
@@ -216,13 +229,15 @@ function analysisHtml(tr, id){
 wall.addEventListener('click', async (e)=>{
   const btn=e.target.closest('.anbtn'); if(!btn) return;
   const id=btn.dataset.id;
-  btn.disabled=true; btn.textContent='⏳ analyse en cours…';
+  if(analyzing[id]) return;          // already running — ignore extra clicks
+  analyzing[id]=true;
+  btn.disabled=true; btn.textContent='⏳ analyse en cours… (~30s, un seul clic)';
   try{
     const r=await fetch('/api/price-agent-on-conv/'+id+'/',{credentials:'include'});
     const j=await r.json();
-    if(j.status==='ok'){ analyzed[id]=j.trace; btn.outerHTML=analysisHtml(j.trace, id); }
-    else { btn.textContent='❌ '+(j.message||'erreur'); btn.disabled=false; }
-  }catch(err){ btn.textContent='❌ erreur réseau'; btn.disabled=false; }
+    if(j.status==='ok'){ analyzed[id]=j.trace; delete analyzing[id]; btn.outerHTML=analysisHtml(j.trace, id); }
+    else { delete analyzing[id]; btn.textContent='❌ '+(j.message||'erreur'); btn.disabled=false; }
+  }catch(err){ delete analyzing[id]; btn.textContent='❌ erreur réseau'; btn.disabled=false; }
 });
 // SMART FALLBACK brain (on-demand, sends nothing)
 const aiAnswers={};
@@ -312,6 +327,7 @@ function footer(r){
     let h='<div class="sg '+suggClass(r.suggest_by)+'">🤖 '+esc(r.suggest)+'</div>';
     if(realAns) h+=sendBtn(r.id,r.suggest);
     if(analyzed[r.id]) h+=analysisHtml(analyzed[r.id], r.id);
+    else if(analyzing[r.id]) h+='<button class="anbtn" disabled>⏳ analyse en cours… (~30s, un seul clic)</button>';
     else h+='<button class="anbtn" data-id="'+r.id+'">🔍 Analyser (photo + IA) — rien n\'est envoyé</button>';
     return h;
   }
