@@ -2059,21 +2059,22 @@ MESSENGER_FAQ_REPLIES = [
       "nchouf el article", "avant de payer", "avant payer", "9bal el daf3"),
      "Bettabi3a, tnajem the7el w tchouf colis mte3ek 9bal ma tkhalles 🤍"),
     # "What if the SIZE doesn't fit?" — a PRE-purchase worry (not an exchange
-    # request). Reassure: we swap the size for free, no problem. Keep the phrases
-    # specific (mrigla/jetech/fit) so it never fires on a plain "mrigel" (= good).
-    (("majetech mrigla", "ma jetech mrigla", "majatech mrigla", "ma jatech mrigla",
-      "ma jetnich", "majetnich", "ma jatnich", "majatnich", "ma jetnich mrigla",
-      "ken majetech", "ken ma jetech", "ken majatech", "ken ma jatech",
-      "ken ma jatnich", "ken ma jetnich", "ken ma jetnich mrigla",
-      "matjinich", "ma tjinich", "ma tjini", "matji7ech", "ma tji7ech",
-      "mch mrigla", "mech mrigla", "mouch mrigla", "mich mrigla",
+    # request). Reassure: we swap the size for free, no problem. ONLY the phrasings
+    # that UNAMBIGUOUSLY mean "the size won't fit" live here (conditional "ken..."
+    # worries, "ma tjini(ch)", "taille kbira/sghira", clear French). A BARE "mouch
+    # mrigla / mch mrigla" is deliberately NOT here: it can mean "doesn't fit" OR
+    # "not good (quality)", so it's left for the AI brain to judge from context.
+    (("ken majetech mrigla", "ken ma jetech mrigla", "ken majatech mrigla",
+      "ken ma jatech mrigla", "ken majech mrigla", "ken ma jech mrigla",
+      "ken majetnich", "ken ma jetnich", "ken ma jatnich", "ken majatnich",
+      "ma tjinich", "matjinich", "ma tjini", "matji7ech", "ma tji7ech",
       "taille ghalta", "ghalet el taille", "ghalett el taille", "taille ghalet",
       "ken kbira 3liya", "ken sghira 3liya", "ken kbira barcha", "ken sghira barcha",
       "ken ma3jbnich el taille", "ken el taille kbira", "ken el taille sghira",
       "si ça ne me va pas", "si ca ne me va pas", "si la taille ne va pas",
-      "si ça me va pas", "si ca me va pas", "ne me va pas", "ne convient pas",
+      "si ça me va pas", "si ca me va pas", "si la taille ne convient pas",
       "ما جاتنيش", "ما تجينيش", "كان ما جاتش", "كان ما جاتنيش", "كان كبيرة",
-      "كان صغيرة", "القياس ما يجيش", "القياس ما يجينيش", "موش مريڨلة"),
+      "كان صغيرة", "القياس ما يجيش", "القياس ما يجينيش"),
      "Matkhafch 🤍 ken majetech mrigla nbadloulek el taille, mafama 7atta mochkol."),
     # Delivery timing question -> answered with the dynamic delivery promise.
     (("wa9tech", "wa2tech", "waktech", "w9tech", "wkteh", "quand", "chwaya",
@@ -2533,7 +2534,17 @@ BOT_SYSTEM_PROMPT_AR = (
     "y5af eli el taille mech bech tjih ('ken majetech mrigla', 'ken kbira', "
     "'ken sghira', 'ma tjinich', 'w ken ghalet el taille'): TMANNOU barka — "
     "'Matkhafch 🤍 ken majetech mrigla nbadloulek el taille, mafama 7atta "
-    "mochkol'. A7na nbadlou el taille b blech, el 7arif ma ykhserch chay.\n\n"
+    "mochkol'. A7na nbadlou el taille b blech, el 7arif ma ykhserch chay.\n"
+    "- A9RA EL M3NA MEL CONTEXT (mohim): kelma ki 'mrigla'/'mrigel' 3andha "
+    "ZOUZ m3ani — FHEMHA 9bal ma tjaweb:\n"
+    "  * kén el 7arif 9asdou ETTAILLE (hajm, 'ken majech mrigel', 'ma tjinich', "
+    "'kbira/sghira 3liya') = KHAWEF 3al mquas → 3tih reassurance el échange "
+    "taille elli fou9.\n"
+    "  * ama kén el 7arif 9asdou EL MNTEJ/EL JAWDA mouch behi ('mouch mrigel', "
+    "'ma 3jebnich', 'khayeb', 'quality mech behia') = CHKEYA → ma t3tihch jomlet "
+    "el taille; sma7lou b lotf w tmannou ('sama7na 🤍 raw 3andna jawda "
+    "w n7ebou el 7arif ykoun radhi') wala khalli el equipe tjaweb. MA "
+    "TKHALTECH bin el zouz m3ani.\n\n"
 
     "COMMANDE — QAWAAID MOHIMA:\n"
     "- ESM EL 7ARIF: MA TES2ELCH 3lih — yji otomatik mel profil Facebook. "
