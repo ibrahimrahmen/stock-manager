@@ -1009,6 +1009,12 @@ def _price_agent_trace(conv, page, allow_vision=True, allow_photo_tiers=True,
         if _price and _price > 0:
             trace["reply"] = "%s %s Dt + %s dt livraison" % (
                 offer.name, _fmt_price_dt(_price), _LIVRAISON_FEE_DT)
+            # A customer who sent a PHOTO (no price question typed) wants both: the
+            # price AND how to order. So add the how-to-order line — answer both at
+            # once instead of making them ask again.
+            if has_photo and not price_kw and not avail_kw:
+                trace["reply"] += (" 🤍\nBech t3adi commande ab3athelna taille, "
+                                   "adresse w noumrou 🤍")
             trace["resolved_by"] = by
             trace["cost_est"] = ("~0,01–0,03 DT" if by == "vision"
                                  else "0 DT (gratuit)")
@@ -9274,6 +9280,11 @@ def _classify_intent(conv):
     # and re-send the same answer.
     if not last_photo and _is_bare_thanks(text):
         return ("faq", "🤖 FAQ")
+    # A bare PHOTO with no text: the customer wants the price / to order this
+    # exact item. Route to the PRICE agent (identify + price + how-to-order),
+    # never the generic brain that asks "tu veux le prix ou la dispo ?".
+    if last_photo and not (text or "").strip():
+        return ("price", "🏷️ prix")
     _ai = None
     try:
         _ai = _ai_intent_from_cache(conv)
