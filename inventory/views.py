@@ -9200,13 +9200,18 @@ def api_openai_diag(request):
     except Exception as e:
         out["pil_error"] = str(e)[:200]
 
+    try:
+        _mt = int(request.GET.get("mt", "10") or "10")
+    except Exception:
+        _mt = 10
+
     def _prod_probe(_model):
         _eb = []
         _url = (request.GET.get("img") or "").strip()
         try:
             _r = _openai_generate(
-                "Quelle couleur ? Un mot.", max_tokens=10, temperature=0.0,
-                model=_model, errbox=_eb, timeout=25,
+                "Quelle couleur ? Un mot.", max_tokens=_mt, temperature=0.0,
+                model=_model, errbox=_eb, timeout=30,
                 image_urls=[_url] if _url else None,
                 local_images=[_real_local] if (_real_local and not _url) else None,
                 max_images=1)
