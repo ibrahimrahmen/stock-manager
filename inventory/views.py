@@ -2453,8 +2453,11 @@ _OPEN_WORDS = ("n7el", "n7ell", "n7al", "n7all", "n7l", "nhel", "nhal", "nhl",
                "thel", "t7el", "the7el", "t7al", "7ell", "nfta7", "nefta7",
                "fta7", "fata7", "niftah", "ouvrir", "ouvre", "ouvri", "déball",
                "deball", "unbox", "n7elou", "n7lou")
+# The thing the customer opens: the "colis" (parcel) OR, just as often, they call
+# it "la commande" (the order) — so "nhel el commande 9bal" is the same question.
 _PARCEL_WORDS = ("colis", "coles", "colet", "coliss", "kolis", "9olis", "parcel",
-                 "carton", "cooli", "koli")
+                 "carton", "cooli", "koli", "commande", "commnde", "commnade",
+                 "kmanda", "komanda", "commend", "order", "produit", "article")
 _PAY_WORDS = ("nkhalles", "nkhales", "n5alles", "n5ales", "n5lss", "n5lsss",
               "nkhalas", "n5alas", "khlas", "5las", "khalas", "nkhaless", "khalles",
               "dfa3", "daf3", "ndafa3", "payer", "paye", "paiement", "n5less")
@@ -2463,17 +2466,27 @@ _BEFORE_WORDS = ("9bal", "9bl", "9bel", "kbel", "kbl", "qbal", "qbl", "avant",
 
 
 def _is_open_before_pay(text):
-    """True when the customer asks to OPEN / inspect the parcel BEFORE paying,
-    however they spell it. Returns the SAME reassurance as the FAQ entry."""
+    """True when the customer asks to OPEN / inspect the parcel (or 'the order')
+    BEFORE paying, however they spell it — an OPEN verb plus anything that pins it
+    to the order/paying context (the parcel/order word, a 'before', or a 'pay'
+    word). Matches WHOLE WORDS (not substrings): the short open verb 'thel' must
+    NOT fire inside 'ab3aTHELna' (= send us), which is in every order message."""
+    import re as _r
     t = (text or "").lower()
     if not t:
         return False
-    _open = any(w in t for w in _OPEN_WORDS)
-    _parcel = any(w in t for w in _PARCEL_WORDS)
-    _pay = any(w in t for w in _PAY_WORDS)
-    _before = any(w in t for w in _BEFORE_WORDS)
-    # "open the parcel", or "open/see ... before paying", or "parcel before paying"
-    return ((_open and (_parcel or (_before and _pay)))
+    toks = set(_r.findall(r"[a-z0-9àâçéèêëîïôûùüç]+", t))
+
+    def _hit(words):
+        return any(w in toks for w in words)
+    _open = _hit(_OPEN_WORDS) or any(
+        tk.startswith(("ouvr", "deball", "déball", "unbox")) for tk in toks)
+    _parcel = _hit(_PARCEL_WORDS)
+    _pay = _hit(_PAY_WORDS) or any(tk.startswith(("pay", "paie")) for tk in toks)
+    _before = _hit(_BEFORE_WORDS)
+    # An OPEN verb + (something to open, or a before/pay cue). Also parcel+before+
+    # pay even without a recognised open verb.
+    return ((_open and (_parcel or _before or _pay))
             or (_parcel and _before and _pay))
 
 
