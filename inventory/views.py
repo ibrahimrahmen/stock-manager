@@ -2917,10 +2917,10 @@ def _match_product_by_image_once(local_images, url_images, offers_data, model=No
         _used_mdl = _ubox[-1] if _ubox else _mdl
         m = _re.search(r"\d+", pick)
         if not m:
-            return {"_seen": seen, "_no_candidate": True}
+            return {"_seen": seen, "_no_candidate": True, "model": _used_mdl}
         idx = int(m.group())
         if idx == 0 or idx > len(candidates):
-            return {"_seen": seen, "_no_candidate": True}
+            return {"_seen": seen, "_no_candidate": True, "model": _used_mdl}
         chosen = candidates[idx - 1]
         confident = ("pasur" not in pick and "pas sur" not in pick)
         # Correspondence score = the LAST number in the reply (0-100). The first
@@ -3744,7 +3744,8 @@ def _identify_offer_for_conv(conv, page=None, persist=False):
         elif match.get("_not_product"):
             return {"_not_product": True}
         elif match.get("_no_candidate"):
-            return {"_no_candidate": True, "_seen": match.get("_seen", "")}
+            return {"_no_candidate": True, "_seen": match.get("_seen", ""),
+                    "vision_model": match.get("model")}
 
     if not chosen_offer:
         return out  # nothing identified (name stays None)
