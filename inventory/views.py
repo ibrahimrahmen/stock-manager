@@ -2752,6 +2752,12 @@ def _match_product_by_image(local_images, url_images, offers_data):
                             or _sscore is None or _bscore is None
                             or _sscore >= _bscore):
                         return s
+                # Escalated, but the strong model ALSO found no match: return ITS
+                # verdict (not the cheap one's) when the cheap model had nothing,
+                # so the trace shows the photo WAS re-checked on terra (badge =
+                # terra, not luna) instead of looking like terra was never tried.
+                if s and not b.get("name"):
+                    return s
     except Exception:
         pass
     return base
@@ -5526,6 +5532,24 @@ def _openai_generate(prompt, max_tokens=1024, temperature=0.0, cached_prefix=Non
     if not api_key:
         return _claude_fallback("OPENAI_API_KEY manquant — bascule Claude")
     model = (model or _openai_model()).strip()
+
+    # REASONING MODELS (gpt-6.x, gpt-5.x, o-series) spend output tokens on hidden
+    # reasoning BEFORE the visible answer, and they are slower. A small token cap
+    # or short timeout leaves them empty / cut off -> silent fallback to Claude
+    # Haiku (the hallucinated products + the "click Analyser 4-5 times" problem).
+    # So enforce a floor for them: enough tokens to finish reasoning + emit the
+    # answer, and a longer timeout. Harmless for fast models — this only raises
+    # floors for reasoning models. Reasoning is internal, so the visible content
+    # stays the clean short text callers parse.
+    _ml = model.lower()
+    _is_reasoning = _ml.startswith(("gpt-6", "gpt-5.", "o1", "o3", "o4"))
+    if _is_reasoning:
+        try:
+            max_tokens = max(int(max_tokens or 0), 2000)
+        except Exception:
+            max_tokens = 2000
+        if not timeout or timeout < 45:
+            timeout = 45
 
     _img_parts = []
 
