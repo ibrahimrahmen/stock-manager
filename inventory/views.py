@@ -2520,11 +2520,12 @@ BOT_SYSTEM_STABLE = (
 )
 
 
-def _describe_product_image(product):
+def _describe_product_image(product, usedbox=None):
     """Use Claude Vision on the product's variant images (up to 3 — one per
     colorway) to produce a detailed French visual description covering ALL the
     color variants, and save it to product.description. Returns the
-    description or '' on failure."""
+    description or '' on failure. usedbox (optional list) receives the model that
+    actually wrote the description (so a terra fallback to Haiku is visible)."""
     try:
         vs = list(product.variants.filter(image__isnull=False)
                   .exclude(image="")[:10])
@@ -2574,7 +2575,7 @@ def _describe_product_image(product):
             return t.strip().lstrip("#:").strip()
         desc = _claude_generate(prompt, max_tokens=2500, temperature=0.2,
                                 local_images=paths, max_images=10,
-                                model=_desc_model())
+                                model=_desc_model(), usedbox=usedbox)
         desc = _clean_desc(desc)
         if desc:
             product.description = desc[:500]
@@ -20445,7 +20446,7 @@ def _offer_desc_photos(offer, cap=10):
     return paths[:cap]
 
 
-def _generate_offer_description(offer, cap=10):
+def _generate_offer_description(offer, cap=10, usedbox=None):
     """Write a DISTINCTIVE, design-focused English description of an offer FROM
     its photos, so the text matcher can tell it apart from look-alikes. Returns
     (text, "") on success or (None, reason). Describes the DESIGN that identifies
@@ -20484,7 +20485,7 @@ def _generate_offer_description(offer, cap=10):
     errs = []
     text = _claude_generate(prompt, max_tokens=2500, temperature=0.2,
                             local_images=photos, max_images=cap, errbox=errs,
-                            model=_desc_model())
+                            model=_desc_model(), usedbox=usedbox)
     if not text:
         return None, ("; ".join(errs))[:200] or "no reply"
     return text.strip(), ""
@@ -20503,7 +20504,7 @@ def _regen_offer_desc_worker(sales_page_id, overwrite, only_missing):
             pass
 
     st = {"running": True, "total": 0, "done": 0, "filled": 0, "skipped": 0,
-          "no_photo": 0, "failed": []}
+          "no_photo": 0, "failed": [], "models": {}}
     try:
         qs = Offer.objects.filter(is_active=True)
         if sales_page_id:
@@ -20520,7 +20521,11 @@ def _regen_offer_desc_worker(sales_page_id, overwrite, only_missing):
                 st["done"] += 1
                 _stat(st)
                 continue
-            text, err = _generate_offer_description(o)
+            _ub = []
+            text, err = _generate_offer_description(o, usedbox=_ub)
+            if _ub:
+                _mk = _ub[-1]
+                st["models"][_mk] = st["models"].get(_mk, 0) + 1
             if text:
                 try:
                     o.description = text
@@ -20588,7 +20593,7 @@ def _regen_product_desc_worker(overwrite, only_missing):
             pass
 
     st = {"running": True, "total": 0, "done": 0, "filled": 0, "skipped": 0,
-          "no_photo": 0, "failed": []}
+          "no_photo": 0, "failed": [], "models": {}}
     try:
         qs = Product.objects.filter(archived=False).order_by("name")
         products = list(qs)
@@ -20612,8 +20617,12 @@ def _regen_product_desc_worker(overwrite, only_missing):
                 st["done"] += 1
                 _stat(st)
                 continue
+            _ub = []
             try:
-                text = _describe_product_image(p)  # saves product.description
+                text = _describe_product_image(p, usedbox=_ub)  # saves product.description
+                if _ub:
+                    _mk = _ub[-1]
+                    st["models"][_mk] = st["models"].get(_mk, 0) + 1
             except Exception as e:
                 text = ""
                 st["failed"].append("%s: %s" % (
