@@ -831,6 +831,15 @@ def _price_agent_trace(conv, page, allow_vision=True, allow_photo_tiers=True,
     # and let it decide the product; the ad only answers when there is no usable
     # photo. The AI always analyzes a raw photo BEFORE anything falls to a human.
     _photo_first = has_photo and allow_photo_tiers and not _has_shared_caption
+    # Did the customer upload their OWN distinct photo (NOT the ad's creative or a
+    # shared frame)? A "media:shared" ref or a shared post IS the ad creative
+    # bundled with the click (same product as the ad) — not a raw upload. But a
+    # real photo the customer uploaded means they're showing a SPECIFIC product
+    # (e.g. clicked a Ferrari ad, then sent a photo of trousers) — so the PHOTO
+    # must decide, and the ad must NOT override it nor be the wall's suggestion.
+    _shared_frame = (str(getattr(conv, "source_ad_ref", "") or "") == "media:shared"
+                     or _is_shared_post)
+    _customer_raw_photo = has_photo and not _shared_frame
 
     def _run_photo_tiers():
         """Fingerprint (free dHash) then Vision (AI) on the customer image; sets
@@ -925,7 +934,9 @@ def _price_agent_trace(conv, page, allow_vision=True, allow_photo_tiers=True,
     # to bury the ad price behind "Analyser (photo + IA)". So for a real ad click
     # the AD decides FIRST, before any photo analysis — and it auto-sends.
     _real_ad = bool(str(getattr(conv, "source_ad_id", "") or "").strip())
-    _ad_first = _real_ad and not _has_shared_caption
+    # Ad-first ONLY when the photo is the ad's own creative (shared frame) — never
+    # when the customer uploaded their own distinct photo (then the photo decides).
+    _ad_first = (_real_ad and not _has_shared_caption and not _customer_raw_photo)
 
     def _run_ad_tiers():
         """Resolve the price from the AD the customer clicked: the explicit
@@ -1006,7 +1017,7 @@ def _price_agent_trace(conv, page, allow_vision=True, allow_photo_tiers=True,
     # the ad (the photo may be a different product than the ad) — it goes to a
     # human instead. The ad path still runs when there's no photo, and on the wall
     # (photo tiers disabled) to show a suggestion.
-    if not offer and not _photo_first and not _ad_first:
+    if not offer and not _photo_first and not _ad_first and not _customer_raw_photo:
         if _run_ad_tiers():
             return trace
 
