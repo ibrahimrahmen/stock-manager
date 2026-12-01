@@ -9136,17 +9136,51 @@ def api_openai_diag(request):
         for _k in ("OPENAI_MODEL", "OPENAI_VISION_MODEL",
                    "OPENAI_VISION_STRONG_MODEL"):
             out[_k + "_exists"] = out[_k] in model_ids
-    # 3) One tiny call on the vision model → the EXACT error if it fails.
-    _eb = []
-    try:
-        _txt = _openai_generate("Réponds juste: ok", max_tokens=5,
-                                temperature=0.0, model=out["OPENAI_VISION_MODEL"],
-                                errbox=_eb, timeout=15)
-    except Exception as e:
-        _txt = None
-        _eb.append(str(e)[:300])
-    out["vision_model_test_reply"] = (_txt or "")[:80]
-    out["vision_model_test_errors"] = _eb[:4]
+    # 3) DIRECT image call to each model (NO Claude fallback, so we see the raw
+    #    OpenAI result/error) — a tiny 1x1 PNG + "what colour?". This is the real
+    #    test: text works, the question is whether these models accept IMAGES.
+    import base64 as _b64
+    _png1x1 = ("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42m"
+               "Nk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
+
+    def _img_probe(_model):
+        body = {
+            "model": _model,
+            "max_tokens": 10,
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "What colour is this image? One word."},
+                {"type": "image_url", "image_url": {
+                    "url": "data:image/png;base64," + _png1x1}},
+            ]}],
+        }
+        try:
+            req = _ureq.Request("https://api.openai.com/v1/chat/completions",
+                                data=_json.dumps(body).encode("utf-8"),
+                                method="POST")
+            req.add_header("Content-Type", "application/json")
+            req.add_header("Authorization", "Bearer " + key)
+            with _ureq.urlopen(req, timeout=20) as resp:
+                rd = _json.loads(resp.read().decode("utf-8"))
+            _ch = rd.get("choices") or []
+            _t = ((_ch[0].get("message") or {}).get("content") or "") if _ch else ""
+            return {"ok": True, "reply": (_t or "").strip()[:60]}
+        except Exception as e:
+            es = str(e)
+            try:
+                if hasattr(e, "read"):
+                    es = es + " | " + e.read().decode("utf-8", "replace")[:400]
+            except Exception:
+                pass
+            return {"ok": False, "error": es[:450]}
+
+    out["image_test_vision_model"] = {out["OPENAI_VISION_MODEL"]:
+                                      _img_probe(out["OPENAI_VISION_MODEL"])}
+    out["image_test_strong_model"] = {out["OPENAI_VISION_STRONG_MODEL"]:
+                                      _img_probe(out["OPENAI_VISION_STRONG_MODEL"])}
+    # Also probe known multimodal baselines so we can recommend a working one.
+    for _cand in ("gpt-4o", "gpt-6-astra"):
+        if not model_ids or _cand in model_ids:
+            out.setdefault("image_test_candidates", {})[_cand] = _img_probe(_cand)
     return JsonResponse(out)
 
 
