@@ -10139,7 +10139,13 @@ def api_conversations_live(request):
             # SYSTEM notes (ad referral, shared-post caption, raw attachment) are
             # NOT a reply — skip them, or an appended caption note makes the wall
             # think WE spoke last and wrongly show "répondu".
-            if m.get("from") == "system":
+            # ALSO skip META'S OWN automated page notes — "X a répondu à votre
+            # message de bienvenue", "Bonjour X ! Dites-nous comment...", prospect
+            # notes — which arrive as from="page" but are NOT our reply.
+            # _thread_msg_flag classifies exactly those as "system", so a customer
+            # question followed only by them still counts as WAITING (à répondre),
+            # never "répondu".
+            if m.get("from") == "system" or _thread_msg_flag(m) == "system":
                 continue
             # Skip only a Meta ECHO of our own send: a page message with a real
             # mid, no marker, AND whose text DUPLICATES an earlier page message
