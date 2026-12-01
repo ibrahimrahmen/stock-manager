@@ -1045,10 +1045,10 @@ def _price_agent_trace(conv, page, allow_vision=True, allow_photo_tiers=True,
                                   "qui vous intéresse pour qu'on vous donne le "
                                   "prix exact.")
             elif _lq == "ar":
-                trace["reply"] = ("سلام خويا 🤍 ابعثلنا تصويرة متاع السلعة اللي "
+                trace["reply"] = ("سلام 🤍 ابعثلنا تصويرة متاع السلعة اللي "
                                   "تحبها باش نعطيوك السوم بالضبط.")
             else:
-                trace["reply"] = ("Aslema khouya 🤍 ab3athelna taswira mte3 el "
+                trace["reply"] = ("Aslema 🤍 ab3athelna taswira mte3 el "
                                   "article eli 7abbito bech na3tiwek el prix bel "
                                   "dhabt.")
             trace["resolved_by"] = "ask_photo"
@@ -1878,7 +1878,7 @@ def oauth_instagram_callback(request):
 # Sent after the customer's phone number arrives. No "ahla bik" here (the
 # greeting already welcomed them) — just an order-received confirmation.
 MESSENGER_AUTOREPLY_AR = (
-    "Wselna talabek khouya 🤍 fari9na bech ykalmek chwaya ekher bech "
+    "Wselna talabek 🤍 fari9na bech ykalmek chwaya ekher bech "
     "nconfirmiw el commande"
 )
 
@@ -1908,9 +1908,9 @@ def _order_confirm_tn(now=None, lang="tn"):
         return ("Nous avons bien reçu votre commande 🤍 notre équipe vous "
                 "contactera %s pour confirmer." % when_fr)
     if lang == "ar":
-        return ("وصلنا طلبك خويا 🤍 الفريق باش يكلمك %s باش نأكّدو الكومند"
+        return ("وصلنا طلبك 🤍 الفريق باش يكلمك %s باش نأكّدو الكومند"
                 % when_ar)
-    return ("Wselna talabek khouya 🤍 fari9na bech ykalmek %s bech "
+    return ("Wselna talabek 🤍 fari9na bech ykalmek %s bech "
             "nconfirmiw el commande" % when)
 
 
@@ -1922,10 +1922,10 @@ def _order_reassure_tn(lang="tn"):
         return ("C'est noté, on a bien toute votre commande 🤍 notre équipe vous "
                 "appelle très bientôt pour confirmer. Merci à vous 🙏")
     if lang == "ar":
-        return ("مليح خويا، عندنا الكومند متاعك الكل 🤍 الفريق باش يكلمك قريب "
-                "برشا باش نأكّدو. يعيشك 🙏")
-    return ("Mli7 khouya, 3andna el commande mte3ek kaml 🤍 el fari9 bech "
-            "ykalmek 9rib barcha bech nconfirmiw. 3aychek 🙏")
+        return ("يعطيك الصحة، عندنا الكومند متاعك الكل 🤍 الفريق باش يكلمك قريب "
+                "باش نأكّدو. يعيشك 🙏")
+    return ("Ya3tik sa7a, 3andna el commande mte3ek kaml 🤍 el fari9 bech "
+            "ykalmek 9rib bech nconfirmiw. 3aychek 🙏")
 
 
 def _is_real_size(s):
@@ -2019,7 +2019,7 @@ MESSENGER_FAQ_REPLIES = [
       "9bal el khlas", "9bal el khalas", "9bal el 5las", "9bal nkhalles",
       "nchouf 9bal", "nchoufou 9bal", "chouf 9bal", "nchouf el produit",
       "nchouf el article", "avant de payer", "avant payer", "9bal el daf3"),
-     "Bettabi3a khouya, tnajem the7el w tchouf colis mte3ek 9bal ma tkhalles 🤍"),
+     "Bettabi3a, tnajem the7el w tchouf colis mte3ek 9bal ma tkhalles 🤍"),
     # Delivery timing question -> answered with the dynamic delivery promise.
     (("wa9tech", "wa2tech", "waktech", "w9tech", "wkteh", "quand", "chwaya",
       "touselni", "toussalni", "tousalni", "yousalni", "yousel", "yusel",
@@ -2043,7 +2043,7 @@ MESSENGER_FAQ_REPLIES = [
       "raby yberek", "rabi yberek", "barak allah", "3aslema w chokran",
       "thanks", "3aslama barcha", "3ychek", "3ychekk", "aychik", "3aychik",
       "y3aychek", "ya3tik", "ya3tikom", "ya3tek"),
-     "3aychek khouya, raby ykhalik 🤍"),
+     "3aychek, raby ykhalik 🤍"),
     # Customer wants to see the real quality / a real photo before buying.
     (("quality", "qualité", "qualite", "kalite", "9alite", "9uality",
       "taswira réelle", "taswira reelle", "taswira real", "photo réelle",
@@ -2066,7 +2066,7 @@ MESSENGER_FAQ_REPLIES = [
       "9bal ma n5alles", "9bal ma nkhalles", "9bal manekhou", "9bal ma ne5ou",
       "nchoufou 9bal", "nchoufhom 9bal", "nchouf 9bal ma", "voir avant",
       "avant d'acheter", "avant de payer", "nekhdhem jaw", "nchouf jaw"),
-     "El quality mte3na top khouya 🤍 w 3andek el 7a9 tetfa9ed el colis "
+     "El quality mte3na top 🤍 w 3andek el 7a9 tetfa9ed el colis "
      "9bal ma tkhalles, ken ma3jbekch ma tekhdhouch."),
 ]
 
@@ -4380,7 +4380,7 @@ def _bot_reply(conv):
             )
             if _last_user and any(w in _last_user for w in _exchange_markers):
                 return ("Bech ta3mel échange kallamna mel 10 lel 16h 3al "
-                        "numéro 26200219 w na3mloulek échange khouya 🤍")
+                        "numéro 26200219 w na3mloulek échange 🤍")
         except Exception:
             pass
 
@@ -4478,8 +4478,11 @@ def _bot_reply(conv):
             local_imgs = []
 
         # Guess gender from the customer's name so the bot uses خويا / أختي
-        # correctly. Best-effort; falls back to neutral (خويا) when unknown.
-        gender_hint = ""
+        # correctly. When the gender is NOT known, stay NEUTRAL — never default to
+        # 'khouya' (many clients are women, and 'khouya' = brother is wrong/rude
+        # for them).
+        gender_hint = ("\n\n(Genre du client INCONNU — n'utilise NI « khouya » NI "
+                       "« okhti », reste neutre, aucun mot genré.)")
         try:
             nm = (getattr(conv, "sender_name", "") or "").strip()
             if nm:
@@ -4983,7 +4986,7 @@ def _strip_delivery_if_no_phone(reply, conv):
                             "ghodwa nkalmouk", "nhar")
         if any(k in _low for k in _promise_markers):
             return ("Ab3athelna taille (S, M, L, XL, XXL), adresse w noumrou "
-                    "telephone khouya bech nkammlou el commande 🤍")
+                    "telephone bech nkammlou el commande 🤍")
         return reply
     except Exception:
         return reply
@@ -9752,7 +9755,7 @@ def api_conversations_live(request):
         if intk == "ack":
             # Bare acknowledgement → the fixed one-word 'marhbé', shown as the
             # suggestion so the wall never proposes a long AI reply for an "ok".
-            faq_reply = "Marhbé khouya 🤍"
+            faq_reply = "Marhbé 🤍"
         elif intk == "faq":
             _ct = ""
             for _mm in reversed(c.messages or []):
@@ -25094,7 +25097,7 @@ def api_messenger_webhook(request):
                         m.get("from") == "page" and m.get("ack")
                         for m in (conv.messages or [])[-4:])
                     if not _acked:
-                        _amsg = "Marhbé khouya 🤍"
+                        _amsg = "Marhbé 🤍"
                         _faq_fired = True
                         _mm = conv.messages or []
                         _mm.append({"from": "page", "text": _amsg, "ts": "",
