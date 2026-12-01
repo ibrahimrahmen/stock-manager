@@ -10055,6 +10055,83 @@ def api_ai_fallback_on_conv(request, pk):
         return JsonResponse({"status": "error", "message": str(e)[:200]}, status=500)
 
 
+def _brain_analyze_for_note(conv):
+    """LUNA reads the WHOLE conversation and writes a SHORT internal note for the
+    team (in French), to drop in the order's note section — what the customer
+    wants now, the order/exchange state, and the useful details (produit, taille,
+    couleur, adresse, numéro, demande spéciale). Returns the text or ''."""
+    lines = []
+    for m in (conv.messages or []):
+        frm = m.get("from", "")
+        txt = (m.get("text") or "").strip()
+        if not txt:
+            if [u for u in (m.get("images") or []) if u and u != "local"]:
+                txt = "[photo]"
+            else:
+                continue
+        if frm == "system":
+            continue
+        who = "CLIENT" if frm == "user" else "NOUS"
+        lines.append("%s: %s" % (who, txt[:300]))
+    transcript = "\n".join(lines[-80:])
+    if not transcript:
+        return ""
+    system = (
+        "Tu es l'assistant de l'équipe Barats (boutique de vêtements, paiement à "
+        "la livraison). Lis TOUTE la conversation et écris une NOTE INTERNE pour "
+        "l'ÉQUIPE (jamais pour le client), en FRANÇAIS, COURTE (3 à 6 lignes). "
+        "Dis clairement : (1) ce que le client veut MAINTENANT, (2) l'état de la "
+        "commande (passée / livrée / en cours / échange / retour), (3) les "
+        "DÉTAILS utiles — produit, taille, couleur, adresse, numéro de téléphone — "
+        "et (4) toute demande spéciale (ex: échange de taille, veut le modèle "
+        "Nike, rappeler à telle heure, changer le numéro). Si le client a changé "
+        "d'avis plusieurs fois, donne la DERNIÈRE version. Sois factuel, pas de "
+        "blabla, commence directement par la note (pas de titre)."
+    )
+    try:
+        out = _agent_generate(transcript, max_tokens=2000, temperature=0.2,
+                              system=system, timeout=45)
+    except Exception:
+        out = ""
+    return (out or "").strip()
+
+
+@csrf_exempt
+@login_required(login_url="/login/")
+def api_brain_note_on_conv(request, pk):
+    """LUNA reads the whole conversation, analyses it, and writes the summary into
+    the linked order's NOTE (sticky-note section). Superuser only."""
+    if not request.user.is_superuser:
+        return JsonResponse({"status": "error", "message": "Accès refusé."}, status=403)
+    from .models import MessengerConversation
+    from django.utils import timezone as _tz
+    conv = MessengerConversation.objects.filter(pk=pk).first()
+    if not conv:
+        return JsonResponse({"status": "error", "message": "introuvable"}, status=404)
+    order = getattr(conv, "pending_order", None)
+    if not order:
+        return JsonResponse({"status": "error",
+                             "message": "pas de commande liée à cette conversation"},
+                            status=404)
+    note = _brain_analyze_for_note(conv)
+    if not note:
+        return JsonResponse({"status": "error", "message": "analyse vide"}, status=500)
+    log = list(order.notes_log or [])
+    if not log and order.status_note:
+        _at = (order.status_note_at.strftime("%d/%m %H:%M")
+               if order.status_note_at else "")
+        log = [{"text": order.status_note, "at": _at, "by": ""}]
+    log.append({"text": note[:1500],
+                "at": _tz.now().strftime("%d/%m %H:%M"),
+                "by": "🤖 luna"})
+    order.notes_log = log
+    order.status_note = note[:300]
+    order.status_note_at = _tz.now()
+    order.save(update_fields=["notes_log", "status_note", "status_note_at",
+                              "updated_at"])
+    return JsonResponse({"status": "ok", "order_id": order.id, "note": note})
+
+
 @login_required(login_url="/login/")
 def api_openai_diag(request):
     """Diagnostic: is the OpenAI key valid, and do the configured GPT models
