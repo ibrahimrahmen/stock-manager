@@ -213,6 +213,7 @@ urlpatterns = [
     path("api/price-agent-on-conv/<int:pk>/", views.api_price_agent_on_conv, name="api_price_agent_on_conv"),
     path("api/ai-fallback-on-conv/<int:pk>/", views.api_ai_fallback_on_conv, name="api_ai_fallback_on_conv"),
     path("api/brain-note-on-conv/<int:pk>/", views.api_brain_note_on_conv, name="api_brain_note_on_conv"),
+    path("api/brain-exchange-create/<int:pk>/", views.api_brain_exchange_create, name="api_brain_exchange_create"),
     path("api/openai-diag/", views.api_openai_diag, name="api_openai_diag"),
     path("api/send-proposed/<int:pk>/", views.api_send_proposed, name="api_send_proposed"),
     path("api/decider-feedback/<int:pk>/", views.api_decider_feedback, name="api_decider_feedback"),

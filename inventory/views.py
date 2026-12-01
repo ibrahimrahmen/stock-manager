@@ -10147,6 +10147,180 @@ def api_brain_note_on_conv(request, pk):
     return JsonResponse({"status": "ok", "order_id": order.id, "note": note})
 
 
+def _write_luna_note_on_order(order, note):
+    """Append luna's note to an order's note log + free-text notes, idempotently
+    (replaces a previous luna note, never a human one)."""
+    from django.utils import timezone as _tz
+    if not order or not note:
+        return
+    log = list(order.notes_log or [])
+    if not log and order.status_note:
+        _at = (order.status_note_at.strftime("%d/%m %H:%M")
+               if order.status_note_at else "")
+        log = [{"text": order.status_note, "at": _at, "by": ""}]
+    log = [e for e in log if (e.get("by") or "") != "🤖 luna"]
+    log.append({"text": note[:1500], "at": _tz.now().strftime("%d/%m %H:%M"),
+                "by": "🤖 luna"})
+    order.notes_log = log
+    order.status_note = note[:300]
+    order.status_note_at = _tz.now()
+    _block = "🤖 luna — %s\n%s" % (_tz.now().strftime("%d/%m %H:%M"), note)
+    _existing = order.notes or ""
+    _ix = _existing.find("🤖 luna —")
+    if _ix >= 0:
+        _existing = _existing[:_ix].rstrip()
+    order.notes = ((_existing + "\n\n" + _block).strip() if _existing
+                   else _block)[:4000]
+    order.save(update_fields=["notes_log", "status_note", "status_note_at",
+                              "notes", "updated_at"])
+
+
+def _auto_select_all_returns(exchange, original):
+    """Link ALL of the original delivered order's items as the exchange's return
+    items, each tied to a real physical unit — mirrors api_exchange_set_returns
+    with every item selected (the customer returns what they received). Returns
+    the count created. Never duplicates (skips if returns already exist)."""
+    from .models import ExchangeReturnItem
+    from collections import OrderedDict
+    if exchange.return_items.exists():
+        return exchange.return_items.count()
+    grouped = OrderedDict()
+    for line in original.lines.select_related("product", "variant").all():
+        key = (line.variant_id, line.size or "")
+        if key not in grouped:
+            grouped[key] = {"variant": line.variant, "size": line.size or "",
+                            "qty": 0}
+        grouped[key]["qty"] += line.quantity or 1
+    claimed = set()
+    by_key, by_variant, by_color = {}, {}, {}
+    for so in original.shipping_orders.all():
+        for oi in so.items.select_related("unit__variant").all():
+            u = oi.unit
+            if not u:
+                continue
+            by_key.setdefault((u.variant_id, str(u.size or "")), []).append(u)
+            by_variant.setdefault(u.variant_id, []).append(u)
+            clbl = ((u.variant.color_label if u.variant else "")
+                    or (u.variant.color_name if u.variant else "")).strip().lower()
+            if clbl:
+                by_color.setdefault(clbl, []).append(u)
+
+    def _take(variant, size):
+        if not variant:
+            return None
+        pools = [by_key.get((variant.id, str(size or "")), []),
+                 by_variant.get(variant.id, [])]
+        clbl = (variant.color_label or variant.color_name or "").strip().lower()
+        if clbl:
+            pools.append(by_color.get(clbl, []))
+        for pool in pools:
+            for u in pool:
+                if u.id not in claimed:
+                    claimed.add(u.id)
+                    return u
+        return None
+
+    created = 0
+    for (vid, size), g in grouped.items():
+        variant = g["variant"]
+        if not variant:
+            continue
+        for _ in range(g["qty"]):
+            mu = _take(variant, size)
+            ExchangeReturnItem.objects.create(
+                exchange_order=exchange, unit=mu, variant=variant,
+                size=size or (str(mu.size) if mu and mu.size else ""),
+                product_name_snapshot=(variant.product.name
+                                       if variant.product else ""))
+            created += 1
+    return created
+
+
+@csrf_exempt
+@login_required(login_url="/login/")
+def api_brain_exchange_create(request, pk):
+    """Luna reads an exchange conversation and creates a DRAFT exchange order,
+    mirroring the manual flow: a non_confirmée order linked to the original
+    (exchange_of) + the return items (all the original's units). SAFE: only on a
+    LIVRÉE/PAYÉE order, never pushed to Navex, leaves the NEW product for the team
+    to pick, idempotent. ?dry=1 returns what it WOULD do without saving."""
+    if not request.user.is_superuser:
+        return JsonResponse({"status": "error", "message": "Accès refusé."}, status=403)
+    from .models import MessengerConversation, Order
+    conv = MessengerConversation.objects.filter(pk=pk).first()
+    if not conv:
+        return JsonResponse({"status": "error", "message": "introuvable"}, status=404)
+    original = getattr(conv, "pending_order", None)
+    if not original:
+        return JsonResponse({"status": "error",
+                             "message": "pas de commande liée"}, status=404)
+    dry = request.GET.get("dry", "0") in ("1", "true", "yes")
+    note = _brain_analyze_for_note(conv)
+    # Exchange only on a delivered/paid order — exactly like the manual button.
+    if original.status not in (Order.LIVREE, Order.PAYEE):
+        if note and not dry:
+            _write_luna_note_on_order(original, note)
+        return JsonResponse({
+            "status": "ok", "created": False,
+            "reason": "La commande n'est pas encore Livrée/Payée (statut: %s) — "
+                      "l'échange ne peut pas être créé, comme pour le bouton "
+                      "manuel. Note luna ajoutée à la commande." % original.status,
+            "order_id": original.id, "note": note})
+    # Idempotent: reuse an OPEN exchange draft for this source if one exists.
+    existing = (Order.objects.filter(exchange_of_id=original.id,
+                                     customer=original.customer,
+                                     bordereau_barcode="")
+                .exclude(status__in=["confirmee", "livree", "payee",
+                                     "au_magasin", "en_cours"])
+                .order_by("-created_at").first())
+    _lines = original.lines.count()
+    if dry:
+        return JsonResponse({
+            "status": "ok", "dry_run": True,
+            "would_reuse_exchange_id": existing.id if existing else None,
+            "source_order_id": original.id, "source_status": original.status,
+            "return_items_to_link": _lines, "note": note})
+    try:
+        from django.db import transaction as _tx
+        with _tx.atomic():
+            if existing:
+                exch = existing
+            else:
+                exch = Order.objects.create(
+                    customer=original.customer,
+                    sales_page_id=original.sales_page_id,
+                    customer_name=(original.customer_name
+                                   or (original.customer.name
+                                       if original.customer else "")),
+                    created_by=(request.user if request.user.is_authenticated
+                                else None),
+                    status=Order.NON_CONFIRMEE,
+                    exchange_of_id=original.id,
+                    delivery_fee=7)
+                # Carry the delivery address over from the original so the team
+                # doesn't retype it (they can change it if the customer moved).
+                exch.address = original.address or ""
+                exch.ville = original.ville or ""
+                exch.localite = original.localite or ""
+                exch.region_id = original.region_id
+                exch.save()
+            _ret = _auto_select_all_returns(exch, original)
+    except Exception as e:
+        return JsonResponse({"status": "error",
+                             "message": "création échouée: %s" % str(e)[:120]},
+                            status=500)
+    # Luna's note goes on the EXCHANGE order (what the customer wants: new
+    # product + size), so whoever finishes it knows exactly what to put.
+    if note:
+        _write_luna_note_on_order(exch, note)
+    return JsonResponse({
+        "status": "ok", "created": True, "exchange_id": exch.id,
+        "source_order_id": original.id, "return_items": _ret, "note": note,
+        "hint": "Brouillon d'échange créé (non confirmé, non poussé). À faire par "
+                "l'équipe: choisir le NOUVEAU produit, vérifier le retour, puis "
+                "confirmer."})
+
+
 @login_required(login_url="/login/")
 def api_openai_diag(request):
     """Diagnostic: is the OpenAI key valid, and do the configured GPT models
