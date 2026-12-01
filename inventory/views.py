@@ -10180,6 +10180,31 @@ def api_brain_note_on_conv(request, pk):
     return JsonResponse({"status": "ok", "order_id": order.id, "note": note})
 
 
+@csrf_exempt
+@login_required(login_url="/login/")
+def api_brain_brief_on_conv(request, pk):
+    """Run the full ORDER BRIEF (risk + call + delivery + exchange reason +
+    demands) on one conversation and write it to the linked order's note.
+    Superuser only. Returns the structured brief so the UI can show the risk
+    badge too."""
+    if not request.user.is_superuser:
+        return JsonResponse({"status": "error", "message": "Accès refusé."}, status=403)
+    from .models import MessengerConversation
+    conv = MessengerConversation.objects.filter(pk=pk).first()
+    if not conv:
+        return JsonResponse({"status": "error", "message": "introuvable"}, status=404)
+    order = getattr(conv, "pending_order", None)
+    brief = _brain_order_brief(conv)
+    if not brief:
+        return JsonResponse({"status": "error", "message": "analyse vide"}, status=500)
+    _txt = _format_order_brief(brief)
+    if order and _txt:
+        _write_luna_note_on_order(order, _txt, by="🤖 luna · brief")
+    return JsonResponse({"status": "ok",
+                         "order_id": getattr(order, "id", None),
+                         "brief": brief, "note_text": _txt})
+
+
 def _write_luna_note_on_order(order, note, by="🤖 luna"):
     """Append a luna note to an order's note log + free-text notes, idempotently:
     replaces a PREVIOUS note with the SAME `by` label (so re-running doesn't
@@ -10256,6 +10281,104 @@ def _brain_special_demands(conv):
     if not out or out.strip(" .!").upper().startswith("AUCUNE"):
         return ""
     return out
+
+
+def _brain_order_brief(conv):
+    """ONE luna call that produces the full 'order brief' for the team, as a dict:
+      risk        : 'green' | 'yellow' | 'red'  (how safe to ship this COD order)
+      risk_reason : short why
+      call        : what to say / know for the confirmation phone call
+      delivery    : special delivery wish (day/time/notes) or ''
+      exchange_reason : why the client wants an exchange/return, or ''
+      demands     : other special demands, or ''
+    Reads the whole chat (text only, reuses the remembered photo id). Returns {}
+    on failure. ~one cheap luna call — all five uses share it."""
+    import json as _json
+    lines = []
+    for m in (conv.messages or []):
+        frm = m.get("from", "")
+        txt = (m.get("text") or "").strip()
+        if not txt:
+            if [u for u in (m.get("images") or []) if u and u != "local"]:
+                txt = "[photo]"
+            else:
+                continue
+        if frm == "system":
+            continue
+        who = "CLIENT" if frm == "user" else "NOUS"
+        lines.append("%s: %s" % (who, txt[:300]))
+    _idf = (getattr(conv, "identified_offer", "") or "").strip()
+    if _idf:
+        lines.append("(SYSTÈME: la photo du client = « %s ».)" % _idf)
+    transcript = "\n".join(lines[-80:])
+    if not transcript:
+        return {}
+    system = (
+        "Tu assistes l'équipe d'une boutique tunisienne de vêtements (paiement à "
+        "la livraison / COD). Lis TOUTE la conversation et renvoie UNIQUEMENT un "
+        "JSON (rien d'autre) qui aide l'équipe à traiter la commande :\n"
+        '{\n'
+        '  "risk": "green|yellow|red",  // risque que la commande ÉCHOUE (refus, '
+        "injoignable, pas sérieux). green = client clair et décidé ; yellow = "
+        "hésite / adresse vague / beaucoup de questions ; red = a changé d'avis "
+        "plusieurs fois, a changé de numéro, marchande fort, semble pas sûr.\n"
+        '  "risk_reason": "<raison courte en français>",\n'
+        '  "call": "<ce que l\'équipe doit savoir/dire au téléphone de '
+        "confirmation, 1 ligne>\",\n"
+        '  "delivery": "<souhait de livraison précis: jour/heure, \'appeler après '
+        "14h\', 'je voyage jeudi'... sinon \\\"\\\">\",\n"
+        '  "exchange_reason": "<si le client veut un échange/retour: pourquoi '
+        "(taille trop grande, couleur, qualité...), sinon \\\"\\\">\",\n"
+        '  "demands": "<autre demande spéciale, sinon \\\"\\\">"\n'
+        "}\n"
+        "N'INVENTE RIEN — base-toi seulement sur ce que le client a écrit. Si un "
+        "champ n'a rien, mets une chaîne vide. Réponds en FRANÇAIS, factuel."
+    )
+    try:
+        out = _agent_generate(transcript, max_tokens=1500, temperature=0.1,
+                              system=system, timeout=45)
+    except Exception:
+        out = ""
+    _t = (out or "").strip()
+    _i, _j = _t.find("{"), _t.rfind("}")
+    if _i >= 0 and _j > _i:
+        _t = _t[_i:_j + 1]
+    try:
+        d = _json.loads(_t)
+    except Exception:
+        return {}
+    _r = (d.get("risk") or "").strip().lower()
+    if _r not in ("green", "yellow", "red"):
+        _r = ""
+    return {
+        "risk": _r,
+        "risk_reason": (d.get("risk_reason") or "").strip()[:200],
+        "call": (d.get("call") or "").strip()[:300],
+        "delivery": (d.get("delivery") or "").strip()[:200],
+        "exchange_reason": (d.get("exchange_reason") or "").strip()[:200],
+        "demands": (d.get("demands") or "").strip()[:300],
+    }
+
+
+def _format_order_brief(b):
+    """Turn an order-brief dict into a short readable note block for the team."""
+    if not b:
+        return ""
+    _ricon = {"green": "🟢 solide", "yellow": "🟡 à confirmer",
+              "red": "🔴 risqué"}.get(b.get("risk"), "")
+    rows = []
+    if _ricon:
+        _rr = b.get("risk_reason") or ""
+        rows.append("Risque: %s%s" % (_ricon, (" — " + _rr) if _rr else ""))
+    if b.get("call"):
+        rows.append("Au tél: %s" % b["call"])
+    if b.get("delivery"):
+        rows.append("Livraison: %s" % b["delivery"])
+    if b.get("exchange_reason"):
+        rows.append("Échange/retour: %s" % b["exchange_reason"])
+    if b.get("demands"):
+        rows.append("Demande: %s" % b["demands"])
+    return "\n".join(rows)
 
 
 def _auto_select_all_returns(exchange, original):
