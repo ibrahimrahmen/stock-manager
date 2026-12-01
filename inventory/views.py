@@ -7956,6 +7956,7 @@ def product_test_edit(request, pk):
         # ---- colours / sizes ----
         existing_ids = set(pt.variants.values_list("pk", flat=True))
         kept_ids = set()
+        _photo_changed = False  # any photo added/replaced -> re-describe
         try:
             n = int(request.POST.get("variant_count") or 0)
         except ValueError:
@@ -7978,15 +7979,38 @@ def product_test_edit(request, pk):
                     v.sizes = sz
                     if img:
                         v.image = img
+                        _photo_changed = True
                     v.save()
             elif cl or sz or img:
                 # A brand-new colour.
                 ProductTestVariant.objects.create(
                     product_test=pt, color_label=cl or "—", sizes=sz, image=img)
+                if img:
+                    _photo_changed = True
         # Delete existing colours that were removed in the browser.
         to_delete = existing_ids - kept_ids
         if to_delete:
             pt.variants.filter(pk__in=to_delete).delete()
+            _photo_changed = True  # the photo set changed
+
+        # A photo was added/replaced/removed -> the auto description no longer
+        # matches the images, so regenerate it from the new photos (background).
+        if _photo_changed:
+            try:
+                import threading as _thr
+
+                def _redesc_test(_pid):
+                    try:
+                        from .models import ProductTest as _PT
+                        _p = _PT.objects.filter(pk=_pid).first()
+                        if _p and _p.variants.filter(
+                                image__isnull=False).exclude(image="").exists():
+                            _describe_test_product(_p)  # overwrites from new photos
+                    except Exception:
+                        pass
+                _thr.Thread(target=_redesc_test, args=(pt.id,), daemon=True).start()
+            except Exception:
+                pass
 
         return redirect("/testing-production/?tab=" + pt.status)
     return render(request, "inventory/testing_production_edit.html",
