@@ -1950,7 +1950,12 @@ def _order_has_size(conv, po):
         txt = ""
     return bool(_re.search(
         r"\b(xxxl|xxl|xl|2xl|3xl|xs)\b|\btaille\b|\bpointure\b|\bmesure\b|"
-        r"قياس|مقاس|\b(3[4-9]|4[0-6])\b", txt))
+        r"قياس|مقاس|\b(3[4-9]|4[0-6])\b|"
+        # A size WORD (incl. Tunisian 'تاي'/'طاي' = taille) followed by a letter
+        # size: « تاي M », « طاي L », « taille m », « size XL » — otherwise a
+        # customer who answers "تاي M" looked size-less, so the order-ask AND the
+        # confirmation both fired (contradictory double reply).
+        r"(?:تاي|طاي|تايه|taille|size)\s*[:=]?\s*(?:xxxl|xxl|xs|xl|[smlx])\b", txt))
 
 # Sent (once) when the customer gave their phone but the order still has NO
 # delivery address after a short wait — a single polite nudge for the missing
@@ -24880,7 +24885,21 @@ def api_messenger_webhook(request):
                             # details otherwise. Order COLLECTION still happens via
                             # Claude extraction — this only tells the customer what
                             # to send. Deduped like every FAQ reply below.
-                            _ans = _order_agent_line(conv) or ""
+                            # BUT once the customer is clearly MID-ORDER (phone +
+                            # address already given), the extraction + the
+                            # "وصلنا طلبك" confirmation own it — a generic "send us
+                            # address/size/colour" here would just collide with the
+                            # confirmation on the same message (the double-reply the
+                            # owner flagged). So stay silent at that stage.
+                            _po_c = getattr(conv, "pending_order", None)
+                            _addr_c = bool(_po_c and (
+                                (getattr(_po_c, "address", "") or "").strip()
+                                or (getattr(_po_c, "ville", "") or "").strip()
+                                or getattr(_po_c, "region_id", None)))
+                            if has_phone_now and _addr_c:
+                                _ans = ""
+                            else:
+                                _ans = _order_agent_line(conv) or ""
                         elif _price_only_on and (
                                 _dint in ("price", "availability") or _price_q):
                             # PRICE AGENT (Barats only). Trigger on the decider's
