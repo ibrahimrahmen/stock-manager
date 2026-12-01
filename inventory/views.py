@@ -3100,15 +3100,22 @@ def _capture_images_for_conv(conv):
     return local, urls
 
 
-def _capture_page_offers_data(sales_page, limit=60):
-    """Page-scoped version of _offers_data_for_conv: only offers that belong to
-    THIS sales page (the cascade's step-2 narrowing), same tops-first shaping."""
+def _capture_page_offers_data(sales_page, limit=120):
+    """Page-scoped version of _offers_data_for_conv: offers on THIS sales page
+    PLUS "test" offers not yet assigned to any page, same tops-first shaping.
+    Keyword-shortlisted + visually verified downstream, so a wide slice is safe."""
     out = []
     try:
         from .models import Offer
+        # Match against the WHOLE active catalogue, not just this page's offers.
+        # The owner's real products are spread across several storefronts (the DM
+        # page "Barats", the website "Barats.tn", Arrow, Converty...), so a product
+        # filed under a different page (e.g. ENSEMBLE VELOUR) was invisible to the
+        # DM matcher and got mismatched. The downstream keyword shortlist + VISUAL
+        # verification against the real photo reject anything that doesn't actually
+        # look the same, so a wide pool is safe. `sales_page` is still used only to
+        # price each offer for this page (falls back to bundle_price).
         qs = Offer.objects.filter(is_active=True)
-        if sales_page is not None:
-            qs = qs.filter(sales_pages=sales_page)
         for o in qs.distinct()[:limit]:
             try:
                 price = o.price_for_page(sales_page) if sales_page else o.bundle_price
@@ -20653,11 +20660,11 @@ def _regen_offer_desc_worker(sales_page_id, overwrite, only_missing):
     st = {"running": True, "total": 0, "done": 0, "filled": 0, "skipped": 0,
           "no_photo": 0, "failed": [], "models": {}}
     try:
+        # Regenerate the WHOLE active catalogue's offer descriptions — the matcher
+        # now compares against every active offer (products span several
+        # storefronts), so each one needs a description. sales_page_id is accepted
+        # for backward compatibility but no longer narrows the set.
         qs = Offer.objects.filter(is_active=True)
-        if sales_page_id:
-            page = SalesPage.objects.filter(pk=sales_page_id).first()
-            if page:
-                qs = qs.filter(sales_pages=page)
         offers = list(qs.distinct().order_by("name"))
         st["total"] = len(offers)
         _stat(st)
