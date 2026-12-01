@@ -24615,10 +24615,19 @@ def api_messenger_webhook(request):
                 _shared_post_media = ""
                 _shared_caption = ""
                 _shared_raw = []
+                _has_sticker = bool(msg.get("sticker_id"))
                 for att in (msg.get("attachments") or []):
                     _atype = att.get("type")
                     if _atype == "image":
-                        u = (att.get("payload") or {}).get("url")
+                        _pl = att.get("payload") or {}
+                        # A "like" (thumbs-up) or an emoji sticker arrives as an
+                        # IMAGE attachment with a sticker_id. It is NOT a product
+                        # photo — don't store it as one, or the AI says "we received
+                        # your photo" to a like.
+                        if _pl.get("sticker_id") or msg.get("sticker_id"):
+                            _has_sticker = True
+                            continue
+                        u = _pl.get("url")
                         if u:
                             images.append(u)
                     elif _atype in ("ig_post", "share", "story_mention"):
@@ -24656,6 +24665,11 @@ def api_messenger_webhook(request):
                                 _cap = (_pm.get("caption") or "").strip()
                                 if _cap and not _shared_caption:
                                     _shared_caption = _cap
+                # A like/sticker with nothing else: record it as a 👍 so it reads
+                # as an acknowledgement (warm « marhbé »), never as a photo or an
+                # empty message the AI then over-interprets.
+                if _has_sticker and not (text or "").strip() and not images:
+                    text = "👍"
                 if text or images:
                     msgs = conv.messages or []
                     already = mid and any(m.get("mid") == mid for m in msgs)
