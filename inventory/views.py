@@ -10268,8 +10268,17 @@ def api_conversations_live(request):
             except Exception:
                 carousel = []
         try:
+            # A SHARED REEL/POST points at a specific product and its price lives
+            # in the caption — the auto-reply already resolves & sends it. So let
+            # the WALL read that caption too (it's cached after the first fetch, so
+            # this is a cache hit on repeat refreshes) and SHOW the resolved price
+            # instead of "send us a photo", which the owner (rightly) hates seeing
+            # when the price is actually known.
+            _refc = str(getattr(c, "source_ad_ref", "") or "")
+            _reel_fetch = _refc.startswith("share:")
             tr = _price_agent_trace(c, page, allow_vision=False,
-                                    allow_photo_tiers=False, allow_ad_fetch=False)
+                                    allow_photo_tiers=False,
+                                    allow_ad_fetch=_reel_fetch)
         except Exception:
             tr = {}
         rows.append({
