@@ -2326,8 +2326,8 @@ def _delayed_price_autoreply(conv_id, page_id, sender_id, platform=""):
                 # Remember a photo identification (identify once, reuse as text).
                 try:
                     _idp = (_tr.get("identified_product") or "").strip()
-                    if _idp and (getattr(_c, "identified_offer", "") or "") != _idp:
-                        _c.identified_offer = _idp
+                    if _idp:
+                        _c.identified_offer = _idp[:120]
                         _c.save(update_fields=["identified_offer", "updated_at"])
                 except Exception:
                     pass
@@ -4446,8 +4446,11 @@ def _identify_offer_for_conv(conv, page=None, persist=False):
     # Store a CONFIDENT identification so later replies reuse it (identify once).
     if persist and confident and chosen_offer and _sig:
         try:
-            conv.identified_offer = chosen_offer.name
-            conv.identified_sig = _sig
+            # Truncate to the column limits — an oversized identified_sig made
+            # this save raise, which left identified_offer set in memory but never
+            # written (and silently swallowed here).
+            conv.identified_offer = (chosen_offer.name or "")[:120]
+            conv.identified_sig = (_sig or "")[:300]
             conv.save(update_fields=["identified_offer", "identified_sig", "updated_at"])
         except Exception:
             pass
@@ -10878,10 +10881,13 @@ def api_price_agent_on_conv(request, pk):
         trace = _price_agent_trace(conv, page, allow_vision=True,
                                    allow_photo_tiers=True, force_price=_fp)
         # Remember a photo identification on the conversation (identify once,
-        # reuse as text in later notes). Only a photo-driven match.
+        # reuse as text in later notes). Only a photo-driven match. Save the
+        # identified_offer field ALONE (unconditionally) — _identify_offer_for_conv
+        # may have set it in memory but failed to persist (its save also writes an
+        # oversized identified_sig), so a value-equality skip would hide it.
         _idp = (trace.get("identified_product") or "").strip()
-        if _idp and (getattr(conv, "identified_offer", "") or "") != _idp:
-            conv.identified_offer = _idp
+        if _idp:
+            conv.identified_offer = _idp[:120]
             conv.save(update_fields=["identified_offer", "updated_at"])
         return JsonResponse({"status": "ok", "trace": trace})
     except Exception as e:
