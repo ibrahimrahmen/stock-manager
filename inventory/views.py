@@ -4249,6 +4249,39 @@ def _is_bare_ack(text):
     return all(w in _ACK_WORDS for w in words)
 
 
+_THANKS_ROOTS = (
+    "merci", "mercii", "3aychek", "aychek", "3ychek", "aychik", "3aychik",
+    "3aychkom", "ya3tik", "ya3tek", "ya3tikom", "chokran", "choukran",
+    "shukran", "chukran", "thank", "yberek", "yebarek", "barak allah",
+    "raby ykhalik", "rabi ykhalik", "raby y3inkom", "sa7it", "sahit",
+    "شكرا", "يعيشك", "يعطيك", "بارك", "صحيت",
+)
+# A bare thanks must NOT also carry a real request — these words mean it's a
+# question/order ("merci de vérifier la taille"), not a closing thanks.
+_THANKS_NOT_IF = (
+    "taille", "size", "pointure", "adresse", "3inwen", "3enwen", "prix",
+    "9adeh", "9adech", "kadech", "chhal", "combien", "wa9tach", "quand",
+    "photo", "taswira", "verifier", "vérifier", "couleur", "lawn", "dispo",
+    "disponible", "commande", "retour", "echange", "échange", "nchri",
+    "مقاس", "قياس", "عنوان", "وقتاش", "صورة", "تصويرة", "تبديل", "برجاء",
+)
+
+
+def _is_bare_thanks(text):
+    """True for a short CLOSING thanks ('merci', 'merci bien', '3aychek', 'شكرا')
+    with no other request in it — so after we've answered, a bare thanks gets the
+    warm thanks reply, never a re-send of the previous answer. A message that also
+    asks something ('merci de vérifier la taille') is NOT a bare thanks."""
+    t = (text or "").strip().lower()
+    if not t or len(t.split()) > 4:
+        return False
+    if not any(r in t for r in _THANKS_ROOTS):
+        return False
+    if any(b in t for b in _THANKS_NOT_IF):
+        return False
+    return True
+
+
 def _bot_reply(conv):
     """Generate a short Tunisian-Arabic bot reply to the latest customer
     message, using the conversation so far. Returns the reply text or None.
@@ -9186,6 +9219,12 @@ def _classify_intent(conv):
     # it's free and consistent in the webhook AND on the wall.
     if not last_photo and _is_bare_ack(text):
         return ("ack", "🤍 ok")
+    # A bare CLOSING thanks ("merci bien", "3aychek", "شكرا") — after we've already
+    # answered — is a thanks, NOT a re-ask. Short-circuit to the thanks FAQ reply
+    # so the decider can't re-classify it as the earlier question (e.g. delivery)
+    # and re-send the same answer.
+    if not last_photo and _is_bare_thanks(text):
+        return ("faq", "🤖 FAQ")
     _ai = None
     try:
         _ai = _ai_intent_from_cache(conv)
