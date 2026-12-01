@@ -9173,14 +9173,47 @@ def api_openai_diag(request):
                 pass
             return {"ok": False, "error": es[:450]}
 
-    out["image_test_vision_model"] = {out["OPENAI_VISION_MODEL"]:
-                                      _img_probe(out["OPENAI_VISION_MODEL"])}
-    out["image_test_strong_model"] = {out["OPENAI_VISION_STRONG_MODEL"]:
-                                      _img_probe(out["OPENAI_VISION_STRONG_MODEL"])}
-    # Also probe known multimodal baselines so we can recommend a working one.
-    for _cand in ("gpt-4o", "gpt-6-astra"):
-        if not model_ids or _cand in model_ids:
-            out.setdefault("image_test_candidates", {})[_cand] = _img_probe(_cand)
+    # Build a REAL ~128x128 JPEG (a 1x1 PNG is rejected by every model), and run
+    # it through the ACTUAL production path (_openai_generate, which downscales +
+    # base64-encodes), so we reproduce exactly what the live vision does. An
+    # optional ?img=<url> tests a real customer photo instead.
+    _real_local = None
+    try:
+        from PIL import Image as _PImg
+        import tempfile as _tf
+        _im = _PImg.new("RGB", (128, 128), (200, 30, 30))
+        _fd, _real_local = _tf.mkstemp(suffix=".jpg")
+        os.close(_fd)
+        _im.save(_real_local, "JPEG")
+    except Exception as e:
+        out["pil_error"] = str(e)[:200]
+
+    def _prod_probe(_model):
+        _eb = []
+        _url = (request.GET.get("img") or "").strip()
+        try:
+            _r = _openai_generate(
+                "Quelle couleur ? Un mot.", max_tokens=10, temperature=0.0,
+                model=_model, errbox=_eb, timeout=25,
+                image_urls=[_url] if _url else None,
+                local_images=[_real_local] if (_real_local and not _url) else None,
+                max_images=1)
+        except Exception as e:
+            _r = None
+            _eb.append(str(e)[:300])
+        # If it fell back to Claude, _eb holds the OpenAI error; the reply is
+        # Claude's. So a reply WITH errors in _eb = OpenAI failed, Claude answered.
+        return {"reply": (_r or "")[:60], "errors": _eb[:3]}
+
+    out["prod_path_vision_model"] = {out["OPENAI_VISION_MODEL"]:
+                                     _prod_probe(out["OPENAI_VISION_MODEL"])}
+    out["prod_path_strong_model"] = {out["OPENAI_VISION_STRONG_MODEL"]:
+                                     _prod_probe(out["OPENAI_VISION_STRONG_MODEL"])}
+    if _real_local:
+        try:
+            os.remove(_real_local)
+        except Exception:
+            pass
     return JsonResponse(out)
 
 
