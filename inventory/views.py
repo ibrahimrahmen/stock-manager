@@ -20654,7 +20654,8 @@ def api_regen_product_descriptions(request):
             cur = _json.loads(_cfg("product_desc_regen_status", "") or "{}")
         except Exception:
             cur = {}
-        if cur.get("running"):
+        _force = (request.GET.get("force", "0") in ("1", "true", "yes"))
+        if cur.get("running") and not _force:
             return JsonResponse({"status": "ok", "message": "déjà en cours",
                                  "progress": cur})
         import threading
