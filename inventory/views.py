@@ -2321,6 +2321,129 @@ def _delayed_price_autoreply(conv_id, page_id, sender_id, platform=""):
     threading.Thread(target=_worker, daemon=True).start()
 
 
+# Clothes sizes the shop actually stocks (S..XXL — no XXXL). Sneakers 40..44.
+_CLOTHES_SIZES = ["S", "M", "L", "XL", "XXL", "XXXL"]
+_SHOE_MIN, _SHOE_MAX = 40, 44
+
+
+def _clothes_size_from_hw(h, w):
+    """Height(cm)+weight(kg) -> recommended clothes size, IDENTICAL logic to the
+    website size guide (window.ArrowSize.reco), but capped at XXL because the shop
+    stocks S..XXL only (no XXXL)."""
+    try:
+        h = int(round(float(h)))
+        w = int(round(float(w)))
+    except Exception:
+        return ""
+    if w < 63:
+        i = 0
+    elif w < 73:
+        i = 1
+    elif w < 84:
+        i = 2
+    elif w < 96:
+        i = 3
+    elif w < 110:
+        i = 4
+    else:
+        i = 5
+    if h >= 188 and i < 5:
+        i += 1                       # tall frame -> size up for length
+    elif h <= 163 and i > 0 and w < 96:
+        i -= 1                       # short + not heavy -> size down
+    if i > 4:                        # shop has no XXXL -> cap at XXL
+        i = 4
+    return _CLOTHES_SIZES[i]
+
+
+def _parse_hw_from_text(text):
+    """Pull a (height_cm, weight_kg) pair out of a free-text message. Handles
+    '1m75', '1,80 m', '175cm', '74 kg', and bare numbers disambiguated by range
+    (height 140-215, weight 35-180). Returns (h, w) or None if both not found."""
+    import re as _r
+    t = (text or "").lower()
+    h = w = None
+    # "1m75" / "1m80"
+    m = _r.search(r"\b1\s*m\s*(\d{2})\b", t)
+    if m:
+        h = 100 + int(m.group(1))
+    # "1,75 m" / "1.80m"
+    if h is None:
+        m = _r.search(r"\b1\s*[.,]\s*(\d{2})\s*m?\b", t)
+        if m:
+            h = 100 + int(m.group(1))
+    # explicit cm
+    if h is None:
+        m = _r.search(r"\b(1\d{2})\s*cm\b", t)
+        if m:
+            h = int(m.group(1))
+    # explicit kg
+    m = _r.search(r"\b(\d{2,3})\s*(?:kg|kilo|kilos|kilogramme|kilogrammes)\b", t)
+    if m:
+        w = int(m.group(1))
+    # bare numbers (skip long runs like phone numbers)
+    nums = [int(n) for n in _r.findall(r"(?<!\d)(\d{2,3})(?!\d)", t)]
+    for n in nums:
+        if h is None and 140 <= n <= 215 and n != w:
+            h = n
+    for n in nums:
+        if w is None and 35 <= n <= 180 and n != h:
+            w = n
+    if h and w and 140 <= h <= 220 and 35 <= w <= 180:
+        return (h, w)
+    return None
+
+
+# Cues that a message is about SIZE (so random numbers aren't read as body stats).
+_SIZE_CUES = ("taille", "tali", "9yes", "9yas", "9is", "9yess", "quas", "9adeh taille",
+              "mkya", "mkia", "mesure", "size", "pointure", "قياس", "مقاس", "طول",
+              "وزن")
+_SIZE_SHOE_CUES = ("chaussure", "chaussures", "sneaker", "sneakers", "basket",
+                   "baskets", "soulier", "souliers", "sabbat", "sabat", "pointure",
+                   "صباط", "سنيكرز")
+_SIZE_DONTKNOW = ("ma na3rafch", "ma na3refch", "ma n3rafch", "ma n3refch",
+                  "na3rafch", "na3refch", "ma3rafch", "ma3refch", "manich a3ref",
+                  "je ne sais pas", "je sais pas", "sais pas", "connais pas",
+                  "ma na3rfouch", "ما نعرفش", "منعرفش", "ma na3raf")
+_SIZE_WHICH = ("chnowa taille", "chnia taille", "chnoua taille", "anhi taille",
+               "ena taille", "quelle taille", "quelle est ma taille", "9adeh taille",
+               "9adech taille", "taille mte3i", "taille mta3i", "taille eli tjini",
+               "taille li tjini", "win taille", "ahya taille", "أنهي قياس",
+               "شنوة القياس", "قياس متاعي")
+
+
+def _size_guide_reply(text):
+    """Size helper mirroring the website's size guide:
+      * measurements given (height+weight)  -> compute the recommended size;
+      * shoes/sneakers asked                -> state the 40-44 range, ask pointure;
+      * 'I don't know my size' / 'what size for me' -> ask for height + weight.
+    Returns the reply, or '' when the message isn't a size question."""
+    t = (text or "").lower().strip()
+    if not t:
+        return ""
+    _shoe = any(k in t for k in _SIZE_SHOE_CUES)
+    # 1) measurements present -> compute directly (clothes). Works even without the
+    #    word "taille", but not for a shoe question (height/weight != shoe size).
+    hw = _parse_hw_from_text(t)
+    if hw and not _shoe:
+        s = _clothes_size_from_hw(*hw)
+        if s:
+            return ("D'après %d cm w %d kg, el taille el mrigla mte3ek hiya %s 🤍 "
+                    "(ken t7eb libes loose ekhou el taille el fou9)." % (hw[0], hw[1], s))
+    # 2) shoes/sneakers
+    if _shoe:
+        return ("El sneakers 3andna mel %d lel %d 🤍 9ollna pointure mte3ek "
+                "(mathal 42) w nkamlou." % (_SHOE_MIN, _SHOE_MAX))
+    # 3) doesn't know their size / asks which size -> ask for height + weight
+    _size_q = any(k in t for k in _SIZE_CUES)
+    _dk = any(k in t for k in _SIZE_DONTKNOW)
+    _wh = any(k in t for k in _SIZE_WHICH)
+    if (_size_q and _dk) or _wh:
+        return ("Bech na3rfou el taille eli tjik 🤍 9ollna 9adeh toulek (cm) w "
+                "weznek (kg) w na3tiwek el taille el mrigla.")
+    return ""
+
+
 def _faq_answer(text, conv=None):
     """Return a canned answer for a common question, or '' if none matches.
 
@@ -2331,6 +2454,12 @@ def _faq_answer(text, conv=None):
     low = (text or "").lower()
     if not low:
         return ""
+    # SIZE guide (height+weight -> size, or ask for them) BEFORE the price check,
+    # so "9adeh taille mte3i" (what's my size) isn't hijacked by the "9adeh" (how
+    # much) price keyword.
+    _sg = _size_guide_reply(text)
+    if _sg:
+        return _sg
     if conv is not None and any(k in low for k in _PRICE_QUESTION_KWS):
         # Preferred: one clean line from the catalogue — "<Produit> <prix> Dt +
         # 7 dt livraison". Falls back to the raw ad copy if the product that the
@@ -2556,6 +2685,18 @@ BOT_SYSTEM_PROMPT_AR = (
     "el taille; sma7lou b lotf w tmannou ('sama7na 🤍 raw 3andna jawda "
     "w n7ebou el 7arif ykoun radhi') wala khalli el equipe tjaweb. MA "
     "TKHALTECH bin el zouz m3ani.\n\n"
+
+    "GUIDE DES TAILLES (kén el 7arif ma ya3rafch 9is mte3ou wala ysa2el 'anhi "
+    "taille tjini'): OTLOB mennou TOULOU (cm) w WEZNOU (kg), baadha 5amnlou el "
+    "taille mel tableau hedha (libes men S lel XXL barka):\n"
+    "  S = 55-63 kg / 160-170 cm ; M = 63-73 kg / 167-178 cm ; L = 73-84 kg / "
+    "174-186 cm ; XL = 84-96 kg / 181-192 cm ; XXL = 96-110 kg / 186-197 cm.\n"
+    "  (kén tawil barcha >=188 cm: zidlou taille; kén 9sir <=163 cm w mouch "
+    "thi9il: na99islou taille. Kén 7ab coupe loose, ekhou el taille el fou9.)\n"
+    "  SNEAKERS/sabbat: el pointures mel 40 lel 44 barka — otlob pointure mte3ou "
+    "(mathal 42), el toul/wazn ma y9ollekch 3al pointure.\n"
+    "  Kén el 7arif 3tak toul + wazn: 3tih el taille mrigla direct b jomla "
+    "wa7da. Kén ma 3andouch, otlob barka 'toulek (cm) w weznek (kg)'.\n\n"
 
     "COMMANDE — QAWAAID MOHIMA:\n"
     "- ESM EL 7ARIF: MA TES2ELCH 3lih — yji otomatik mel profil Facebook. "
@@ -9396,6 +9537,16 @@ def _classify_intent(conv):
     # never the generic brain that asks "tu veux le prix ou la dispo ?".
     if last_photo and not (text or "").strip():
         return ("price", "🏷️ prix")
+    # SIZE guide: "I don't know my size", "quelle taille pour moi", or a message
+    # that already carries height+weight -> the FAQ path computes/asks (same logic
+    # as the website size guide). Short-circuit so a "9adeh taille" isn't eaten by
+    # the price net below, and so it's free + consistent on the wall and webhook.
+    if not last_photo:
+        try:
+            if _size_guide_reply(text):
+                return ("faq", "📏 taille")
+        except Exception:
+            pass
     _ai = None
     try:
         _ai = _ai_intent_from_cache(conv)
