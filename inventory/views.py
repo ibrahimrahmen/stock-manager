@@ -1915,17 +1915,17 @@ def _order_confirm_tn(now=None, lang="tn"):
 
 
 def _order_reassure_tn(lang="tn"):
-    """Sent ONCE when a customer whose order is already confirmed keeps RE-sending
-    their info — so they're not left in silence. Tells them we already have
-    everything and the team will call, so they stop repeating."""
+    """Sent ONCE when a customer whose order is already confirmed keeps sending
+    their info — so they're not left in silence. Warm and polite: we have
+    everything and the team will call them soon to confirm."""
     if lang == "fr":
-        return ("On a déjà toute votre commande 🤍 pas besoin de répéter, notre "
-                "équipe vous appelle bientôt pour confirmer.")
+        return ("C'est noté, on a bien toute votre commande 🤍 notre équipe vous "
+                "appelle très bientôt pour confirmer. Merci à vous 🙏")
     if lang == "ar":
-        return ("عندنا الكومند متاعك الكل خويا 🤍 ما تعاودش، الفريق باش يكلمك "
-                "قريب باش نأكّدو.")
-    return ("3andna el commande mte3ek kaml khouya 🤍 ma t3awedch, el fari9 "
-            "bech ykalmek 9rib bech nconfirmiw.")
+        return ("مليح خويا، عندنا الكومند متاعك الكل 🤍 الفريق باش يكلمك قريب "
+                "برشا باش نأكّدو. يعيشك 🙏")
+    return ("Mli7 khouya, 3andna el commande mte3ek kaml 🤍 el fari9 bech "
+            "ykalmek 9rib barcha bech nconfirmiw. 3aychek 🙏")
 
 
 def _is_real_size(s):
