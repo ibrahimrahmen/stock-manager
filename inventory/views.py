@@ -2572,7 +2572,7 @@ def _describe_product_image(product):
                 if t.lower().startswith(junk.lower()):
                     t = t[len(junk):]
             return t.strip().lstrip("#:").strip()
-        desc = _claude_generate(prompt, max_tokens=250, temperature=0.2,
+        desc = _claude_generate(prompt, max_tokens=2500, temperature=0.2,
                                 local_images=paths, max_images=10,
                                 model=_desc_model())
         desc = _clean_desc(desc)
@@ -2796,7 +2796,13 @@ def _match_product_by_image_once(local_images, url_images, offers_data, model=No
             "about the pattern — it is what distinguishes similar products. "
             "Just the description."
         )
-        seen = _claude_generate(seen_prompt, max_tokens=130, temperature=0.0,
+        # Big cap because the STRONG model (gpt-6.1-terra) is a REASONING model:
+        # it spends tokens on internal reasoning BEFORE the visible answer, so a
+        # small cap (130) left it empty -> silent fallback to Claude Haiku. The
+        # cap is free for gpt-4o-mini (it still stops after ~2 sentences); it only
+        # gives reasoning models the room they need. Reasoning is internal, so the
+        # visible content stays the clean short description we parse.
+        seen = _claude_generate(seen_prompt, max_tokens=2000, temperature=0.0,
                                 image_urls=url_images or None,
                                 local_images=local_images or None,
                                 max_images=1, model=_mdl)
@@ -2895,8 +2901,12 @@ def _match_product_by_image_once(local_images, url_images, offers_data, model=No
             "une virgule, puis un SCORE de 0 à 100 = à quel point la photo "
             "correspond À CE produit (100 = identique sûr, 70 = probable, "
             "40 = douteux, 0 = aucun). Ex: '3,sur,92' ou '5,pasur,55'.")
+        # Big cap for the same reason as the describe call above: a reasoning
+        # model (terra) needs room to think before it emits "3,sur,85". gpt-4o-mini
+        # still stops after a few tokens, so no extra cost there. Reasoning is
+        # internal; the visible answer is still the short tagged number we parse.
         _ubox = []
-        pick = _claude_generate(pick_prompt2, max_tokens=14, temperature=0.0,
+        pick = _claude_generate(pick_prompt2, max_tokens=3000, temperature=0.0,
                                 image_urls=url_images or None,
                                 local_images=local_images or None,
                                 max_images=1, model=_mdl, usedbox=_ubox)
@@ -20378,7 +20388,7 @@ def api_product_generate_description(request):
     )
     errs = []
     try:
-        text = _claude_generate(prompt, max_tokens=500, temperature=0.3,
+        text = _claude_generate(prompt, max_tokens=2500, temperature=0.3,
                                 local_images=local_images, max_images=10,
                                 errbox=errs, model=_desc_model())
     finally:
@@ -20472,7 +20482,7 @@ def _generate_offer_description(offer, cap=10):
         + (offer.name or "")
     )
     errs = []
-    text = _claude_generate(prompt, max_tokens=320, temperature=0.2,
+    text = _claude_generate(prompt, max_tokens=2500, temperature=0.2,
                             local_images=photos, max_images=cap, errbox=errs,
                             model=_desc_model())
     if not text:
