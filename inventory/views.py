@@ -11181,6 +11181,7 @@ def api_debug_conv(request):
         "platform": _g(c, "platform", ""),
         "status": _g(c, "status", ""),
         "source_ad_id": _g(c, "source_ad_id", ""),
+        "identified_offer": _g(c, "identified_offer", ""),
         "source_campaign_name": _g(c, "source_campaign_name", ""),
         "source_campaign": _g(c, "source_campaign", ""),
         "source_ad_ref": _g(c, "source_ad_ref", ""),
