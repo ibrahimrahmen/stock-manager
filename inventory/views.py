@@ -2723,6 +2723,7 @@ def _bot_vision_enabled():
 
 
 VISION_ESCALATE_SCORE = 90  # below this correspondence %, re-check on the strong model
+VISION_VISUAL_SHORTLIST = 6  # top-N candidates whose REAL catalogue photo is compared visually
 
 
 def _match_product_by_image(local_images, url_images, offers_data):
@@ -2856,7 +2857,90 @@ def _match_product_by_image_once(local_images, url_images, offers_data, model=No
         if not candidates:
             return {"_seen": seen, "_no_candidate": True}
 
-        # --- Step 2: show the ACTUAL photo + candidates, pick VISUALLY ---
+        # --- Step 2 (PRIMARY): VISUAL VERIFICATION against the real catalogue
+        # PHOTOS. A text description can read the same for two different garments
+        # (a velour set vs another 2-piece set), so a high TEXT score must NEVER
+        # override a VISUAL mismatch. We take the top candidates by keyword
+        # relevance, attach each one's ACTUAL catalogue photo next to the
+        # customer's photo, and let the model pick the one that truly LOOKS the
+        # same (colour, fabric, pattern, cut, collar, logo). The description is
+        # only the shortlist; the PHOTO is the decision. Falls back to the
+        # text-only pick below when no catalogue photos are available.
+        from .models import Offer as _OfferV
+        _short = candidates[:VISION_VISUAL_SHORTLIST]
+        _vis = []  # (candidate_dict, photo_path)
+        for _c in _short:
+            try:
+                _off = (_OfferV.objects.filter(name__iexact=_c["name"],
+                                               is_active=True).first()
+                        or _OfferV.objects.filter(name__iexact=_c["name"]).first())
+                _php = _offer_desc_photos(_off, cap=1) if _off else []
+            except Exception:
+                _php = []
+            if _php:
+                _vis.append((_c, _php[0]))
+        if _vis:
+            _cust_urls = [u for u in (url_images or []) if u][:1]
+            _cust_local = ([] if _cust_urls
+                           else [p for p in (local_images or []) if p][:1])
+            _cand_paths = [p for (_c, p) in _vis]
+            _seas_lblv = {"summer": "été", "winter": "hiver"}
+            _vlist = "\n".join(
+                "%d. %s [%s] : %s DT" % (
+                    i + 1, c["name"],
+                    _seas_lblv.get((c.get("season") or ""), "saison ?"), c["price"])
+                for i, (c, _p) in enumerate(_vis))
+            vprompt = (
+                "La PREMIÈRE image est la photo envoyée par le CLIENT. Les "
+                "images SUIVANTES sont les photos de NOTRE catalogue, dans CET "
+                "ordre:\n" + _vlist + "\n\n"
+                "Compare VISUELLEMENT la photo du client à CHAQUE photo "
+                "catalogue: couleur du fond ET du motif, matière/tissu (velours, "
+                "tricot, jean, satin...), motif exact et sa forme, coupe, col, "
+                "manches, logo/marque, détails (poches, zip, boutons). "
+                "Trouve le numéro dont la PHOTO montre le MÊME produit que la "
+                "photo du client. La ressemblance VISUELLE prime sur tout le "
+                "reste.\n"
+                "TOLÈRE seulement: une COULEUR différente du même modèle, voir "
+                "une PARTIE d'un ensemble, des accessoires/props (cintre, "
+                "casquette). NE FORCE PAS: si AUCUNE photo catalogue ne "
+                "ressemble vraiment (matière/motif/coupe différents), réponds 0 "
+                "— mieux vaut 0 (l'équipe vérifie) qu'un mauvais produit.\n"
+                "Format STRICT: le numéro, une virgule, 'sur' (certain) ou "
+                "'pasur' (tu hésites), une virgule, un SCORE 0-100 de "
+                "ressemblance VISUELLE (100 = identique, 0 = rien ne colle). "
+                "Ex: '2,sur,95' ou '0,sur,0'.")
+            _uboxv = []
+            vpick = _claude_generate(
+                vprompt, max_tokens=3000, temperature=0.0,
+                image_urls=_cust_urls or None,
+                local_images=(_cust_local + _cand_paths) or None,
+                max_images=1 + len(_cand_paths), model=_mdl, usedbox=_uboxv)
+            vpick = (vpick or "").strip().lower()
+            _vmdl = _uboxv[-1] if _uboxv else _mdl
+            _vm = _re.search(r"\d+", vpick)
+            if _vm:
+                _vidx = int(_vm.group())
+                if _vidx == 0 or _vidx > len(_vis):
+                    # The model SAW the photos and none matched -> trust it.
+                    return {"_seen": seen, "_no_candidate": True,
+                            "model": _vmdl, "visual": True}
+                _vchosen = _vis[_vidx - 1][0]
+                _vconf = ("pasur" not in vpick and "pas sur" not in vpick)
+                _vnums = _re.findall(r"\d+", vpick)
+                _vscore = None
+                if len(_vnums) >= 2:
+                    try:
+                        _vscore = max(0, min(100, int(_vnums[-1])))
+                    except Exception:
+                        _vscore = None
+                return {"name": _vchosen["name"], "price": _vchosen["price"],
+                        "confident": _vconf, "_seen": seen, "score": _vscore,
+                        "model": _vmdl, "visual": True}
+            # vpick unparseable -> fall through to the text pick below.
+
+        # --- Step 2 FALLBACK (no catalogue photos): show the customer photo +
+        # candidate TEXT descriptions, pick on text ---
         # This is the crux. Before, the photo was thrown away after step 1 and
         # the pick was made on text only (a game of telephone). Now the real
         # image is attached to the pick call, so the model compares the picture
