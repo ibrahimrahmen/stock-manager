@@ -721,7 +721,7 @@ def _customer_burst_text(conv):
 
 
 def _price_agent_trace(conv, page, allow_vision=True, allow_photo_tiers=True,
-                       allow_ad_fetch=True):
+                       allow_ad_fetch=True, force_price=False):
     """PRICE AGENT (private test). Runs the 3-tier price cascade and returns a
     step-by-step trace. Sends NOTHING. Tier 1 = ad link (free), Tier 2 = photo
     fingerprint (free, local dHash), Tier 3 = photo AI analysis (Vision, paid);
@@ -746,7 +746,10 @@ def _price_agent_trace(conv, page, allow_vision=True, allow_photo_tiers=True,
             price_kw = _mm_pk.group(0)
     avail_kw = next((k for k in _AVAIL_QUESTION_KWS if k in low), None)
     # A sent photo is itself a price/product inquiry, even with no price word.
-    is_price = bool(price_kw or avail_kw or _bphoto)
+    # force_price: the DECIDER already classified this as price/availability (it
+    # reads misspelt Tunisian like "ba9dch balhi" that the keyword list misses),
+    # so trust it and run the resolution instead of re-gating on our own keywords.
+    is_price = bool(price_kw or avail_kw or _bphoto or force_price)
     trace["is_price_question"] = is_price
 
     # ROUTER
@@ -2290,8 +2293,11 @@ def _delayed_price_autoreply(conv_id, page_id, sender_id, platform=""):
                 if not _price_only_enabled(sp_id):
                     return
                 _pg = _SP.objects.filter(pk=sp_id).first()
+                # This worker only runs for a price/availability intent, so trust
+                # that (force_price) — a misspelt "ba9dch" the keyword router
+                # misses still resolves the ad price and auto-sends.
                 _tr = _price_agent_trace(_c, _pg, allow_vision=False,
-                                         allow_photo_tiers=True)
+                                         allow_photo_tiers=True, force_price=True)
                 _by = _tr.get("resolved_by")
                 _ans = _tr.get("reply") or ""
                 # A real PRICE answer (ad / ad_text / fingerprint) sends on any
@@ -9703,7 +9709,7 @@ def _decider_dispatch(conv, page=None):
     if intk in ("price", "availability"):
         try:
             tr = _price_agent_trace(conv, page, allow_vision=True,
-                                    allow_photo_tiers=True)
+                                    allow_photo_tiers=True, force_price=True)
         except Exception:
             tr = {}
         by = tr.get("resolved_by")
@@ -10284,7 +10290,8 @@ def api_conversations_live(request):
             _reel_fetch = _refc.startswith("share:")
             tr = _price_agent_trace(c, page, allow_vision=False,
                                     allow_photo_tiers=False,
-                                    allow_ad_fetch=_reel_fetch)
+                                    allow_ad_fetch=_reel_fetch,
+                                    force_price=(intk in ("price", "availability")))
         except Exception:
             tr = {}
         rows.append({
@@ -10363,8 +10370,14 @@ def api_price_agent_on_conv(request, pk):
         return JsonResponse({"status": "error", "message": "Conversation introuvable."}, status=404)
     page = SalesPage.objects.filter(pk=3).first()
     try:
+        # Trust the decider: if it classified price/availability, resolve even if
+        # the keyword router would miss a misspelt price word ("ba9dch balhi").
+        try:
+            _fp = _classify_intent(conv)[0] in ("price", "availability")
+        except Exception:
+            _fp = False
         trace = _price_agent_trace(conv, page, allow_vision=True,
-                                   allow_photo_tiers=True)
+                                   allow_photo_tiers=True, force_price=_fp)
         return JsonResponse({"status": "ok", "trace": trace})
     except Exception as e:
         return JsonResponse({"status": "error", "message": str(e)[:200]}, status=500)
