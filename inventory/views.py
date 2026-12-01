@@ -20559,6 +20559,93 @@ def api_regen_offer_descriptions(request):
     return JsonResponse({"status": "ok", "progress": cur})
 
 
+def _regen_product_desc_worker(overwrite, only_missing):
+    """Background: regenerate descriptions for the TEST/catalogue PRODUCTS from
+    their own variant photos (via _describe_product_image, which uses the terra
+    description model). Progress stored via _set_cfg."""
+    import json as _json
+    from .models import Product
+
+    def _stat(d):
+        try:
+            _set_cfg("product_desc_regen_status", _json.dumps(d))
+        except Exception:
+            pass
+
+    st = {"running": True, "total": 0, "done": 0, "filled": 0, "skipped": 0,
+          "no_photo": 0, "failed": []}
+    try:
+        qs = Product.objects.filter(archived=False).order_by("name")
+        products = list(qs)
+        st["total"] = len(products)
+        _stat(st)
+        for p in products:
+            has = bool((getattr(p, "description", "") or "").strip())
+            if (only_missing and has) or (has and not overwrite):
+                st["skipped"] += 1
+                st["done"] += 1
+                _stat(st)
+                continue
+            # No photo at all? skip cleanly.
+            try:
+                _has_photo = p.variants.filter(image__isnull=False).exclude(
+                    image="").exists()
+            except Exception:
+                _has_photo = True
+            if not _has_photo:
+                st["no_photo"] += 1
+                st["done"] += 1
+                _stat(st)
+                continue
+            try:
+                text = _describe_product_image(p)  # saves product.description
+            except Exception as e:
+                text = ""
+                st["failed"].append("%s: %s" % (
+                    getattr(p, "name", "?"), str(e)[:40]))
+            if text:
+                st["filled"] += 1
+            elif _has_photo:
+                st["failed"].append("%s: pas de description" % getattr(p, "name", "?"))
+            st["done"] += 1
+            _stat(st)
+    except Exception as e:
+        st["error"] = str(e)[:150]
+    finally:
+        st["running"] = False
+        _stat(st)
+
+
+@login_required(login_url="/login/")
+def api_regen_product_descriptions(request):
+    """Bulk-regenerate TEST/catalogue PRODUCT descriptions from each product's own
+    variant photos, in a background thread (terra description model). Superuser
+    only. GET -> progress. POST -> start (?overwrite=0 to keep existing text,
+    ?only_missing=1 to fill only blanks)."""
+    if not request.user.is_superuser:
+        return JsonResponse({"status": "error", "message": "Accès refusé."}, status=403)
+    import json as _json
+    if request.method == "POST":
+        try:
+            cur = _json.loads(_cfg("product_desc_regen_status", "") or "{}")
+        except Exception:
+            cur = {}
+        if cur.get("running"):
+            return JsonResponse({"status": "ok", "message": "déjà en cours",
+                                 "progress": cur})
+        import threading
+        overwrite = (request.GET.get("overwrite", "1") not in ("0", "false", "no"))
+        only_missing = (request.GET.get("only_missing", "0") in ("1", "true", "yes"))
+        threading.Thread(target=_regen_product_desc_worker,
+                         args=(overwrite, only_missing), daemon=True).start()
+        return JsonResponse({"status": "ok", "message": "démarré"})
+    try:
+        cur = _json.loads(_cfg("product_desc_regen_status", "") or "{}")
+    except Exception:
+        cur = {}
+    return JsonResponse({"status": "ok", "progress": cur})
+
+
 # ---------------------------------------------------------------------------
 # IMAGE FINGERPRINTS (perceptual dHash) — free, local, no API. Near-duplicate
 # detection: a screenshot of a product photo gets an (almost) identical hash to
