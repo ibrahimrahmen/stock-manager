@@ -183,6 +183,15 @@ wall.addEventListener('click', async (e)=>{
 });
 function analysisHtml(tr, id){
   let h='<div class="anbox">';
+  // Show the actual photo the CLIENT sent, so you can compare it by eye with
+  // what the AI picked.
+  if(tr.customer_photos && tr.customer_photos.length){
+    h+='<div style="margin-bottom:6px;"><div style="font-size:10px;color:var(--muted);margin-bottom:3px;">📷 photo envoyée par le client :</div>';
+    tr.customer_photos.forEach(u=>{
+      h+='<a href="'+esc(u)+'" target="_blank" rel="noopener"><img src="'+esc(u)+'" style="max-height:120px;max-width:49%;border-radius:8px;margin:0 3px 3px 0;border:1px solid var(--border);object-fit:cover;" loading="lazy"></a>';
+    });
+    h+='</div>';
+  }
   (tr.steps||[]).forEach(s=>{
     if(s.tier===0) return;
     const ic = s.found?'✅':(s.tried===false?'⚪':'❌');

@@ -780,6 +780,12 @@ def _price_agent_trace(conv, page, allow_vision=True, allow_photo_tiers=True,
         local_imgs, img_urls = [], []
     has_photo = bool(local_imgs or img_urls)
     trace["has_photo"] = has_photo
+    # The actual customer photo URL(s), so the wall can SHOW what the client sent
+    # right next to the AI's comparison (the operator checks it by eye).
+    try:
+        trace["customer_photos"] = [u for u in (img_urls or []) if u][:3]
+    except Exception:
+        trace["customer_photos"] = []
 
     offer = None
     by = None
