@@ -1084,6 +1084,23 @@ def _price_agent_trace(conv, page, allow_vision=True, allow_photo_tiers=True,
         trace["reply"] = "📷 photo présente — analyse de la photo requise pour le prix"
         trace["resolved_by"] = "need_analysis"
         trace["cost_est"] = "0 DT (gratuit)"
+    # REMEMBER a PHOTO identification on the conversation (identify once, reuse it
+    # as TEXT in later notes/analysis — never re-run Vision just to write a note).
+    # Only a photo-driven match (vision / fingerprint / recognised test product),
+    # only when the photo tiers actually ran (so the cache-only wall never writes),
+    # and only on a real conversation row.
+    try:
+        _idname = ""
+        if by in ("vision", "fingerprint") and offer:
+            _idname = offer.name
+        elif trace.get("test_product"):
+            _idname = trace["test_product"]
+        if (_idname and allow_photo_tiers and getattr(conv, "pk", None)
+                and (getattr(conv, "identified_offer", "") or "") != _idname):
+            conv.identified_offer = _idname
+            conv.save(update_fields=["identified_offer", "updated_at"])
+    except Exception:
+        pass
     if trace["resolved_by"] is None:
         if has_photo:
             # The AI already analyzed the photo and could NOT be sure. Never ask
