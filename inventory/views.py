@@ -1914,6 +1914,20 @@ def _order_confirm_tn(now=None, lang="tn"):
             "nconfirmiw el commande" % when)
 
 
+def _order_reassure_tn(lang="tn"):
+    """Sent ONCE when a customer whose order is already confirmed keeps RE-sending
+    their info — so they're not left in silence. Tells them we already have
+    everything and the team will call, so they stop repeating."""
+    if lang == "fr":
+        return ("On a déjà toute votre commande 🤍 pas besoin de répéter, notre "
+                "équipe vous appelle bientôt pour confirmer.")
+    if lang == "ar":
+        return ("عندنا الكومند متاعك الكل خويا 🤍 ما تعاودش، الفريق باش يكلمك "
+                "قريب باش نأكّدو.")
+    return ("3andna el commande mte3ek kaml khouya 🤍 ma t3awedch, el fari9 "
+            "bech ykalmek 9rib bech nconfirmiw.")
+
+
 def _is_real_size(s):
     """True only when `s` is an actual CLOTHING size — a letter size (S..XXXXL)
     or a shoe size 34-46. Rejects the age/weight/random numbers the AI extraction
@@ -25002,12 +25016,15 @@ def api_messenger_webhook(request):
                             # address/size/colour" here would just collide with the
                             # confirmation on the same message (the double-reply the
                             # owner flagged). So stay silent at that stage.
-                            _po_c = getattr(conv, "pending_order", None)
-                            _addr_c = bool(_po_c and (
-                                (getattr(_po_c, "address", "") or "").strip()
-                                or (getattr(_po_c, "ville", "") or "").strip()
-                                or getattr(_po_c, "region_id", None)))
-                            if has_phone_now and _addr_c:
+                            # Once the customer has given a PHONE, they're actively
+                            # sending their order data — the extraction + the order
+                            # confirmation (with its own address follow-up) own the
+                            # conversation from here. The generic "send us your
+                            # address/size/colour" line would just collide with the
+                            # confirmation on the same message (the contradictory
+                            # double reply). So the order-ask only speaks BEFORE a
+                            # phone (a pure buying signal with no data yet).
+                            if has_phone_now:
                                 _ans = ""
                             else:
                                 _ans = _order_agent_line(conv) or ""
@@ -25456,7 +25473,27 @@ def api_messenger_webhook(request):
                                 _t.sleep(MESSENGER_AUTOREPLY_DELAY)
                                 from .models import MessengerConversation as _MC
                                 _c = _MC.objects.filter(pk=cid).first()
-                                if not _c or _c.auto_replied:
+                                if not _c:
+                                    return
+                                if _c.auto_replied:
+                                    # Order already confirmed, but the customer KEEPS
+                                    # re-sending their info (they didn't get a clear
+                                    # answer). Don't go silent — reassure ONCE that we
+                                    # have it all, so they stop repeating.
+                                    try:
+                                        from django.core.cache import cache as _cc3
+                                        if (_order_is_complete(_c)
+                                                and _cc3.add("reassure_sent:%s" % cid, 1, 86400)):
+                                            _rea = _order_reassure_tn(lang=_customer_lang(_c))
+                                            if _messenger_send_text(pg, sn, _rea, plat):
+                                                _mm = _c.messages or []
+                                                _mm.append({"from": "page", "text": _rea,
+                                                            "ts": "", "mid": "",
+                                                            "autoreply": True})
+                                                _c.messages = _mm
+                                                _c.save(update_fields=["messages", "updated_at"])
+                                    except Exception:
+                                        pass
                                     return
                                 _po = _c.pending_order
                                 _has_addr = bool(_po and (
