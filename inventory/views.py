@@ -2304,9 +2304,20 @@ def _delayed_price_autoreply(conv_id, page_id, sender_id, platform=""):
                 # as from="page" AFTER the customer's "Prix", so counting them as a
                 # reply made the bot think the price was already sent and stay
                 # silent. _thread_msg_flag marks exactly those "system".
+                # ALSO skip ECHOES: Meta re-delivers an EARLIER reply out of order,
+                # so our own "ab3athelna taswira" (sent to "Prix") lands AFTER the
+                # photo as a page message that DUPLICATES an earlier page message —
+                # counting it as a fresh answer silenced the photo's price. A page
+                # text that already appeared BEFORE the customer's last message is
+                # an echo, not a new reply.
+                _prior_page = set(
+                    " ".join((_m.get("text") or "").split())
+                    for _m in msgs[:_lu + 1]
+                    if _m.get("from") == "page" and (_m.get("text") or "").strip())
                 _answered = any(
                     _m.get("from") == "page" and (_m.get("text") or "").strip()
                     and _thread_msg_flag(_m) != "system"
+                    and " ".join((_m.get("text") or "").split()) not in _prior_page
                     for _m in msgs[_lu + 1:])
                 if _answered:
                     return
@@ -2391,9 +2402,14 @@ def _delayed_brain_autoreply(conv_id, page_id, sender_id, platform=""):
                             if u and u != "local"]):
                     _lu = _i
                     break
+            _prior_page = set(
+                " ".join((_m.get("text") or "").split())
+                for _m in msgs[:_lu + 1]
+                if _m.get("from") == "page" and (_m.get("text") or "").strip())
             _answered = any(
                 _m.get("from") == "page" and (_m.get("text") or "").strip()
                 and _thread_msg_flag(_m) != "system"
+                and " ".join((_m.get("text") or "").split()) not in _prior_page
                 for _m in msgs[_lu + 1:])
             if _answered:
                 return
