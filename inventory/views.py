@@ -8980,9 +8980,24 @@ _AI_DECIDER_INTENTS = {
     "price": ("price", "🏷️ prix"), "availability": ("availability", "📦 dispo"),
     "product": ("product", "🖼️ produit"), "delivery": ("delivery", "🚚 livraison"),
     "order": ("order", "📝 commande"), "exchange": ("exchange", "🔁 échange"),
+    "feedback": ("feedback", "💬 avis"),
     "faq": ("faq", "🤖 FAQ"), "greeting": ("greeting", "👋 bonjour"),
     "other": ("other", "💬 autre"),
 }
+
+
+def _feedback_reply_tn(lang="tn"):
+    """Gracious acknowledgement when a customer gives an OPINION about the product
+    (praise and/or a complaint) WITHOUT asking to return/exchange — thank them,
+    apologize for any issue, promise to improve. Gender-neutral."""
+    if lang == "fr":
+        return ("Merci beaucoup pour votre retour 🤍 on est désolés pour ce qui "
+                "n'allait pas, et on va s'améliorer la prochaine fois inchallah 🙏")
+    if lang == "ar":
+        return ("برشا يعيشك عالراي متاعك 🤍 سامحنا على اللي ما عجبكش، و إن شاء الله "
+                "نحسّنو المرة الجاية 🙏")
+    return ("Barcha 3aychek 3al avis mte3ek 🤍 sma7na 3la eli ma 3jebekch, w "
+            "nchallah n7assnou fih 5ir el marra el jeya 🙏")
 
 
 def _decider_score_since():
@@ -9121,7 +9136,13 @@ def _classify_intent_ai(conv):
         "« nkammel el commande », « نكمّل الكومند », « نشري / nchri » = order. "
         "ATTENTION: « n3addi » SEUL après un prix veut dire « je veux commander » "
         "(order), SAUF si la vraie question est QUAND ça arrive (alors delivery).\n"
-        "exchange = échange ou retour\n"
+        "exchange = DEMANDE explicite d'échange / de retour / de remboursement "
+        "(« n7eb nbaddel », « retour », « je veux échanger », « rodou el flous »).\n"
+        "feedback = le client donne son AVIS sur le produit reçu (positif ET/OU "
+        "négatif : qualité, taille trop grande/petite, couleur) SANS demander "
+        "d'échange/retour. Ex: « qualité top », « raw3a », « 5ayba », « l baydha "
+        "kbira ama l ka7la mizyana ». Un simple commentaire/avis = feedback, PAS "
+        "exchange. Ne propose un échange QUE si le client le DEMANDE vraiment.\n"
         "faq = question fixe: qualité, où êtes-vous, PHOTOS RÉELLES / vraies "
         "photos / voir le produit réel, vérifier/ouvrir le colis avant de payer, "
         "merci. IMPORTANT: si on demande des photos réelles OU de voir l'article "
@@ -9305,6 +9326,8 @@ def _decider_dispatch(conv, page=None):
         except Exception:
             ans = ""
         return (ans or None, "faq")
+    if intk == "feedback":
+        return (_feedback_reply_tn(lang=_lang), "feedback")
     if intk in ("price", "availability"):
         try:
             tr = _price_agent_trace(conv, page, allow_vision=True,
@@ -9797,6 +9820,12 @@ def api_conversations_live(request):
                 delivery_reply = _delivery_promise_tn(lang=_customer_lang(c))
             except Exception:
                 delivery_reply = ""
+        feedback_reply = ""
+        if intk == "feedback":
+            try:
+                feedback_reply = _feedback_reply_tn(lang=_customer_lang(c))
+            except Exception:
+                feedback_reply = ""
         # Product carousel (propose-only): when the customer wants to browse
         # ("warini el pulls", "chnowa 3andkom"), build cards (image+name+price).
         # Cheap — _build_category_carousel returns None early with no browse word.
@@ -9845,6 +9874,7 @@ def api_conversations_live(request):
             "order_done": order_done,
             "order_stuck": order_stuck,
             "delivery_reply": delivery_reply,
+            "feedback_reply": feedback_reply,
             "carousel": carousel,
         })
     # Decider score + each shown card's last verdict, so ratings persist across
@@ -25003,6 +25033,10 @@ def api_messenger_webhook(request):
                         _ans = ""
                         if _dint == "faq":
                             _ans = _faq_answer(text, None) or ""
+                        elif _dint == "feedback":
+                            # The customer is giving an OPINION on the product (not
+                            # asking to exchange) -> thank + graciously acknowledge.
+                            _ans = _feedback_reply_tn(lang=_lang) or ""
                         elif _dint == "delivery":
                             _ans = _delivery_promise_tn(lang=_lang) or ""
                         elif _dint == "order":
