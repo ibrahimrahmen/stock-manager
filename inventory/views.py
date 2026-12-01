@@ -4906,13 +4906,22 @@ def _bot_reply(conv):
                "'nab3athlek el prix' wala 'nchouf' 3al prix — el prix mawjoud, "
                "3awedou barka." if (_already_priced and not _deferring) else "")
             + ("\n\nMOHIM: el 7arif yekteb bel 3arbi wala 7ab el 3arbi. JAWBOU "
-               "BEL 3ARBI (script arabe, mouch latin). Nafs el ma3na, nafs el "
-               "ma3loumet (prix, taille, livraison), ama bel 7ourouf el "
-               "3arbiya. Mathal: 'أهلا خويا، هذا [المنتج] بـ 79 دينار و "
-               "التوصيل 7 دينار. باش تعدي الكوموند إبعثلنا القياس، العنوان و "
-               "النمرة'." if _wants_arabic else "")
+               "BEL 3ARBI (script arabe, mouch latin). KOLCH bel 7ourouf el "
+               "3arbiya — 7atta esm el mntej w kelmet kima 'taille', "
+               "'livraison', 'disponible', 'couleur': 3OMREK ma tkhalli kelma "
+               "b 7ourouf latin wist jomla 3arbiya (el khalta t5arbet el klem "
+               "w ywalli mghachech). Bedlhom: 'taille'→'القياس', "
+               "'livraison'→'التوصيل', 'disponible'→'متوفر', 'couleur'→'اللون'. "
+               "Nafs el ma3na, nafs el ma3loumet (prix, taille, livraison), ama "
+               "KOLCH bel 7ourouf el 3arbiya. Mathal: 'أهلا خويا، هذا [المنتج] "
+               "بـ 79 دينار و التوصيل 7 دينار. باش تعدي الكوموند إبعثلنا "
+               "القياس، العنوان و النمرة'." if _wants_arabic else "")
             + "\n\nEl conversation lel7d ltew:\n" + transcript
-            + "\n\nOkteb reply el bayaa ejjay barka bel tounsi latin (bla 'Vendeur:'): "
+            + ("\n\nOkteb reply el bayaa ejjay barka BEL 3ARBI (script arabe, "
+               "KOLCH 7ourouf 3arbiya, MAMNOU3 kelma latin wist el jomla) "
+               "(bla 'Vendeur:'): " if _wants_arabic else
+               "\n\nOkteb reply el bayaa ejjay barka bel tounsi latin "
+               "(bla 'Vendeur:'): ")
         )
         # Catalogue goes in the USER turn (not the cached system), and only when
         # the product isn't already pinned by a photo/ad — same condition as the
