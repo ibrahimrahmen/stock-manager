@@ -9631,11 +9631,24 @@ def _classify_intent(conv):
     # and re-send the same answer.
     if not last_photo and _is_bare_thanks(text):
         return ("faq", "🤖 FAQ")
-    # A bare PHOTO with no text: the customer wants the price / to order this
-    # exact item. Route to the PRICE agent (identify + price + how-to-order),
-    # never the generic brain that asks "tu veux le prix ou la dispo ?".
-    if last_photo and not (text or "").strip():
-        return ("price", "🏷️ prix")
+    # A PHOTO is a product/price inquiry: send it to the PRICE agent, which
+    # actually LOOKS at it (Vision), identifies the product and gives the price —
+    # and auto-sends at >=90%. This covers a BARE photo AND a photo WITH a
+    # price-ish question ("Ba9dch balhi" + photo) the keyword router might miss, so
+    # it never lands on the generic brain that just asks for "a clearer photo".
+    # We only leave a photo to another agent when the AI clearly reads it as an
+    # order / delivery / exchange / feedback (a photo can carry one of those for a
+    # different reason); faq / other / product / greeting / availability + a photo
+    # all belong with the price + Vision agent.
+    if last_photo:
+        _ai_ph = None
+        try:
+            _ai_ph = _ai_intent_from_cache(conv)
+        except Exception:
+            _ai_ph = None
+        if (not _ai_ph) or _ai_ph[0] not in ("order", "delivery", "exchange",
+                                             "feedback"):
+            return ("price", "🏷️ prix")
     # OPEN-BEFORE-PAYING ("n7l l colis 9bl ma n5alles ?") -> the FAQ reassurance,
     # NEVER the delivery date. Odd spellings used to miss the keyword list and get
     # misrouted, so catch it deterministically here (free, before the AI).
