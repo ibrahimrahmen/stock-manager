@@ -9082,6 +9082,75 @@ def api_ai_fallback_on_conv(request, pk):
 
 
 @login_required(login_url="/login/")
+def api_openai_diag(request):
+    """Diagnostic: is the OpenAI key valid, and do the configured GPT models
+    actually exist for this account? Superuser only. Never returns the key.
+
+    - lists the account's model ids (so you can see the real names),
+    - flags whether OPENAI_MODEL / OPENAI_VISION_MODEL / OPENAI_VISION_STRONG_MODEL
+      are present in that list,
+    - runs ONE tiny text completion on the vision model and reports the exact
+      OpenAI error (model-not-found vs bad-key vs no-credit), so we stop guessing.
+    """
+    if not request.user.is_superuser:
+        return JsonResponse({"status": "error", "message": "Accès refusé."}, status=403)
+    import urllib.request as _ureq
+    import json as _json
+    key = _cfg("OPENAI_API_KEY", "").strip()
+    out = {
+        "status": "ok",
+        "agent_on": _agent_on(),
+        "key_present": bool(key),
+        "agent_provider": _cfg("agent_provider", ""),
+        "OPENAI_MODEL": _openai_model(),
+        "OPENAI_VISION_MODEL": _openai_vision_model(),
+        "OPENAI_VISION_STRONG_MODEL": _vision_model_strong(),
+    }
+    if not key:
+        out["verdict"] = ("Aucune clé OpenAI (le champ est vide en base ET en "
+                          "variable Railway) — l'agent tourne 100% sur Claude.")
+        return JsonResponse(out)
+    # 1) List the account's models — the ground truth on which names exist.
+    model_ids = []
+    try:
+        req = _ureq.Request("https://api.openai.com/v1/models", method="GET")
+        req.add_header("Authorization", "Bearer " + key)
+        with _ureq.urlopen(req, timeout=15) as resp:
+            md = _json.loads(resp.read().decode("utf-8"))
+        model_ids = sorted((m.get("id") or "") for m in (md.get("data") or []))
+        out["models_count"] = len(model_ids)
+        # Show the GPT / o-series ones (the vision-relevant ones), capped.
+        out["models_sample"] = [m for m in model_ids
+                                if any(p in m for p in ("gpt", "o1", "o3", "o4",
+                                                        "chatgpt"))][:60]
+    except Exception as e:
+        es = str(e)
+        try:
+            if hasattr(e, "read"):
+                es = es + " | " + e.read().decode("utf-8", "replace")[:300]
+        except Exception:
+            pass
+        out["models_error"] = es[:400]
+    # 2) Are the configured models actually in the account's list?
+    if model_ids:
+        for _k in ("OPENAI_MODEL", "OPENAI_VISION_MODEL",
+                   "OPENAI_VISION_STRONG_MODEL"):
+            out[_k + "_exists"] = out[_k] in model_ids
+    # 3) One tiny call on the vision model → the EXACT error if it fails.
+    _eb = []
+    try:
+        _txt = _openai_generate("Réponds juste: ok", max_tokens=5,
+                                temperature=0.0, model=out["OPENAI_VISION_MODEL"],
+                                errbox=_eb, timeout=15)
+    except Exception as e:
+        _txt = None
+        _eb.append(str(e)[:300])
+    out["vision_model_test_reply"] = (_txt or "")[:80]
+    out["vision_model_test_errors"] = _eb[:4]
+    return JsonResponse(out)
+
+
+@login_required(login_url="/login/")
 def api_conversations_live(request):
     """JSON feed for the live Conversations page: ongoing Barats chats +
     a FREE agent suggestion (router + ad only; photo tiers run on click)."""
