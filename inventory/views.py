@@ -1441,7 +1441,8 @@ _CONFIG_SECTIONS = [
         ("ANTHROPIC_MODEL", "Modèle Claude (déf. claude-haiku-4-5-20251001 — le moins cher)", False),
         ("OPENAI_API_KEY", "Clé API OpenAI (GPT). Dès qu'elle est remplie, l'AGENT (décideur + réponses vente + analyse photo) passe sur GPT. La collecte des commandes reste sur Claude.", True),
         ("agent_provider", "Interrupteur de secours : mettez 'claude' pour forcer l'agent à rester sur Claude MÊME si la clé OpenAI est remplie. Vide = GPT dès que la clé OpenAI existe.", False),
-        ("OPENAI_MODEL", "Modèle GPT pour le décideur + les réponses (déf. gpt-4o-mini — le moins cher).", False),
+        ("OPENAI_MODEL", "Modèle GPT pour les réponses au client (déf. gpt-4o-mini). Peut être gpt-6-luna.", False),
+        ("OPENAI_DECIDER_MODEL", "Modèle GPT du 'décideur' qui trie chaque message (déf. gpt-4o-mini — rapide). À garder rapide : il tourne sur CHAQUE message, pas besoin d'un modèle de raisonnement.", False),
         ("OPENAI_VISION_MODEL", "Modèle GPT pour l'analyse des photos (déf. gpt-4o-mini, qui voit les images).", False),
         ("OPENAI_VISION_STRONG_MODEL", "Modèle GPT FORT pour re-vérifier une photo quand la correspondance est faible (< 90%). Déf. gpt-6.1-terra. Plus cher, utilisé seulement sur les photos douteuses.", False),
         ("bot_use_vision", "Analyse des photos par le bot (1 = oui / 0 = non). Mettez 0 pour NE PLUS envoyer les photos clients à Claude (le bot répond en texte seulement) — c'est ce qui coûte cher.", False),
@@ -5492,6 +5493,18 @@ def _openai_vision_model():
             or "gpt-4o-mini").strip()
 
 
+def _decider_model():
+    """Model for the INTENT DECIDER — a fast, cheap classifier. The decider runs
+    on EVERY incoming message and only sorts it into one fixed category, so a
+    reasoning model (luna/terra) would add latency + cost to every message for no
+    gain. Default gpt-4o-mini; the customer-facing replies + vision keep the
+    richer model. Configurable via OPENAI_DECIDER_MODEL. Returns None on the
+    Claude side (uses the Claude default)."""
+    if _agent_on():
+        return (_cfg("OPENAI_DECIDER_MODEL", "") or "gpt-4o-mini").strip()
+    return None
+
+
 def _agent_generate(prompt, **kwargs):
     """THE CONVERSATIONAL AGENT model. Decider + sales replies call this instead
     of _claude_generate: it runs on OpenAI when the owner switched the provider
@@ -8790,9 +8803,12 @@ def _classify_intent_ai(conv):
     except Exception:
         pass
     try:
+        # Run the decider on the FAST classifier model (gpt-4o-mini), not the
+        # reasoning reply/vision model — it only needs to pick one category, and
+        # it runs on every message, so speed matters more than reasoning here.
         out = _agent_generate("\n".join(lines[-10:]), max_tokens=5,
-                              temperature=0.0, system=system, model=None,
-                              timeout=12)
+                              temperature=0.0, system=system,
+                              model=_decider_model(), timeout=12)
     except Exception:
         out = None
     if not out:
