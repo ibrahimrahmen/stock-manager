@@ -25526,8 +25526,15 @@ def api_messenger_webhook(request):
                                 pass
                             _ans = ""  # handled by the delayed resolver, not inline
                         if _ans:
+                            # Don't send the SAME canned line twice in a row, but
+                            # scope the check to the RECENT window only — otherwise
+                            # a line sent long ago (e.g. a first "merci" -> thanks)
+                            # permanently blocked the identical reply later in the
+                            # same chat, so a customer who thanks again (or re-asks)
+                            # got silence. A short window still stops immediate
+                            # repeats; _reply_dup already guards the same message.
                             _already = any(m.get("faq") == _ans
-                                           for m in (conv.messages or []))
+                                           for m in (conv.messages or [])[-6:])
                             if not _already:
                                 # Record it now (dedup + wall display), then send
                                 # after a human-like ~10s delay in the background.
