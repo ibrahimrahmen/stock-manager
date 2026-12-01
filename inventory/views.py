@@ -889,7 +889,16 @@ def _price_agent_trace(conv, page, allow_vision=True, allow_photo_tiers=True,
                 if _vcands:
                     trace["vision_candidates"] = _vcands
                     s3["candidates"] = _vcands
-                if _res and _res.get("confident") and _res.get("offer"):
+                if _res and _res.get("_is_test") and _res.get("name"):
+                    # Matched a TEST product (no price yet) — identify it for staff
+                    # but never auto-quote; a human confirms.
+                    trace["test_product"] = _res["name"]
+                    s3["found"] = True
+                    s3["offer"] = "%s (produit en test)" % _res["name"]
+                    s3["is_test"] = True
+                    if _vscore is not None:
+                        s3["why"] = "correspondance %s%%" % _vscore
+                elif _res and _res.get("confident") and _res.get("offer"):
                     offer, by = _res["offer"], "vision"
                     s3["found"] = True
                     s3["offer"] = _res["offer"].name
@@ -1006,6 +1015,15 @@ def _price_agent_trace(conv, page, allow_vision=True, allow_photo_tiers=True,
         else:
             offer = None  # product found but no price -> ask for photo
 
+    # A TEST product was recognised on the photo: tell staff which one, but never
+    # auto-quote (test products aren't fully priced/stocked) — a human confirms.
+    if trace["resolved_by"] is None and trace.get("test_product"):
+        trace["reply"] = ("📷 Produit en test reconnu : « %s » — à confirmer par "
+                          "un humain (pas de prix automatique)."
+                          % trace["test_product"])
+        trace["resolved_by"] = "need_human"
+        trace["cost_est"] = ("~0,01–0,03 DT" if allow_photo_tiers
+                             else "0 DT (gratuit)")
     if trace["resolved_by"] is None and (not allow_photo_tiers) and has_photo:
         trace["reply"] = "📷 photo présente — analyse de la photo requise pour le prix"
         trace["resolved_by"] = "need_analysis"
@@ -2534,25 +2552,16 @@ BOT_SYSTEM_STABLE = (
 )
 
 
-def _describe_product_image(product, usedbox=None):
-    """Use Claude Vision on the product's variant images (up to 3 — one per
-    colorway) to produce a detailed French visual description covering ALL the
-    color variants, and save it to product.description. Returns the
-    description or '' on failure. usedbox (optional list) receives the model that
-    actually wrote the description (so a terra fallback to Haiku is visible)."""
+def _describe_garment_photos(paths, labels=None, usedbox=None):
+    """Core: write a short, DISTINCTIVE French visual description from a set of
+    garment photo paths (one product, possibly several colour variants). Returns
+    the cleaned text or ''. Shared by real products AND test products so both are
+    described the same way. Uses the strong description model (terra on OpenAI)."""
     try:
-        vs = list(product.variants.filter(image__isnull=False)
-                  .exclude(image="")[:10])
-        paths = []
-        labels = []
-        for v in vs:
-            try:
-                paths.append(v.image.path)
-                labels.append(getattr(v, "color_label", "") or "")
-            except Exception:
-                continue
+        paths = [p for p in (paths or []) if p][:10]
         if not paths:
             return ""
+        labels = labels or []
         color_hint = ""
         if any(labels):
             color_hint = ("Couleurs référencées: "
@@ -2579,21 +2588,58 @@ def _describe_product_image(product, usedbox=None):
             "markdown (aucun #), pas de préambule, pas de liste. Commence "
             "directement par le motif ou le logo distinctif."
         )
-        # Strip any markdown/preamble the model may still add.
-        def _clean_desc(t):
-            t = (t or "").strip()
-            for junk in ("# Description du produit", "Description du produit",
-                         "# Description", "Description:"):
-                if t.lower().startswith(junk.lower()):
-                    t = t[len(junk):]
-            return t.strip().lstrip("#:").strip()
-        desc = _claude_generate(prompt, max_tokens=2500, temperature=0.2,
-                                local_images=paths, max_images=10,
-                                model=_desc_model(), usedbox=usedbox)
-        desc = _clean_desc(desc)
+        _t = _claude_generate(prompt, max_tokens=2500, temperature=0.2,
+                              local_images=paths, max_images=10,
+                              model=_desc_model(), usedbox=usedbox)
+        _t = (_t or "").strip()
+        for junk in ("# Description du produit", "Description du produit",
+                     "# Description", "Description:"):
+            if _t.lower().startswith(junk.lower()):
+                _t = _t[len(junk):]
+        return _t.strip().lstrip("#:").strip()
+    except Exception:
+        return ""
+
+
+def _describe_product_image(product, usedbox=None):
+    """Write + save a distinctive description for a real Product from its variant
+    photos. Returns the text or ''."""
+    try:
+        paths, labels = [], []
+        for v in product.variants.filter(image__isnull=False).exclude(image="")[:10]:
+            try:
+                paths.append(v.image.path)
+                labels.append(getattr(v, "color_label", "") or "")
+            except Exception:
+                continue
+        desc = _describe_garment_photos(paths, labels, usedbox=usedbox)
         if desc:
             product.description = desc[:500]
             product.save(update_fields=["description"])
+        return desc
+    except Exception:
+        return ""
+
+
+def _describe_test_product(pt, usedbox=None):
+    """Write + save a distinctive description for a ProductTest from its variant
+    photos, so the photo-matcher can recognise it. Returns the text or ''."""
+    try:
+        paths, labels = [], []
+        for v in pt.variants.all():
+            if not v.image:
+                continue
+            try:
+                paths.append(v.image.path)
+                labels.append(getattr(v, "color_label", "") or "")
+            except Exception:
+                continue
+            if len(paths) >= 10:
+                break
+        desc = _describe_garment_photos(paths, labels, usedbox=usedbox)
+        if desc:
+            pt.description = desc[:500]
+            pt.save(update_fields=["description"])
         return desc
     except Exception:
         return ""
@@ -2883,13 +2929,19 @@ def _match_product_by_image_once(local_images, url_images, offers_data, model=No
         _short = candidates[:VISION_VISUAL_SHORTLIST]
         _vis = []  # (candidate_dict, photo_path)
         for _c in _short:
-            try:
-                _off = (_OfferV.objects.filter(name__iexact=_c["name"],
-                                               is_active=True).first()
-                        or _OfferV.objects.filter(name__iexact=_c["name"]).first())
-                _php = _offer_desc_photos(_off, cap=1) if _off else []
-            except Exception:
-                _php = []
+            _php = []
+            # A test product carries its own photo path; an offer is looked up by
+            # name to fetch its hero catalogue photo.
+            if _c.get("photo"):
+                _php = [_c["photo"]]
+            else:
+                try:
+                    _off = (_OfferV.objects.filter(name__iexact=_c["name"],
+                                                   is_active=True).first()
+                            or _OfferV.objects.filter(name__iexact=_c["name"]).first())
+                    _php = _offer_desc_photos(_off, cap=1) if _off else []
+                except Exception:
+                    _php = []
             if _php:
                 _vis.append((_c, _php[0]))
         if _vis:
@@ -2952,7 +3004,8 @@ def _match_product_by_image_once(local_images, url_images, offers_data, model=No
                 return {"name": _vchosen["name"], "price": _vchosen["price"],
                         "confident": _vconf, "_seen": seen, "score": _vscore,
                         "model": _vmdl, "visual": True,
-                        "visual_candidates": _cand_names}
+                        "visual_candidates": _cand_names,
+                        "_is_test": bool(_vchosen.get("_is_test"))}
             # vpick unparseable -> fall through to the text pick below.
 
         # --- Step 2 FALLBACK (no catalogue photos): show the customer photo +
@@ -3041,7 +3094,7 @@ def _match_product_by_image_once(local_images, url_images, offers_data, model=No
                 _score = None
         return {"name": chosen["name"], "price": chosen["price"],
                 "confident": confident, "_seen": seen, "score": _score,
-                "model": _used_mdl}
+                "model": _used_mdl, "_is_test": bool(chosen.get("_is_test"))}
     except Exception:
         return None
 
@@ -3143,6 +3196,32 @@ def _capture_page_offers_data(sales_page, limit=120):
                         "desc": _full.strip(" ;"),
                         "season": (getattr(o, "season", "") or ""),
                         "category": (getattr(o, "category", "") or "")})
+    except Exception:
+        pass
+    # TEST PRODUCTS: items in the Testing -> Production workflow (ProductTest)
+    # that are NOT yet real offers. The owner trials a product with ads before
+    # committing stock, and wants a customer's photo of such a product recognised
+    # too. Only Testing + Production (not archived History). Each carries its own
+    # variant photo so the visual verification can compare it.
+    try:
+        from .models import ProductTest
+        for pt in (ProductTest.objects
+                   .filter(status__in=(ProductTest.TESTING, ProductTest.PRODUCTION))
+                   .prefetch_related("variants")[:limit]):
+            _ph = None
+            for _v in pt.variants.all():
+                if _v.image:
+                    try:
+                        _ph = _v.image.path
+                        break
+                    except Exception:
+                        pass
+            if not _ph:
+                continue  # no photo -> can't visually verify, skip
+            out.append({"name": pt.name, "price": "0",
+                        "desc": (getattr(pt, "description", "") or "").strip(),
+                        "season": "", "category": "",
+                        "photo": _ph, "_is_test": True})
     except Exception:
         pass
     return out
@@ -3828,6 +3907,15 @@ def _identify_offer_for_conv(conv, page=None, persist=False):
             out["visual"] = True
         if match.get("visual_candidates"):
             out["visual_candidates"] = match.get("visual_candidates")
+        # A TEST PRODUCT match has no Offer behind it — surface it by name so staff
+        # see WHICH test product it is, instead of it silently becoming "no match".
+        # No auto-price (a test product isn't a fully-priced catalogue offer).
+        if match.get("name") and match.get("_is_test"):
+            out["name"] = match["name"]
+            out["confident"] = bool(match.get("confident"))
+            out["_is_test"] = True
+            out["note"] = "produit en test"
+            return out
         if match.get("name"):
             cat_offer = (
                 Offer.objects.filter(name__iexact=match["name"], is_active=True).first()
@@ -7705,6 +7793,25 @@ def product_test_add(request):
                 continue
             ProductTestVariant.objects.create(
                 product_test=pt, color_label=cl or "—", sizes=sz, image=img)
+        # Auto-generate the visual description from the just-uploaded photos (in
+        # the background) so the photo-matcher can recognise this test product
+        # without a manual step — same as new real products.
+        try:
+            if pt.variants.filter(image__isnull=False).exclude(image="").exists():
+                import threading as _thr
+
+                def _auto_test_desc(_pid):
+                    try:
+                        from .models import ProductTest as _PT
+                        _p = _PT.objects.filter(pk=_pid).first()
+                        if _p and not (_p.description or "").strip():
+                            _describe_test_product(_p)
+                    except Exception:
+                        pass
+                _thr.Thread(target=_auto_test_desc, args=(pt.id,),
+                            daemon=True).start()
+        except Exception:
+            pass
         return redirect("/testing-production/?tab=testing")
     return render(request, "inventory/testing_production_add.html", ctx)
 
@@ -20820,6 +20927,91 @@ def api_regen_product_descriptions(request):
         return JsonResponse({"status": "ok", "message": "démarré"})
     try:
         cur = _json.loads(_cfg("product_desc_regen_status", "") or "{}")
+    except Exception:
+        cur = {}
+    return JsonResponse({"status": "ok", "progress": cur})
+
+
+def _regen_test_desc_worker(overwrite, only_missing):
+    """Background: regenerate descriptions for TEST products (ProductTest in
+    Testing + Production) from their variant photos, so the photo-matcher can
+    recognise them. Progress via _set_cfg."""
+    import json as _json
+    from .models import ProductTest
+
+    def _stat(d):
+        try:
+            _set_cfg("test_desc_regen_status", _json.dumps(d))
+        except Exception:
+            pass
+
+    st = {"running": True, "total": 0, "done": 0, "filled": 0, "skipped": 0,
+          "no_photo": 0, "failed": [], "models": {}}
+    try:
+        qs = (ProductTest.objects
+              .filter(status__in=(ProductTest.TESTING, ProductTest.PRODUCTION))
+              .order_by("name"))
+        items = list(qs)
+        st["total"] = len(items)
+        _stat(st)
+        for pt in items:
+            has = bool((getattr(pt, "description", "") or "").strip())
+            if (only_missing and has) or (has and not overwrite):
+                st["skipped"] += 1
+                st["done"] += 1
+                _stat(st)
+                continue
+            if not pt.variants.filter(image__isnull=False).exclude(image="").exists():
+                st["no_photo"] += 1
+                st["done"] += 1
+                _stat(st)
+                continue
+            _ub = []
+            try:
+                text = _describe_test_product(pt, usedbox=_ub)
+                if _ub:
+                    _mk = _ub[-1]
+                    st["models"][_mk] = st["models"].get(_mk, 0) + 1
+            except Exception as e:
+                text = ""
+                st["failed"].append("%s: %s" % (getattr(pt, "name", "?"), str(e)[:40]))
+            if text:
+                st["filled"] += 1
+            else:
+                st["failed"].append("%s: pas de description" % getattr(pt, "name", "?"))
+            st["done"] += 1
+            _stat(st)
+    except Exception as e:
+        st["error"] = str(e)[:150]
+    finally:
+        st["running"] = False
+        _stat(st)
+
+
+@login_required(login_url="/login/")
+def api_regen_test_descriptions(request):
+    """Bulk-regenerate TEST-product (ProductTest) descriptions from their photos,
+    in a background thread. Superuser only. GET -> progress. POST -> start."""
+    if not request.user.is_superuser:
+        return JsonResponse({"status": "error", "message": "Accès refusé."}, status=403)
+    import json as _json
+    if request.method == "POST":
+        try:
+            cur = _json.loads(_cfg("test_desc_regen_status", "") or "{}")
+        except Exception:
+            cur = {}
+        _force = (request.GET.get("force", "0") in ("1", "true", "yes"))
+        if cur.get("running") and not _force:
+            return JsonResponse({"status": "ok", "message": "déjà en cours",
+                                 "progress": cur})
+        import threading
+        overwrite = (request.GET.get("overwrite", "1") not in ("0", "false", "no"))
+        only_missing = (request.GET.get("only_missing", "0") in ("1", "true", "yes"))
+        threading.Thread(target=_regen_test_desc_worker,
+                         args=(overwrite, only_missing), daemon=True).start()
+        return JsonResponse({"status": "ok", "message": "démarré"})
+    try:
+        cur = _json.loads(_cfg("test_desc_regen_status", "") or "{}")
     except Exception:
         cur = {}
     return JsonResponse({"status": "ok", "progress": cur})

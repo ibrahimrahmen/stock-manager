@@ -141,6 +141,7 @@ urlpatterns = [
     path("api/debug/self-match/", views.api_debug_self_match, name="api_debug_self_match"),
     path("api/offers/regen-descriptions/", views.api_regen_offer_descriptions, name="api_regen_offer_descriptions"),
     path("api/products/regen-descriptions/", views.api_regen_product_descriptions, name="api_regen_product_descriptions"),
+    path("api/tests/regen-descriptions/", views.api_regen_test_descriptions, name="api_regen_test_descriptions"),
     path("api/offers/rebuild-hashes/", views.api_rebuild_offer_hashes, name="api_rebuild_offer_hashes"),
     path("fingerprint-bank/", views.fingerprint_bank_page, name="fingerprint_bank_page"),
     path("api/fingerprint/upload/", views.api_fingerprint_upload, name="api_fingerprint_upload"),

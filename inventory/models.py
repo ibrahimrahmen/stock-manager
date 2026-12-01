@@ -1961,6 +1961,12 @@ class ProductTest(models.Model):
         max_length=500, blank=True, default="",
         help_text="Lien vers la publication Facebook/Instagram du produit.")
     note = models.TextField(blank=True, default="")
+    # Visual description auto-generated from the test photos, so the photo-matcher
+    # can recognise a test product from a customer's photo (same role as
+    # Offer.description / Product.description).
+    description = models.TextField(blank=True, default="",
+        help_text="Description visuelle (auto-générée des photos) pour la "
+                  "reconnaissance IA par photo.")
     created_by = models.ForeignKey(
         "auth.User", on_delete=models.SET_NULL, null=True, blank=True,
         related_name="product_tests")
