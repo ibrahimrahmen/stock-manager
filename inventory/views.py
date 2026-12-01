@@ -25794,6 +25794,9 @@ def api_messenger_webhook(request):
                 _shared_post_media = ""
                 _shared_caption = ""
                 _shared_raw = []
+                _audio = []   # voice notes / audio clips
+                _video = []   # video clips
+                _files = []   # other file attachments (pdf, etc.)
                 _has_sticker = bool(msg.get("sticker_id"))
                 for att in (msg.get("attachments") or []):
                     _atype = att.get("type")
@@ -25844,11 +25847,50 @@ def api_messenger_webhook(request):
                                 _cap = (_pm.get("caption") or "").strip()
                                 if _cap and not _shared_caption:
                                     _shared_caption = _cap
+                    elif _atype == "audio":
+                        # VOICE NOTE / audio clip. The old loop had no branch for
+                        # this, so a customer who sent a vocal produced a message
+                        # with no text and no image → the "if text or images" gate
+                        # below dropped it, the conversation stayed EMPTY, never
+                        # reached the wall, and the customer was silently ignored.
+                        _pl = att.get("payload") or {}
+                        _u = _pl.get("url")
+                        if _u:
+                            _audio.append(_u)
+                    elif _atype == "video":
+                        _pl = att.get("payload") or {}
+                        _u = _pl.get("url")
+                        if _u:
+                            _video.append(_u)
+                    elif _atype in ("file", "fallback"):
+                        _pl = att.get("payload") or {}
+                        _u = _pl.get("url")
+                        if _u:
+                            _files.append(_u)
                 # A like/sticker with nothing else: record it as a 👍 so it reads
                 # as an acknowledgement (warm « marhbé »), never as a photo or an
                 # empty message the AI then over-interprets.
                 if _has_sticker and not (text or "").strip() and not images:
                     text = "👍"
+                # VOICE NOTE / video / file: no text, no image — surface it with a
+                # marker (+ keep the media URL) so the chat shows as WAITING and a
+                # human listens & replies. We don't transcribe; surfacing it so it
+                # isn't silently lost is the whole point. The marker never matches
+                # a canned/price reply, so the bot stays silent and it's flagged
+                # for a human (decider → 'autre').
+                _media_extra = {}
+                if _audio:
+                    _media_extra["audio"] = _audio
+                    if not (text or "").strip() and not images:
+                        text = "🎤 Message vocal"
+                elif _video:
+                    _media_extra["video"] = _video
+                    if not (text or "").strip() and not images:
+                        text = "🎥 Vidéo"
+                elif _files:
+                    _media_extra["file"] = _files
+                    if not (text or "").strip() and not images:
+                        text = "📎 Fichier"
                 if text or images:
                     msgs = conv.messages or []
                     already = mid and any(m.get("mid") == mid for m in msgs)
@@ -25872,13 +25914,16 @@ def api_messenger_webhook(request):
                             and (" ".join((m.get("text") or "").split()) == _tn)
                             for m in msgs[-40:])
                     if not already:
-                        msgs.append({
+                        _entry = {
                             "from": "page" if is_echo else "user",
                             "text": text or "",
                             "images": images,
                             "ts": str(ev.get("timestamp") or ""),
                             "mid": mid,
-                        })
+                        }
+                        if _media_extra:
+                            _entry.update(_media_extra)
+                        msgs.append(_entry)
                         conv.messages = msgs
                 # Store the SHARED POST's caption (product + price) once, as a
                 # hidden system note, so the price agent can read it like an ad
