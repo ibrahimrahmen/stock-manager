@@ -3668,10 +3668,21 @@ def _resolve_ad_line_offer(conv, page, local_images, url_images):
                 "seulement", "elegance", "qualite", "qualité", "livraison",
                 "gratuite", "gratuit", "offert", "offerte", "nouveau", "promotion",
                 "disponible", "maintenant", "commande", "commandez"}
+    # Keep tokens >=4 chars, PLUS short brand codes (2-3 chars: tnf, nk, zr, ck...)
+    # — many offers are named by a short code ("Bombers Double Face TNF",
+    # "Ensemble ZR", "Trackpants NK"), and the ad is "Barats | tnf", so dropping
+    # "tnf" meant the price never resolved from the ad.
     words = [w for w in _re.split(r"[^a-z0-9]+", camp)
-             if len(w) >= 4 and w not in _generic]
+             if len(w) >= 2 and w not in _generic]
     if not words:
         return (None, False, "")
+
+    def _tok_in_name(w, nm):
+        # A short code must be a WHOLE WORD in the name ("nk" matches "Trackpants
+        # NK", not "pink"); a longer word can match as a substring (more lenient).
+        if len(w) >= 4:
+            return w in nm
+        return bool(_re.search(r"\b" + _re.escape(w) + r"\b", nm))
     # Material / colour / feature words are shared by MANY different products, so
     # matching on one of them alone ("laine", "double", "noir", "zippé") is NOT
     # enough to know which product the ad sells — "pull laine zippé" is not the
@@ -3687,13 +3698,13 @@ def _resolve_ad_line_offer(conv, page, local_images, url_images):
              "classique", "intemporel", "streetwear", "elegance", "premium"}
     def _distinct_hits(o):
         nm = _oname(o)
-        return [w for w in words if w in nm and w not in _WEAK]
+        return [w for w in words if _tok_in_name(w, nm) and w not in _WEAK]
     # The AD defines the line, so search ALL active offers by the line word — an
     # ensemble variant may not be attached to this page even though the ad sells
     # it (e.g. Ensemble Vintage runs on a Next Generation ad but is only page-
     # assigned to Barats). Prefer page-assigned offers, but never miss the line.
     all_line = [o for o in Offer.objects.filter(is_active=True).distinct()
-                if any(w in _oname(o) for w in words)]
+                if any(_tok_in_name(w, _oname(o)) for w in words)]
     if not all_line:
         return (None, False, "")
     _onpage_ids = {o.id for o in all_line
@@ -3718,7 +3729,7 @@ def _resolve_ad_line_offer(conv, page, local_images, url_images):
     # is trusted; otherwise fall through to the single/ensemble logic below.
     def _overlap(o):
         nm = _oname(o)
-        return sum(1 for w in words if w in nm)
+        return sum(1 for w in words if _tok_in_name(w, nm))
     _ranked = sorted(cands, key=_overlap, reverse=True)
     if (len(_ranked) >= 2 and _overlap(_ranked[0]) >= 2
             and _overlap(_ranked[0]) > _overlap(_ranked[1])
