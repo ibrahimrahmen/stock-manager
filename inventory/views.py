@@ -2574,7 +2574,7 @@ def _describe_product_image(product):
             return t.strip().lstrip("#:").strip()
         desc = _claude_generate(prompt, max_tokens=250, temperature=0.2,
                                 local_images=paths, max_images=10,
-                                model=_vision_model())
+                                model=_desc_model())
         desc = _clean_desc(desc)
         if desc:
             product.description = desc[:500]
@@ -2697,6 +2697,18 @@ def _vision_model_strong():
         return (_cfg("OPENAI_VISION_STRONG_MODEL", "")
                 or "gpt-6.1-terra").strip()
     return (_cfg("ANTHROPIC_VISION_STRONG_MODEL", "") or "claude-sonnet-5").strip()
+
+
+def _desc_model():
+    """Model that WRITES product/offer descriptions from their catalogue photos.
+    These descriptions are the ground truth the per-message photo matcher compares
+    against, so they are written with the STRONG vision model (gpt-6.1-terra on
+    OpenAI) for maximum accuracy — NOT the cheap per-message model. Descriptions
+    are generated rarely (on upload / a bulk pass), so the extra cost is tiny.
+    Override with OPENAI_DESC_MODEL if ever needed."""
+    if _agent_on():
+        return (_cfg("OPENAI_DESC_MODEL", "") or _vision_model_strong()).strip()
+    return _vision_model_strong()
 
 
 def _bot_vision_enabled():
@@ -20363,7 +20375,7 @@ def api_product_generate_description(request):
     try:
         text = _claude_generate(prompt, max_tokens=500, temperature=0.3,
                                 local_images=local_images, max_images=10,
-                                errbox=errs, model=_vision_model())
+                                errbox=errs, model=_desc_model())
     finally:
         for tp in tmp_paths:
             try:
@@ -20457,7 +20469,7 @@ def _generate_offer_description(offer, cap=10):
     errs = []
     text = _claude_generate(prompt, max_tokens=320, temperature=0.2,
                             local_images=photos, max_images=cap, errbox=errs,
-                            model=_vision_model())
+                            model=_desc_model())
     if not text:
         return None, ("; ".join(errs))[:200] or "no reply"
     return text.strip(), ""
