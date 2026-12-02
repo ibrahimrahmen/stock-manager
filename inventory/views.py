@@ -10081,7 +10081,13 @@ def _classify_intent_ai(conv):
         "Si le client vient d'une pub et écrit court, comprends-le par rapport à "
         "cette pub. Un même mot peut changer de sens selon ce qui précède.\n"
         "Choisis parmi exactement:\n"
-        "price = demande le prix / combien\n"
+        "price = demande le COÛT / combien ça COÛTE (prix en dinars). ATTENTION "
+        "au piège: « 9adeh/9adech/قداش/combien » suivi d'une MESURE n'est PAS un "
+        "prix. « 9adeh el 3ordh / 9adeh 3orthou / قداش العرض » = combien mesure sa "
+        "LARGEUR ; « 9adeh el toul / قداش الطول » = sa LONGUEUR ; « les mesures / "
+        "dimensions / mensurations » = c'est une question de MENSURATIONS du "
+        "vêtement → 'other' (un humain donne les mesures), JAMAIS price. "
+        "« combien ça coûte » = price ; « combien ça mesure » = other.\n"
         "availability = demande si c'est disponible (sans couleur/modèle précis)\n"
         "product = veut voir des produits, ou demande une couleur / un modèle / "
         "une variante précise\n"
@@ -10266,13 +10272,14 @@ def _classify_intent(conv):
     except Exception:
         _ai = None
     # PRICE safety net: a clear price keyword (bgdech / prix / 9adeh / بقداش...)
-    # must go to the PRICE agent — which gives the price or asks for a photo —
-    # and NEVER to the generic AI brain, which otherwise answers a dead-end
-    # "l'agent yjawebek 3al prix". So a price keyword overrides an AI guess of
-    # other / product / greeting (but not a real order/exchange/delivery intent).
+    # must go to the PRICE agent — which gives the price or asks for a photo.
+    # But TRUST luna's substantive call: a price KEYWORD now only overrides a bare
+    # 'greeting' mis-read (or when luna didn't run). It no longer overrides luna's
+    # 'other'/'product' — because « 9adeh el 3ordh » (combien mesure sa largeur) is
+    # a MEASUREMENT question luna rightly reads as 'other', and forcing it to price
+    # here gave the customer a price when they asked for the width. Let luna decide.
     try:
-        if _has_price_kw((text or "").lower()) and (
-                not _ai or _ai[0] in ("other", "product", "greeting")):
+        if _has_price_kw((text or "").lower()) and (not _ai or _ai[0] == "greeting"):
             return ("price", "🏷️ prix")
     except Exception:
         pass
