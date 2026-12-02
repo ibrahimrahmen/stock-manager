@@ -164,10 +164,10 @@ function methodLabel(by){ return ({ad:'🔗 lien de la pub',ad_text:'📣 prix �
   ask_photo:'🙈 pas sûr → demande une photo',need_analysis:'photo à analyser',
   not_price:'pas une question de prix'}[by])||by||'—'; }
 // 📤 one-click SEND of the bot's proposition to the customer (manual, confirmed).
-function sendBtn(id, text){
+function sendBtn(id, text, label){
   if(!text) return '';
   return '<button class="sendbtn" data-sid="'+id+'" data-txt="'
-    +encodeURIComponent(text)+'">📤 Envoyer au client</button>';
+    +encodeURIComponent(text)+'">📤 '+esc(label||'Envoyer au client')+'</button>';
 }
 wall.addEventListener('click', async (e)=>{
   const btn=e.target.closest('.sendbtn'); if(!btn) return;
@@ -233,7 +233,19 @@ function analysisHtml(tr, id){
   h+='<div class="anreply '+(ok?'ok':'ask')+'">'+(ok?'✅ ':'📷 ')+esc(tr.reply)+'</div>';
   h+='<div class="anmeta">Méthode : <b>'+esc(methodLabel(tr.resolved_by))
      +'</b> · coût : '+esc(tr.cost_est||'0')+' · rien envoyé</div>';
-  if(ok && id) h+=sendBtn(id, tr.reply);
+  if(ok && id){
+    // LOOK-ALIKE: two near-identical products at different prices — show BOTH as
+    // one-tap send buttons so the operator picks the right price (luna won't
+    // auto-send a guess on these).
+    if(tr.price_options && tr.price_options.length>1){
+      h+='<div class="anmeta" style="color:var(--amber);margin-top:4px;">⚠️ Produits qui se ressemblent — choisis le bon prix :</div>';
+      tr.price_options.forEach(o=>{
+        h+=sendBtn(id, o.reply, 'Envoyer « '+o.name+' — '+o.price+' Dt »');
+      });
+    } else {
+      h+=sendBtn(id, tr.reply);
+    }
+  }
   h+='</div>';
   return h;
 }

@@ -1057,17 +1057,63 @@ def _price_agent_trace(conv, page, allow_vision=True, allow_photo_tiers=True,
         if not _price or _price <= 0:
             _price = offer.bundle_price
         if _price and _price > 0:
-            trace["reply"] = "%s %s Dt + %s dt livraison" % (
-                offer.name, _fmt_price_dt(_price), _LIVRAISON_FEE_DT)
-            # A customer who sent a PHOTO (no price question typed) wants both: the
-            # price AND how to order. So add the how-to-order line — answer both at
-            # once instead of making them ask again.
-            if has_photo and not price_kw and not avail_kw:
-                trace["reply"] += (" 🤍\nBech t3adi commande ab3athelna taille, "
-                                   "adresse w noumrou 🤍")
+            def _order_tail(_r):
+                # A customer who sent a PHOTO (no price question typed) wants both:
+                # the price AND how to order. Add the how-to-order line so we answer
+                # both at once instead of making them ask again.
+                if has_photo and not price_kw and not avail_kw:
+                    return _r + (" 🤍\nBech t3adi commande ab3athelna taille, "
+                                 "adresse w noumrou 🤍")
+                return _r
+
+            trace["reply"] = _order_tail("%s %s Dt + %s dt livraison" % (
+                offer.name, _fmt_price_dt(_price), _LIVRAISON_FEE_DT))
             trace["resolved_by"] = by
             trace["cost_est"] = ("~0,01–0,03 DT" if by == "vision"
                                  else "0 DT (gratuit)")
+            # LOOK-ALIKE DISAMBIGUATION: a Vision match often has a near-identical
+            # sibling at a DIFFERENT price (e.g. two black TNF jackets, 99 vs 119).
+            # When the visual shortlist held such an alternate, expose BOTH as
+            # one-tap send options so the human picks the right price — and the
+            # auto-sender holds (never silently quotes one price for a look-alike).
+            if by == "vision":
+                def _price_of(_o):
+                    try:
+                        _p = (_o.price_for_page(page) if page else None)
+                    except Exception:
+                        _p = None
+                    if not _p or _p <= 0:
+                        _p = _o.bundle_price
+                    return _p if (_p and _p > 0) else None
+
+                _opts = [{"name": offer.name, "price": _fmt_price_dt(_price),
+                          "reply": trace["reply"]}]
+                for _cn in (trace.get("vision_candidates") or []):
+                    if len(_opts) >= 3:
+                        break
+                    _cn = str(_cn).strip()
+                    if not _cn or _cn.lower() == offer.name.strip().lower():
+                        continue
+                    _co = (Offer.objects.filter(name__iexact=_cn,
+                                                is_active=True).first()
+                           or Offer.objects.filter(name__iexact=_cn).first())
+                    if not _co:
+                        continue
+                    _cp = _price_of(_co)
+                    if not _cp:
+                        continue
+                    _cpf = _fmt_price_dt(_cp)
+                    # Only an alternate at a DIFFERENT price is a real ambiguity.
+                    if _cpf == _fmt_price_dt(_price):
+                        continue
+                    if any(x["name"] == _co.name for x in _opts):
+                        continue
+                    _opts.append({
+                        "name": _co.name, "price": _cpf,
+                        "reply": _order_tail("%s %s Dt + %s dt livraison" % (
+                            _co.name, _cpf, _LIVRAISON_FEE_DT))})
+                if len(_opts) > 1:
+                    trace["price_options"] = _opts
         else:
             offer = None  # product found but no price -> ask for photo
 
@@ -2367,6 +2413,12 @@ def _delayed_price_autoreply(conv_id, page_id, sender_id, platform=""):
                 _vscore = _tr.get("vision_score")
                 _vision_ok = (_by == "vision" and _vscore is not None
                               and _vscore >= VISION_ESCALATE_SCORE)
+                # LOOK-ALIKE HOLD: the photo matched one of several near-identical
+                # products at DIFFERENT prices (price_options). Never auto-send a
+                # guessed price — leave it on the wall for a human to pick the
+                # right one. (A human-reviewed send from the wall is still fine.)
+                if _tr.get("price_options") and len(_tr["price_options"]) > 1:
+                    return
                 _is_price_ans = _by in ("ad", "ad_text", "fingerprint") or _vision_ok
                 if _is_price_ans and _ans:
                     if _messenger_send_text(page_id, sender_id, _ans, platform):
