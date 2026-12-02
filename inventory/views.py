@@ -6413,6 +6413,89 @@ def _openai_generate(prompt, max_tokens=1024, temperature=0.0, cached_prefix=Non
     return _claude_fallback("→ bascule Claude")
 
 
+def _transcribe_voice_note(audio_url, timeout=20):
+    """Download a Meta voice-note (audio attachment) and transcribe it with
+    OpenAI so luna can READ a vocal like a typed message — the transcript then
+    flows through the normal decider/reply pipeline. Auto-detects the language
+    (Tunisian customers mix Arabic + French). Returns the transcript, or "" on
+    ANY failure (the caller then falls back to the '🎤 Message vocal' marker and
+    a human handles it). Best-effort, never raises."""
+    import urllib.request as _ureq
+    import json as _json
+    api_key = _cfg("OPENAI_API_KEY", "").strip()
+    if not api_key or not audio_url:
+        return ""
+    # 1) Download the audio from Meta's (temporary, signed) CDN url.
+    try:
+        _rq = _ureq.Request(audio_url, headers={"User-Agent": "Mozilla/5.0"})
+        with _ureq.urlopen(_rq, timeout=timeout) as _r:
+            audio = _r.read()
+    except Exception:
+        return ""
+    if not audio or len(audio) > 24 * 1024 * 1024:  # OpenAI caps at 25 MB
+        return ""
+    model = (_cfg("OPENAI_TRANSCRIBE_MODEL", "").strip()
+             or "gpt-4o-mini-transcribe")
+    import uuid as _uuid
+    boundary = "----lunavoice" + _uuid.uuid4().hex
+    # Meta serves IG/FB voice as mp4/aac; map a few by extension, default mp4.
+    _fname, _ctype = "voice.mp4", "audio/mp4"
+    _lu = audio_url.lower()
+    if ".ogg" in _lu or ".oga" in _lu:
+        _fname, _ctype = "voice.ogg", "audio/ogg"
+    elif ".mp3" in _lu:
+        _fname, _ctype = "voice.mp3", "audio/mpeg"
+    elif ".m4a" in _lu:
+        _fname, _ctype = "voice.m4a", "audio/mp4"
+    elif ".wav" in _lu:
+        _fname, _ctype = "voice.wav", "audio/wav"
+
+    def _model_part(mname):
+        return (("--" + boundary + "\r\n"
+                 "Content-Disposition: form-data; name=\"model\"\r\n\r\n"
+                 + mname + "\r\n").encode("utf-8"))
+
+    def _build(mname):
+        b = _model_part(mname)
+        b += ("--" + boundary + "\r\n"
+              "Content-Disposition: form-data; name=\"file\"; filename=\""
+              + _fname + "\"\r\n"
+              "Content-Type: " + _ctype + "\r\n\r\n").encode("utf-8")
+        b += audio + b"\r\n"
+        b += ("--" + boundary + "--\r\n").encode("utf-8")
+        return b
+
+    def _post(mname):
+        req = _ureq.Request(
+            "https://api.openai.com/v1/audio/transcriptions",
+            data=_build(mname), method="POST")
+        req.add_header("Authorization", "Bearer " + api_key)
+        req.add_header("Content-Type",
+                       "multipart/form-data; boundary=" + boundary)
+        with _ureq.urlopen(req, timeout=timeout) as resp:
+            rd = _json.loads(resp.read().decode("utf-8"))
+        return (rd.get("text") or "").strip()
+
+    try:
+        return _post(model)
+    except Exception as e:
+        es = ""
+        try:
+            es = (e.read().decode("utf-8", "replace")
+                  if hasattr(e, "read") else str(e))
+        except Exception:
+            es = str(e)
+        _esl = es.lower()
+        # Model not on this account → retry once on the always-available whisper-1.
+        if model != "whisper-1" and ("model" in _esl or "not found" in _esl
+                                     or "does not exist" in _esl):
+            try:
+                return _post("whisper-1")
+            except Exception:
+                return ""
+        return ""
+
+
 def _vision_model():
     """Model for the photo-identification steps (describe + pick + classify).
     When the agent runs on OpenAI (_agent_on) this returns a GPT vision model so
@@ -11369,6 +11452,112 @@ def api_debug_conv(request):
         "messages": _g(c, "messages", []),
     }
     return JsonResponse({"status": "ok", "conv": data},
+                        json_dumps_params={"ensure_ascii": False, "indent": 2})
+
+
+@login_required(login_url="/login/")
+def api_recover_vocal(request):
+    """Recover a voice note (or other attachment) the webhook missed, by
+    re-reading the Meta conversation via the Graph API, transcribing any audio
+    with OpenAI, and — with ?save=1 — storing the transcript so it shows on the
+    wall. Superuser only. ?pk=<conv>. Reusable for any missed vocal, not just
+    this one. Read-only unless ?save=1."""
+    if not request.user.is_superuser:
+        return JsonResponse({"status": "error", "message": "Accès refusé."}, status=403)
+    import urllib.request as _ureq
+    import json as _json
+    from .models import MessengerConversation
+    pk = (request.GET.get("pk") or "").strip()
+    c = MessengerConversation.objects.filter(pk=pk).first() if pk else None
+    if not c:
+        return JsonResponse({"status": "error", "message": "introuvable"}, status=404)
+    token = _messenger_page_token(c.page_id)
+    if not token:
+        return JsonResponse({"status": "error",
+                             "message": "pas de token pour cette page"}, status=400)
+    host = ("graph.instagram.com" if c.platform == "instagram"
+            else "graph.facebook.com")
+    plat_q = "instagram" if c.platform == "instagram" else "messenger"
+
+    def _fetch(fields):
+        # me/conversations so an aliased IG token (stored under the new id)
+        # matches the node it owns.
+        url = (f"https://{host}/v21.0/me/conversations"
+               f"?platform={plat_q}&user_id={c.sender_id}"
+               f"&fields={fields}&access_token={_ureq.quote(token, safe='')}")
+        with _ureq.urlopen(url, timeout=15) as resp:
+            return _json.loads(resp.read().decode("utf-8"))
+
+    data, err = None, ""
+    for flds in ("id,messages{id,created_time,from,message,"
+                 "attachments{file_url,mime_type,name,image_data,video_data}}",
+                 "id,messages{id,created_time,from,message,attachments}"):
+        try:
+            data = _fetch(flds)
+            err = ""
+            break
+        except Exception as e:
+            try:
+                err = (e.read().decode("utf-8", "replace")[:300]
+                       if hasattr(e, "read") else str(e))
+            except Exception:
+                err = str(e)
+    if data is None:
+        return JsonResponse({"status": "error", "message": "Graph API: " + err},
+                            status=502)
+
+    found = []
+    for thread in data.get("data", []):
+        for m in (thread.get("messages", {}) or {}).get("data", []):
+            frm = str((m.get("from") or {}).get("id") or "")
+            for a in ((m.get("attachments") or {}).get("data") or []):
+                u = (a.get("file_url")
+                     or (a.get("video_data") or {}).get("url")
+                     or (a.get("image_data") or {}).get("url") or "")
+                found.append({
+                    "mid": m.get("id"),
+                    "is_customer": frm == str(c.sender_id),
+                    "mime": a.get("mime_type") or "",
+                    "name": a.get("name") or "",
+                    "url": u,
+                    "text": m.get("message") or "",
+                    "ts": m.get("created_time") or "",
+                })
+
+    def _is_audio(f):
+        mt = (f["mime"] or "").lower()
+        nm = (f["name"] or "").lower()
+        u = (f["url"] or "").lower()
+        return ("audio" in mt
+                or nm.endswith((".mp4", ".m4a", ".aac", ".ogg", ".oga",
+                                ".mp3", ".wav", ".amr"))
+                or "audioclip" in u or "/audio" in u)
+
+    cand = [f for f in found if f["is_customer"] and f["url"] and _is_audio(f)]
+    if not cand:  # fall back to any customer attachment with a url
+        cand = [f for f in found if f["is_customer"] and f["url"]]
+    transcript, used = "", None
+    if cand:
+        used = cand[0]
+        try:
+            transcript = _transcribe_voice_note(used["url"])
+        except Exception:
+            transcript = ""
+    saved = False
+    if transcript and str(request.GET.get("save") or "") in ("1", "true", "yes"):
+        msgs = c.messages or []
+        if not any(m.get("mid") == used.get("mid") for m in msgs):
+            msgs.append({
+                "from": "user", "text": "🎤 " + transcript, "images": [],
+                "ts": str(used.get("ts") or ""), "mid": used.get("mid") or "",
+                "audio": [used["url"]], "recovered": True,
+            })
+            c.messages = msgs
+            c.save()
+            saved = True
+    return JsonResponse({"status": "ok", "transcript": transcript,
+                         "used": used, "saved": saved,
+                         "attachments_found": found},
                         json_dumps_params={"ensure_ascii": False, "indent": 2})
 
 
@@ -25882,7 +26071,18 @@ def api_messenger_webhook(request):
                 if _audio:
                     _media_extra["audio"] = _audio
                     if not (text or "").strip() and not images:
-                        text = "🎤 Message vocal"
+                        # Let luna READ the vocal: transcribe it so it flows through
+                        # the normal decider/reply pipeline exactly like a typed
+                        # message. On any failure we keep the plain marker and a
+                        # human handles it. The "🎤 " prefix keeps it visibly a
+                        # vocal on the wall while still carrying the words.
+                        _vtxt = ""
+                        if not is_echo:
+                            try:
+                                _vtxt = _transcribe_voice_note(_audio[0])
+                            except Exception:
+                                _vtxt = ""
+                        text = ("🎤 " + _vtxt) if _vtxt else "🎤 Message vocal"
                 elif _video:
                     _media_extra["video"] = _video
                     if not (text or "").strip() and not images:
