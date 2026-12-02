@@ -699,7 +699,13 @@ def _customer_burst_text(conv):
     parts = []
     had_photo = False
     seen_user = False
-    for m in reversed(conv.messages or []):
+    # Walk the thread in REAL (chronological) order so an out-of-order page echo
+    # wedged between the customer's bubbles can't truncate or split the burst.
+    try:
+        _src = _clean_conversation_messages(conv.messages or [])
+    except Exception:
+        _src = list(conv.messages or [])
+    for m in reversed(_src):
         frm = m.get("from", "")
         if frm == "user":
             seen_user = True
@@ -9765,7 +9771,19 @@ def _classify_intent_ai(conv):
     except Exception:
         pass
     lines, has_client = [], False
-    for m in (conv.messages or [])[-10:]:
+    # Read the thread in REAL (chronological) order, de-duplicated — NOT the raw
+    # stored list. The raw list is jumbled: a reply we send carries no timestamp
+    # so it sits BEFORE the customer's next message, and Meta re-delivers echoes
+    # out of order. Feeding that scrambled transcript made luna misread the
+    # context (e.g. see our price BEFORE the client's question). Ordering it first
+    # is what lets "USE LE CONTEXTE" in the prompt actually work. Take the last 12
+    # of the CLEANED thread so the real recent exchange fills the window (echoes
+    # no longer push the client's message out of view).
+    try:
+        _ordered = _clean_conversation_messages(conv.messages or [])
+    except Exception:
+        _ordered = list(conv.messages or [])
+    for m in _ordered[-12:]:
         frm = m.get("from", "")
         txt = (m.get("text") or "").strip()
         if not txt:
