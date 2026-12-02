@@ -6420,9 +6420,11 @@ def _messenger_send_action(page_id, recipient_id, action="typing_on",
         return False
 
 
-def _messenger_react(page_id, recipient_id, message_id, reaction="love",
+def _messenger_react(page_id, recipient_id, message_id, reaction="❤️",
                      platform="messenger"):
-    """React to a CUSTOMER's message with an emoji (❤️ = 'love', 👍 = 'like'…)
+    """React to a CUSTOMER's message with an emoji. Meta's Send API wants the
+    actual UNICODE EMOJI as the `reaction` value (❤️ / 👍 …), NOT a word like
+    'love' (that returns error #100 « réaction non valide »).
     via the Meta Send API's sender_action:react — a warm acknowledgement without
     sending another text, so the thread isn't spammed and the client isn't left
     on read. Returns (ok, error). Best-effort, never raises. Needs the message's
@@ -6456,7 +6458,7 @@ def _messenger_react(page_id, recipient_id, message_id, reaction="love",
         return False, _reason
 
 
-def _react_and_mark(conv, page_id, sender_id, mid, reaction="love",
+def _react_and_mark(conv, page_id, sender_id, mid, reaction="❤️",
                     platform="messenger"):
     """React ❤️ to a customer message AND record it on the conversation as a
     page 'reaction' line, so the wall counts the chat as RÉPONDU (not left on
@@ -6467,8 +6469,9 @@ def _react_and_mark(conv, page_id, sender_id, mid, reaction="love",
         ok, err = False, str(e)[:200]
     if ok:
         try:
-            _emoji = {"love": "❤️", "like": "👍", "smile": "😊",
-                      "wow": "😮", "sad": "😢", "angry": "😠"}.get(reaction, "❤️")
+            _emoji = ({"love": "❤️", "like": "👍", "smile": "😊", "wow": "😮",
+                       "sad": "😢", "angry": "😠"}.get(reaction)
+                      or reaction or "❤️")
             mm = conv.messages or []
             mm.append({"from": "page", "text": _emoji, "reaction": True,
                        "react_to": str(mid), "ts": "", "mid": ""})
@@ -11849,7 +11852,7 @@ def api_react_conv(request, pk):
         return JsonResponse({"status": "error",
                              "message": "aucun message client avec un mid (impossible de réagir)."},
                             status=400)
-    reaction = (request.GET.get("r") or "love").strip() or "love"
+    reaction = (request.GET.get("r") or "❤️").strip() or "❤️"
     ok, err = _react_and_mark(conv, str(conv.page_id or ""),
                               str(conv.sender_id or ""), mid, reaction,
                               conv.platform or "messenger")
@@ -27177,7 +27180,7 @@ def api_messenger_webhook(request):
                         if _react_mid:
                             try:
                                 _react_and_mark(conv, page_id, sender_id,
-                                                _react_mid, "love", platform)
+                                                _react_mid, "❤️", platform)
                             except Exception:
                                 pass
                             _faq_fired = True  # handled by a reaction; send no text
