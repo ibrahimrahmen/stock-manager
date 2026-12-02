@@ -732,6 +732,40 @@ def _order_agent_line(conv):
     return "Bech nkamlou el commande 🤍 ab3athelna %s 🤍" % " w ".join(_labels)
 
 
+def _warm_reply(conv, reply):
+    """Greet back when the CUSTOMER greeted. A « Salm 🥰 » + « Prix » should get
+    « Salem 🤍 … 119 Dt … », not a cold bare price. Only prepends a warm greeting
+    when the customer's latest burst actually opens with one AND the reply doesn't
+    already start with a greeting (no double « Salem Salem »). Language-matched."""
+    if not reply:
+        return reply
+    import re as _re
+    try:
+        text, _ = _customer_burst_text(conv)
+    except Exception:
+        text = ""
+    # salem-family (slm, salm, salem, salam, aslema, asslema, 3aslema…) + FR/EN/AR.
+    _greet = _re.search(
+        r"(?:^|\s|[🥰😍🤍❤️😊👋🤗💕✨])"
+        r"(?:3?a?s{1,2}[a3e]?l[ae]?m[ae]?|bonjour|bonsoir|salut|hello|\bhi\b|"
+        r"سلام|سلم|اسلامة|السلام|عسلامة|صباح|مساء)(?![a-z])",
+        text or "", _re.IGNORECASE)
+    if not _greet:
+        return reply
+    _r = reply.lstrip()
+    _rl = _r.lower()
+    if (_rl.startswith(("salem", "salam", "aslema", "asslema", "bonjour",
+                        "bonsoir", "salut", "سلام", "اسلامة", "عسلامة"))):
+        return reply  # already greets
+    try:
+        lang = _customer_lang(conv)
+    except Exception:
+        lang = "tn"
+    g = ("Bonjour 🤍 " if lang == "fr"
+         else "سلام 🤍 " if lang == "ar" else "Salem 🤍 ")
+    return g + _r
+
+
 def _customer_burst_text(conv):
     """The customer's most recent contiguous burst of messages (texts joined),
     skipping our trailing replies. Customers split one question across bubbles,
@@ -2556,6 +2590,10 @@ def _delayed_price_autoreply(conv_id, page_id, sender_id, platform=""):
                     pass
                 _by = _tr.get("resolved_by")
                 _ans = _tr.get("reply") or ""
+                try:
+                    _ans = _warm_reply(_c, _ans)  # greet back if the client greeted
+                except Exception:
+                    pass
                 # A real PRICE answer (ad / ad_text / fingerprint) sends on any
                 # pass. A PHOTO (Vision) match AUTO-SENDS too, but ONLY when it is
                 # confident (correspondence >= 90%) — below that it stays
@@ -11516,7 +11554,8 @@ def api_conversations_live(request):
             "mins_ago": mins,
             "msgs": recent,
             "has_photo": bool(tr.get("has_photo")),
-            "suggest": tr.get("reply", ""),
+            "suggest": (_warm_reply(c, tr.get("reply", "")) if tr.get("reply")
+                        else tr.get("reply", "")),
             "suggest_by": tr.get("resolved_by", ""),
             "suggest_source": _guess_source_label(tr),
             "router": tr.get("router_note", ""),
@@ -27046,6 +27085,11 @@ def api_messenger_webhook(request):
                             except Exception:
                                 pass
                             _ans = ""  # handled by the delayed resolver, not inline
+                        if _ans:
+                            try:
+                                _ans = _warm_reply(conv, _ans)  # greet back if greeted
+                            except Exception:
+                                pass
                         if _ans:
                             # Don't send the SAME canned line twice in a row, but
                             # scope the check to the RECENT window only — otherwise
