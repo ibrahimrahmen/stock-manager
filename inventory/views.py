@@ -11613,6 +11613,13 @@ def api_conversations_live(request):
     kept = []
     for c in qs:
         msgs = c.messages or []
+        # « Fait ✓ » — staff marked this chat handled. Keep it OFF the wall
+        # until the customer sends a NEW message (their message count rises
+        # past the mark we stored). Our own replies / Meta echoes don't change
+        # the customer count, so they never un-hide a cleared chat.
+        _wd = getattr(c, "wall_done_uc", 0) or 0
+        if _wd and _customer_msg_count(msgs) <= _wd:
+            continue
         # Which page texts appear MORE THAN ONCE = Meta echoes of our own sends.
         # (A human team reply has unique text, so it is NOT treated as an echo.)
         _pcount = {}
@@ -12002,6 +12009,49 @@ def api_react_conv(request, pk):
                               conv.platform or "messenger")
     return JsonResponse({"status": "ok" if ok else "error",
                          "reacted": ok, "mid": mid, "error": err})
+
+
+def _customer_msg_count(msgs):
+    """How many REAL customer messages the chat holds (text or a real photo).
+    Used by the wall's « Fait ✓ » (mark-done) feature: we remember this count
+    when staff clear a chat, and un-hide it once a NEW customer message bumps
+    the count higher. Deduped on ingest, so it only grows on genuine new
+    customer activity — never on our own replies or Meta echoes."""
+    n = 0
+    for m in (msgs or []):
+        if m.get("from") != "user":
+            continue
+        if (m.get("text") or "").strip() or [
+                u for u in (m.get("images") or []) if u and u != "local"]:
+            n += 1
+    return n
+
+
+@csrf_exempt
+@login_required(login_url="/login/")
+def api_conv_done(request, pk):
+    """« Fait ✓ » — staff marks a chat handled, so it drops off the À répondre
+    wall. We store the current customer-message count; the chat stays hidden
+    until the customer sends a NEW message (which bumps the count past it) and
+    it reappears on its own. POST ?undo=1 un-marks it. Superuser only."""
+    if not request.user.is_superuser:
+        return JsonResponse({"status": "error", "message": "Accès refusé."}, status=403)
+    from .models import MessengerConversation
+    conv = MessengerConversation.objects.filter(pk=pk).first()
+    if not conv:
+        return JsonResponse({"status": "error", "message": "introuvable"}, status=404)
+    _undo = str(request.GET.get("undo") or request.POST.get("undo") or "") in (
+        "1", "true", "yes")
+    if _undo:
+        conv.wall_done_uc = 0
+    else:
+        conv.wall_done_uc = _customer_msg_count(conv.messages or [])
+    try:
+        conv.save(update_fields=["wall_done_uc", "updated_at"])
+    except Exception:
+        conv.save()
+    return JsonResponse({"status": "ok", "done": (not _undo),
+                         "wall_done_uc": conv.wall_done_uc})
 
 
 @csrf_exempt

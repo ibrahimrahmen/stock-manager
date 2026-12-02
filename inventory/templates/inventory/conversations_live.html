@@ -93,6 +93,11 @@
   .corrbtn{border:0.5px solid var(--border);background:var(--bluebg,#eef4ff);color:var(--ink);
     border-radius:7px;padding:3px 8px;font-size:11px;cursor:pointer;margin:2px 2px 0 0;}
   .corrbtn:hover{border-color:var(--blue,#2563eb);}
+  .donebtn{border:0.5px solid var(--border);background:var(--greenbg,#e8f5ec);
+    color:var(--green,#16a34a);border-radius:7px;padding:3px 10px;font-size:11.5px;
+    font-weight:600;cursor:pointer;line-height:1;margin-left:4px;white-space:nowrap;}
+  .donebtn:hover{border-color:var(--green,#16a34a);}
+  .donebtn:disabled{opacity:.5;cursor:default;}
   .carPrev{display:flex;gap:6px;overflow-x:auto;margin-top:6px;padding-bottom:2px;}
   .carCard{flex:0 0 92px;border:0.5px solid var(--border);border-radius:8px;overflow:hidden;background:#fff;}
   .carCard img{width:92px;height:92px;object-fit:cover;display:block;}
@@ -162,6 +167,7 @@ const analyzing={};  // id -> true WHILE analysing, so the wall refresh keeps th
 function methodLabel(by){ return ({ad:'🔗 lien de la pub',ad_text:'📣 prix écrit dans la pub',
   fingerprint:'🧬 photo identique au catalogue',vision:'🤖 reconnu par IA (Vision)',
   vision_multi:'🤖 plusieurs produits reconnus (Vision)',
+  text:'🔤 produit reconnu d\'après le TEXTE du client',
   ask_photo:'🙈 pas sûr → demande une photo',need_analysis:'photo à analyser',
   not_price:'pas une question de prix'}[by])||by||'—'; }
 // 📤 one-click SEND of the bot's proposition to the customer (manual, confirmed).
@@ -230,7 +236,7 @@ function analysisHtml(tr, id){
       h+='<div class="anstep" style="padding-left:16px;opacity:.85;">📸 comparé aux photos de : '+list+'</div>';
     }
   });
-  const ok = ['ad','ad_text','fingerprint','vision','vision_multi'].includes(tr.resolved_by);
+  const ok = ['ad','ad_text','fingerprint','vision','vision_multi','text'].includes(tr.resolved_by);
   h+='<div class="anreply '+(ok?'ok':'ask')+'">'+(ok?'✅ ':'📷 ')+esc(tr.reply)+'</div>';
   h+='<div class="anmeta">Méthode : <b>'+esc(methodLabel(tr.resolved_by))
      +'</b> · coût : '+esc(tr.cost_est||'0')+' · rien envoyé</div>';
@@ -354,7 +360,7 @@ function footer(r){
     if(r.order_reply) return '<div class="sg s-ok">🤖 '+esc(r.order_reply)+'</div>'+sendBtn(r.id,r.order_reply);
   }
   if((r.intent==='price'||r.intent==='availability') && r.is_price_q){
-    const realAns=['ad','ad_text','fingerprint','vision'].includes(r.suggest_by);
+    const realAns=['ad','ad_text','fingerprint','vision','text'].includes(r.suggest_by);
     let h='<div class="sg '+suggClass(r.suggest_by)+'">🤖 '+esc(r.suggest)+'</div>';
     // ALWAYS say where the guess came from (ad name / ad text / identical photo /
     // Vision + which model + which catalogue photos) — so a guess is never a
@@ -390,7 +396,9 @@ function fbBar(r){
     +'" data-fsug="'+encodeURIComponent(sug)+'">'+lbl+'</button>';
   const note=cur?(cur==='ok'?'✅ noté correct':'❌ noté faux'):'le décideur a-t-il raison ?';
   return '<div class="fbbar"><span class="fbnote">'+note+'</span>'
-    +mk('ok','✅','fb-ok')+mk('bad','❌','fb-bad')+'</div>';
+    +mk('ok','✅','fb-ok')+mk('bad','❌','fb-bad')
+    +'<button class="donebtn" data-did="'+r.id+'" title="Marquer traité — retirer du mur (revient si le client réécrit)">Fait ✓</button>'
+    +'</div>';
 }
 const FB_INTENTS=[['price','prix'],['availability','dispo'],['product','produit'],
   ['delivery','livraison'],['order','commande'],['exchange','échange'],
@@ -404,6 +412,23 @@ async function sendFb(id, v, intent, sug, correct){
   }catch(err){}
 }
 wall.addEventListener('click', async (e)=>{
+  // « Fait ✓ » -> mark the chat handled and remove it from the wall. It comes
+  // back on its own only if the customer sends a NEW message.
+  const done=e.target.closest('.donebtn');
+  if(done){
+    const id=done.dataset.did;
+    done.disabled=true; done.textContent='…';
+    try{
+      const r=await fetch('/api/conv-done/'+id+'/',{method:'POST',credentials:'include'});
+      const j=await r.json();
+      if(j && j.status==='ok'){
+        const cardEl=done.closest('.cv');
+        if(cardEl){ cardEl.style.transition='opacity .2s'; cardEl.style.opacity='0';
+          setTimeout(()=>{ if(cardEl.parentNode) cardEl.parentNode.removeChild(cardEl); },200); }
+      } else { done.disabled=false; done.textContent='Fait ✓'; }
+    }catch(err){ done.disabled=false; done.textContent='Fait ✓'; }
+    return;
+  }
   // ❌ -> ask the CORRECT agent (becomes a lesson). ✅ -> record directly.
   const pick=e.target.closest('.corrbtn');
   if(pick){

@@ -1695,6 +1695,15 @@ class MessengerConversation(models.Model):
         help_text="Whether the deferred Gemini address/product pass has run.")
     status          = models.CharField(max_length=20, choices=STATUS_CHOICES,
         default=NEW, db_index=True)
+    # Staff marked this chat « Fait ✓ » on the À répondre wall. We store the
+    # COUNT of customer messages at that moment: the chat is hidden from the
+    # wall while the current customer-message count is <= this number. A NEW
+    # customer message bumps the count higher, so the chat automatically
+    # reappears (our own replies / Meta echoes don't change the customer count,
+    # so they never un-hide it). 0 = not marked done.
+    wall_done_uc    = models.IntegerField(default=0, db_index=True,
+        help_text="Customer-message count when staff marked the chat 'Fait' on "
+        "the wall; hidden while current count <= this. 0 = not marked.")
     created_at      = models.DateTimeField(auto_now_add=True)
     updated_at      = models.DateTimeField(auto_now=True)
 
