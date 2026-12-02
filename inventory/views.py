@@ -2811,6 +2811,129 @@ def _delivery_promise_tn(now=None, lang="tn"):
     return f"Touselek nchallah {days} 🤍"
 
 
+def _delivery_confirmed_reply(lang, promise):
+    """Reply for a CONFIRMÉE order asked about delivery: confirmed + the window."""
+    if lang == "fr":
+        return "Votre commande est confirmée ✅ on la prépare — " + promise
+    if lang == "ar":
+        return "طلبك مأكّد ✅ قاعدين نحضّروه — " + promise
+    return "Commandtek confirmée ✅ na3mlouha w " + promise
+
+
+def _delivery_encours_reply(lang, livreur, tel):
+    """Reply for an EN COURS order: it's on its way, the livreur will call."""
+    liv = (livreur or "").strip()
+    tel = (tel or "").strip()
+    if lang == "fr":
+        who = ""
+        if liv:
+            who = " le livreur %s%s va vous appeler," % (
+                liv, (" (%s)" % tel) if tel else "")
+        return "Votre commande est en route 🚚%s elle arrive aujourd'hui ou demain inchallah 🤍" % who
+    if lang == "ar":
+        who = ""
+        if liv:
+            who = " الليفرور %s%s باش يكلّمك،" % (
+                liv, (" (%s)" % tel) if tel else "")
+        return "طلبك في الطريق 🚚%s يوصلك اليوم ولا غدوة إن شاء الله 🤍" % who
+    who = ""
+    if liv:
+        who = " el livreur %s%s bch ykallmek," % (
+            liv, (" (%s)" % tel) if tel else "")
+    return "Commandtek fi tri9 🚚%s touselek lyoum walla ghodwa nchallah 🤍" % who
+
+
+def _delivery_agent(conv):
+    """DELIVERY agent. Decides whether a delivery question is PRE-ORDER ('if I
+    order now, when?') or TRACKING an order the customer already placed, then
+    answers accordingly. Finds the order by phone (from the chat) + page (or the
+    order already linked to this/a past conversation of the same sender).
+
+      - no order / NON_CONFIRMÉE -> the delivery-window promise        (AUTO-send)
+      - CONFIRMÉE / EN COURS      -> a status reply                     (PROPOSE)
+      - any other status (au magasin, livrée, injoignable, retour,
+        retourné, annulée, …)     -> stay SILENT, a human handles it
+
+    Returns {reply, mode: 'auto'|'propose'|'silent', status, order_id, livreur}.
+    Never raises.
+    """
+    from .models import Order, Customer, MessengerConversation as _MC
+    lang = _customer_lang(conv)
+    promise = _delivery_promise_tn(lang=lang) or ""
+    out = {"reply": promise, "mode": "auto", "status": "none",
+           "order_id": None, "livreur": ""}
+
+    order = None
+    # 1) order linked directly to THIS conversation
+    try:
+        if getattr(conv, "pending_order_id", None):
+            order = conv.pending_order
+    except Exception:
+        order = None
+    # 2) by the customer's phone (scan the whole chat) on the SAME page first
+    if order is None:
+        phone = ""
+        try:
+            phone = _extract_tn_phone(" ".join(
+                (m.get("text") or "") for m in (conv.messages or []))) or ""
+        except Exception:
+            phone = ""
+        if phone:
+            try:
+                _cust = Customer.objects.filter(phone=phone).first()
+                if _cust:
+                    sp_id = MESSENGER_PAGE_TO_SALESPAGE.get(
+                        str(getattr(conv, "page_id", "") or ""),
+                        MESSENGER_DEFAULT_SALESPAGE)
+                    _active = [Order.NON_CONFIRMEE, Order.CONFIRMEE,
+                               Order.EN_COURS, Order.AU_MAGASIN, Order.RETURNING,
+                               Order.INJOIGNABLE, Order.RAPPELER]
+                    _q = _cust.orders.all()
+                    _qp = _q.filter(sales_page_id=sp_id)
+                    order = (
+                        _qp.filter(status__in=_active).order_by("-created_at").first()
+                        or _qp.order_by("-created_at").first()
+                        or _q.filter(status__in=_active).order_by("-created_at").first()
+                        or _q.order_by("-created_at").first())
+            except Exception:
+                order = None
+    # 3) a returning customer with no phone in THIS chat: a past conversation of
+    #    the same sender may already carry the order.
+    if order is None:
+        try:
+            _past = (_MC.objects
+                     .filter(sender_id=conv.sender_id, page_id=conv.page_id,
+                             pending_order__isnull=False)
+                     .exclude(pk=getattr(conv, "pk", None))
+                     .order_by("-updated_at").first())
+            if _past and _past.pending_order_id:
+                order = _past.pending_order
+        except Exception:
+            order = None
+
+    if order is None:
+        return out  # PRE-ORDER: the window promise, auto
+
+    out["order_id"] = order.id
+    out["status"] = order.status
+    st = order.status
+
+    if st == Order.NON_CONFIRMEE:
+        # Owner: NON_CONFIRMÉE gets the SAME auto reply as no-order.
+        out.update(reply=promise, mode="auto")
+    elif st == Order.CONFIRMEE:
+        out.update(reply=_delivery_confirmed_reply(lang, promise), mode="propose")
+    elif st == Order.EN_COURS:
+        liv = (getattr(order, "navex_livreur", "") or "").strip()
+        tel = (getattr(order, "navex_livreur_tel", "") or "").strip()
+        out.update(reply=_delivery_encours_reply(lang, liv, tel),
+                   mode="propose", livreur=liv)
+    else:
+        # au_magasin / livree / injoignable / returning / returned / annulee / …
+        out.update(reply="", mode="silent")
+    return out
+
+
 # Sent once when a customer writes but hasn't given a phone number yet — invites
 # them to place an order by sending size, address and phone.
 MESSENGER_GREETING_AR = (
@@ -11112,9 +11235,17 @@ def api_conversations_live(request):
             except Exception:
                 order_stuck = False
         delivery_reply = ""
+        delivery_status = ""
         if intk == "delivery":
             try:
-                delivery_reply = _delivery_promise_tn(lang=_customer_lang(c))
+                _da = _delivery_agent(c)
+                delivery_status = _da.get("status") or ""
+                # Show a reply (with a send button) for auto (pre-order /
+                # non-confirmée) AND propose (confirmée / en cours). A 'silent'
+                # status (livrée / au magasin / injoignable / retour …) returns
+                # no reply, so the card falls through to the human/brain path.
+                if _da.get("mode") in ("auto", "propose"):
+                    delivery_reply = _da.get("reply") or ""
             except Exception:
                 delivery_reply = ""
         feedback_reply = ""
@@ -11188,6 +11319,7 @@ def api_conversations_live(request):
             "order_done": order_done,
             "order_stuck": order_stuck,
             "delivery_reply": delivery_reply,
+            "delivery_status": delivery_status,
             "feedback_reply": feedback_reply,
             "availability_reply": availability_reply,
             "carousel": carousel,
@@ -26591,7 +26723,17 @@ def api_messenger_webhook(request):
                             # asking to exchange) -> thank + graciously acknowledge.
                             _ans = _feedback_reply_tn(lang=_lang) or ""
                         elif _dint == "delivery":
-                            _ans = _delivery_promise_tn(lang=_lang) or ""
+                            # DELIVERY agent: pre-order / NON_CONFIRMÉE -> auto-send
+                            # the window promise. CONFIRMÉE / EN COURS -> PROPOSE on
+                            # the wall (don't auto-send). Any other status -> silent
+                            # (a human handles au magasin / livrée / injoignable /
+                            # retour / annulée).
+                            try:
+                                _da = _delivery_agent(conv)
+                            except Exception:
+                                _da = {"mode": "auto",
+                                       "reply": _delivery_promise_tn(lang=_lang) or ""}
+                            _ans = _da.get("reply") or "" if _da.get("mode") == "auto" else ""
                         elif _dint == "order":
                             # Buying signal ("بش نعدي كومند" / gave size+address):
                             # send the fixed how-to-order line (size, address,
