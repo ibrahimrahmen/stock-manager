@@ -11547,6 +11547,17 @@ def api_conversations_live(request):
                 break
         last_from = (last or {}).get("from", "")
         waiting = (last_from == "user")
+        # CLOSING ack: if the customer's last message is just a thank-you / « ok »
+        # / « wadha7 » / an emoji AFTER we've already replied, the chat is DONE —
+        # it needs no answer (luna reacts ❤️ to it). So it must NOT sit on the
+        # "à répondre" list. (This is the « luna répondu mais ça reste en attente »
+        # case: the customer's closing thanks came after our replies.)
+        if waiting:
+            try:
+                if _closing_react_mid(c):
+                    waiting = False
+            except Exception:
+                pass
         # Age from the LAST ACTUAL MESSAGE, not updated_at — a background poll /
         # Meta echo keeps bumping updated_at, which kept answered chats on the
         # wall forever. Fall back to updated_at only if no message carries a ts.
