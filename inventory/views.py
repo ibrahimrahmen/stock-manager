@@ -2362,6 +2362,12 @@ def _delayed_price_autoreply(conv_id, page_id, sender_id, platform=""):
                         _c.save(update_fields=["messages", "updated_at"])
                     return
                 if _by == "ask_photo" and _ans and _attempt == len(_waits) - 1:
+                    # Don't nag "envoie une photo" when the customer ALREADY sent
+                    # one as a STICKER (a product sticker luna just couldn't
+                    # identify) — asking for a photo then reads as not listening.
+                    # Leave it for a human instead (it's on the wall as waiting).
+                    if 0 <= _lu < len(msgs) and msgs[_lu].get("sticker"):
+                        return
                     if _messenger_send_text(page_id, sender_id, _ans, platform):
                         mm = _c.messages or []
                         mm.append({"from": "page", "text": _ans, "ts": "",
@@ -26026,16 +26032,31 @@ def api_messenger_webhook(request):
                 _video = []   # video clips
                 _files = []   # other file attachments (pdf, etc.)
                 _has_sticker = bool(msg.get("sticker_id"))
+                _sticker_photo = False  # a CUSTOM (photo) sticker, read like a photo
+                # The classic Messenger "like" (thumbs-up) sticker ids — a pure
+                # acknowledgement, never a product.
+                _LIKE_STICKER_IDS = {"369239263222822", "369239343222814",
+                                     "369239383222810"}
                 for att in (msg.get("attachments") or []):
                     _atype = att.get("type")
                     if _atype == "image":
                         _pl = att.get("payload") or {}
-                        # A "like" (thumbs-up) or an emoji sticker arrives as an
-                        # IMAGE attachment with a sticker_id. It is NOT a product
-                        # photo — don't store it as one, or the AI says "we received
-                        # your photo" to a like.
-                        if _pl.get("sticker_id") or msg.get("sticker_id"):
-                            _has_sticker = True
+                        _sid = str(_pl.get("sticker_id") or msg.get("sticker_id") or "")
+                        if _sid:
+                            _u = _pl.get("url")
+                            # The classic thumbs-up "like", or a sticker with no
+                            # real image, is just an ack (👍). But a CUSTOM sticker
+                            # — a customer who turned OUR PRODUCT photo into a
+                            # sticker (very common when we ask "which article?") —
+                            # carries a real image URL. KEEP that image and let luna
+                            # READ it like a normal product photo, so she can price
+                            # it instead of only saying "marhbé". Flagged as a
+                            # sticker so downstream knows it came from one.
+                            if _sid in _LIKE_STICKER_IDS or not _u:
+                                _has_sticker = True
+                                continue
+                            images.append(_u)
+                            _sticker_photo = True
                             continue
                         u = _pl.get("url")
                         if u:
@@ -26130,6 +26151,12 @@ def api_messenger_webhook(request):
                     _media_extra["file"] = _files
                     if not (text or "").strip() and not images:
                         text = "📎 Fichier"
+                # Mark a CUSTOM (photo) sticker so downstream knows the image came
+                # from a sticker — luna reads it like a photo, but if nothing is
+                # recognised she should NOT nag "envoie une photo plus claire"
+                # (it's a sticker, not a failed photo); she stays friendly instead.
+                if _sticker_photo:
+                    _media_extra["sticker"] = True
                 if text or images:
                     msgs = conv.messages or []
                     already = mid and any(m.get("mid") == mid for m in msgs)
