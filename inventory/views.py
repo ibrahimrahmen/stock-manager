@@ -10377,7 +10377,14 @@ def conversations_live_page(request):
     if not request.user.is_superuser:
         from django.http import HttpResponseForbidden
         return HttpResponseForbidden("Accès refusé.")
-    return render(request, "inventory/conversations_live.html", {})
+    resp = render(request, "inventory/conversations_live.html", {})
+    # Never cache this page: its JS changes with deploys, and a stale cached copy
+    # made new features (e.g. the multi-product send button) invisible until a
+    # hard reload. no-store so a normal refresh always gets the latest.
+    resp["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+    resp["Pragma"] = "no-cache"
+    resp["Expires"] = "0"
+    return resp
 
 
 def _ai_fallback_brain(conv, page=None, model=None):
