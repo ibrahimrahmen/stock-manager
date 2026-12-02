@@ -11727,6 +11727,10 @@ def api_debug_conv(request):
         "pending_order": po,
         "messages": _g(c, "messages", []),
     }
+    try:
+        data["delivery_agent"] = _delivery_agent(c)
+    except Exception as _de:
+        data["delivery_agent"] = {"error": str(_de)[:200]}
     return JsonResponse({"status": "ok", "conv": data},
                         json_dumps_params={"ensure_ascii": False, "indent": 2})
 
