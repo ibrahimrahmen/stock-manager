@@ -2314,10 +2314,25 @@ def _delayed_price_autoreply(conv_id, page_id, sender_id, platform=""):
                     " ".join((_m.get("text") or "").split())
                     for _m in msgs[:_lu + 1]
                     if _m.get("from") == "page" and (_m.get("text") or "").strip())
+                # OUT-OF-ORDER ECHO guard: a page reply (esp. a human agent's) whose
+                # real ts is EARLIER than the customer's last message was sent
+                # BEFORE it — Meta re-delivered it late. It is not a reply to this
+                # message, so it must not count as "answered" (ts=''/unparseable =
+                # our own real-time send → still counts).
+                _clt = (_parse_msg_ts(msgs[_lu].get("ts"))
+                        if 0 <= _lu < len(msgs) else None)
+
+                def _not_ooo(_m):
+                    if _clt is None:
+                        return True
+                    _pe = _parse_msg_ts(_m.get("ts"))
+                    return not (_pe is not None and _pe < _clt - 2)
+
                 _answered = any(
                     _m.get("from") == "page" and (_m.get("text") or "").strip()
                     and _thread_msg_flag(_m) != "system"
                     and " ".join((_m.get("text") or "").split()) not in _prior_page
+                    and _not_ooo(_m)
                     for _m in msgs[_lu + 1:])
                 if _answered:
                     return
@@ -10889,6 +10904,18 @@ def api_conversations_live(request):
                 _tt = " ".join((_m.get("text") or "").split())
                 if _tt:
                     _pcount[_tt] = _pcount.get(_tt, 0) + 1
+        # The customer's LATEST real timestamp. A HUMAN agent's reply is echoed to
+        # us LATE, so it lands in the array AFTER a later customer message though
+        # it was actually sent BEFORE it — the unique text dodges the echo-dedup
+        # above, so the wall wrongly marked a still-waiting customer "répondu".
+        # We use this to drop any page message whose real ts is EARLIER than the
+        # customer's last message (an out-of-order echo, not a reply to it).
+        _cust_last_ts = None
+        for _m in msgs:
+            if _m.get("from") == "user":
+                _e = _parse_msg_ts(_m.get("ts"))
+                if _e is not None and (_cust_last_ts is None or _e > _cust_last_ts):
+                    _cust_last_ts = _e
         last = None
         for m in reversed(msgs):
             # SYSTEM notes (ad referral, shared-post caption, raw attachment) are
@@ -10912,6 +10939,16 @@ def api_conversations_live(request):
                              or m.get("phonefix") or m.get("carousel"))
                     and _pcount.get(" ".join((m.get("text") or "").split()), 0) > 1):
                 continue
+            # OUT-OF-ORDER ECHO: a page message (esp. a human agent's reply) whose
+            # REAL timestamp is EARLIER than the customer's last message was sent
+            # BEFORE it — Meta just re-delivered it late, after it in the array. It
+            # is not a reply to the customer's last message, so skip it (ts="" /
+            # unparseable page replies, i.e. our own real-time sends, are NOT
+            # skipped — they are genuine). 2s tolerance for clock jitter.
+            if (m.get("from") == "page" and _cust_last_ts is not None):
+                _pe = _parse_msg_ts(m.get("ts"))
+                if _pe is not None and _pe < _cust_last_ts - 2:
+                    continue
             # A PHOTO (image, no text) is a real message too — a customer whose
             # last action was sending a photo is WAITING on us. Looking only at
             # text made the wall fall back to our earlier reply and wrongly mark
