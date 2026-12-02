@@ -139,14 +139,18 @@ def _extract_tn_phone(text):
     # "+21626773" = +216 then 26773 (only 5 digits -> INCOMPLETE, reject), while
     # "+21621654789" = +216 then 21654789 (valid). Handle this first so the
     # leading 216 isn't mistaken for the start of an 8-digit number.
-    _nospace = _r.sub(r"[\s-]", "", cleaned)
+    _nospace = _r.sub(r"[\s.\-/]", "", cleaned)
     _glued = _r.search(r"(?:\+216|00216)(\d+)", _nospace)
     if _glued:
         _rest = _glued.group(1)
         if len(_rest) == 8 and _rest[0] in _VALID_PREFIX:
             return _rest
         return ""  # +216 followed by not-exactly-8 digits -> incomplete
-    candidates = _r.findall(r"(?<!\d)(?:\+?216[\s-]?)?(\d[\d\s-]{6,}\d)(?!\d)", cleaned)
+    # Allow DOTS and SLASHES as separators too — customers write "93992.361",
+    # "20 123/456", "12.345.678". The length + Tunisian-prefix checks below reject
+    # anything that isn't a real 8-digit mobile, so a price like "99.000" (5 digits)
+    # can't be mistaken for a phone.
+    candidates = _r.findall(r"(?<!\d)(?:\+?216[\s.\-/]?)?(\d[\d\s.\-/]{6,}\d)(?!\d)", cleaned)
     # Pass 1: groups that are exactly a phone number.
     for raw in candidates:
         digits = _r.sub(r"\D", "", raw)
