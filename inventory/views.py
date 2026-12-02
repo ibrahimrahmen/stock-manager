@@ -2843,6 +2843,30 @@ def _delivery_encours_reply(lang, livreur, tel):
     return "Commandtek fi tri9 🚚%s touselek lyoum walla ghodwa nchallah 🤍" % who
 
 
+def _delivery_au_magasin_reply(lang):
+    """The parcel came BACK to the depot (a missed/failed delivery attempt)."""
+    if lang == "fr":
+        return ("Votre colis est revenu au dépôt 🤍 on va retenter la livraison — "
+                "dites-nous quand vous êtes disponible 🙏")
+    if lang == "ar":
+        return ("الكولي متاعك رجع للديبو 🤍 باش نعاودو نجرّبو التوصيل — "
+                "قلّنا وقتاش تكون موجود 🙏")
+    return ("Colis mta3ek rja3 lel dépôt 🤍 bch n3awdou njarrbou el livraison — "
+            "9ollna wa9tach tkoun disponible 🙏")
+
+
+def _delivery_retour_reply(lang):
+    """The parcel is being RETURNED to us (en retour / retourné)."""
+    if lang == "fr":
+        return ("Votre colis est en cours de retour vers nous 🤍 si vous le voulez "
+                "toujours, dites-le-nous et on vous le renvoie 🙏")
+    if lang == "ar":
+        return ("الكولي متاعك قاعد يرجع لينا 🤍 كان مازلت تحبّو قلّنا ونعاودو "
+                "نبعثوهولك 🙏")
+    return ("Colis mta3ek rja3 lina 🤍 ken mazelt t7ebou 9ollna w n3awdou "
+            "nab3thoulek 🙏")
+
+
 def _delivery_agent(conv):
     """DELIVERY agent. Decides whether a delivery question is PRE-ORDER ('if I
     order now, when?') or TRACKING an order the customer already placed, then
@@ -2928,8 +2952,12 @@ def _delivery_agent(conv):
         tel = (getattr(order, "navex_livreur_tel", "") or "").strip()
         out.update(reply=_delivery_encours_reply(lang, liv, tel),
                    mode="propose", livreur=liv)
+    elif st == Order.AU_MAGASIN:
+        out.update(reply=_delivery_au_magasin_reply(lang), mode="propose")
+    elif st in (Order.RETURNING, Order.RETURNED):
+        out.update(reply=_delivery_retour_reply(lang), mode="propose")
     else:
-        # au_magasin / livree / injoignable / returning / returned / annulee / …
+        # livree / injoignable / annulee / payee / pas_serieux / … -> a human
         out.update(reply="", mode="silent")
     return out
 
