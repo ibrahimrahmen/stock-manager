@@ -11560,7 +11560,8 @@ def api_recover_vocal(request):
         except Exception:
             transcript = ""
     saved = False
-    if transcript and str(request.GET.get("save") or "") in ("1", "true", "yes"):
+    _dosave = str(request.GET.get("save") or "") in ("1", "true", "yes")
+    if _dosave and transcript:
         msgs = c.messages or []
         if not any(m.get("mid") == used.get("mid") for m in msgs):
             msgs.append({
@@ -11569,6 +11570,22 @@ def api_recover_vocal(request):
                 "audio": [used["url"]], "recovered": True,
             })
             c.messages = msgs
+            c.save()
+            saved = True
+    elif _dosave and not transcript and not (c.messages or []):
+        # Audio is gone from Meta (not returned by the API), but there IS a real
+        # customer message in the thread (a probable vocal our old code dropped).
+        # Surface it with a marker so the customer shows as WAITING and a human
+        # listens on Meta & replies. Only when our conv is still empty.
+        _cust = [r for r in _raw if r.get("from") == str(c.sender_id)]
+        if _cust:
+            _last = _cust[-1]
+            c.messages = [{
+                "from": "user",
+                "text": "🎤 Message vocal (audio non récupérable — écouter sur Meta)",
+                "images": [], "ts": str(_last.get("ts") or ""),
+                "mid": _last.get("mid") or "", "recovered": True,
+            }]
             c.save()
             saved = True
     _out = {"status": "ok", "transcript": transcript,
