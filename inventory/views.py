@@ -11506,6 +11506,22 @@ def api_recover_vocal(request):
         return JsonResponse({"status": "error", "message": "Graph API: " + err},
                             status=502)
 
+    # Raw debug: compact view of every message Meta returned, so we can see
+    # whether the thread/messages came back and what each one carries.
+    _raw = []
+    for thread in data.get("data", []):
+        for m in (thread.get("messages", {}) or {}).get("data", []):
+            _atts = (m.get("attachments") or {}).get("data") or []
+            _raw.append({
+                "mid": m.get("id"),
+                "from": str((m.get("from") or {}).get("id") or ""),
+                "msg": (m.get("message") or "")[:60],
+                "ts": m.get("created_time") or "",
+                "att": [{"mime": a.get("mime_type") or "",
+                         "name": a.get("name") or "",
+                         "keys": list(a.keys())} for a in _atts],
+            })
+
     found = []
     for thread in data.get("data", []):
         for m in (thread.get("messages", {}) or {}).get("data", []):
@@ -11555,9 +11571,14 @@ def api_recover_vocal(request):
             c.messages = msgs
             c.save()
             saved = True
-    return JsonResponse({"status": "ok", "transcript": transcript,
-                         "used": used, "saved": saved,
-                         "attachments_found": found},
+    _out = {"status": "ok", "transcript": transcript,
+            "used": used, "saved": saved, "attachments_found": found,
+            "thread_count": len(data.get("data", [])),
+            "message_count": len(_raw)}
+    if str(request.GET.get("raw") or "") in ("1", "true", "yes"):
+        _out["raw_messages"] = _raw
+        _out["raw_graph"] = data
+    return JsonResponse(_out,
                         json_dumps_params={"ensure_ascii": False, "indent": 2})
 
 
