@@ -11847,6 +11847,33 @@ def api_debug_conv(request):
         data["delivery_agent"] = _delivery_agent(c)
     except Exception as _de:
         data["delivery_agent"] = {"error": str(_de)[:200]}
+    try:
+        _spx = MESSENGER_PAGE_TO_SALESPAGE.get(
+            str(getattr(c, "page_id", "") or ""), MESSENGER_DEFAULT_SALESPAGE)
+        _txt = ""
+        for _m in reversed(c.messages or []):
+            if _m.get("from") == "user" and (_m.get("text") or "").strip():
+                _txt = _m["text"]
+                break
+        _modex = _cfg("reply_mode:%s" % _spx, "")
+        _uh = None
+        try:
+            _uh = _unifunl_healthy()
+        except Exception:
+            _uh = None
+        data["webhook_gate"] = {
+            "sp": _spx,
+            "reply_mode": _modex,
+            "external_agent": bool(_modex == "external" and _uh),
+            "unifunl_healthy": _uh,
+            "price_only": _price_only_enabled(_spx),
+            "autoreply_bot_env": os.environ.get("AUTOREPLY_BOT_ENABLED", ""),
+            "decider": list(_classify_intent(c)),
+            "price_q_kw": any(k in (_txt or "").lower()
+                              for k in (_PRICE_QUESTION_KWS + _AVAIL_QUESTION_KWS)),
+        }
+    except Exception as _we:
+        data["webhook_gate"] = {"error": str(_we)[:200]}
     return JsonResponse({"status": "ok", "conv": data},
                         json_dumps_params={"ensure_ascii": False, "indent": 2})
 
