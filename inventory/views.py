@@ -10447,8 +10447,16 @@ def _ai_fallback_brain(conv, page=None, model=None):
     context. Sends nothing.
     """
     import json as _json
+    # Read the thread in REAL chronological order (de-duplicated) — a long messy
+    # chat (back-and-forth, out-of-order echoes) in RAW order made the brain
+    # misread the customer's LATEST state (e.g. concluding « she cancelled » when
+    # she had re-engaged and given all her order details).
+    try:
+        _ordered = _clean_conversation_messages(conv.messages or [])
+    except Exception:
+        _ordered = list(conv.messages or [])
     lines = []
-    for m in (conv.messages or [])[-14:]:
+    for m in _ordered[-16:]:
         frm = m.get("from", "")
         txt = (m.get("text") or "").strip()
         if not txt:
@@ -10458,7 +10466,7 @@ def _ai_fallback_brain(conv, page=None, model=None):
                 continue
         who = "CLIENT" if frm == "user" else "NOUS"
         lines.append("%s: %s" % (who, txt[:400]))
-    transcript = "\n".join(lines[-14:])
+    transcript = "\n".join(lines[-16:])
     if not transcript:
         return {}
     system = (
@@ -10480,6 +10488,16 @@ def _ai_fallback_brain(conv, page=None, model=None):
         "wants_order=true et laisse reply vide (\"\"). Le système enverra lui-même "
         "la phrase FIXE qui demande la taille, l'adresse et le numéro. Tu ne dois "
         "JAMAIS réécrire cette demande toi-même. "
+        "RE-ENGAGEMENT (TRÈS IMPORTANT) : juge le client sur son état LE PLUS "
+        "RÉCENT, pas sur une hésitation passée. S'il a DONNÉ ses infos de commande "
+        "(nom, adresse, numéro, taille, couleur), c'est une COMMANDE ACTIVE qu'il "
+        "VEUT — même s'il a dit « annuler » ou hésité PLUS TÔT puis a continué. Ne "
+        "conclus JAMAIS « il ne veut plus / il annule » quand il vient de donner "
+        "ses détails. Un « non / lé / blech / sans » qui RÉPOND à une de NOS "
+        "questions (ex: « avec espadrilles ? » → « non, sans ») veut dire SANS cet "
+        "extra, PAS qu'il annule : la commande du produit principal tient. Dans ce "
+        "cas, résume ce qu'il COMMANDE (produit + taille + couleur + adresse) et "
+        "mets needs_human=true pour confirmer. "
         "RÈGLE ABSOLUE : n'invente JAMAIS un prix, une date de livraison précise, "
         "ni une promotion — aucun chiffre de ta part. MAIS ne réponds JAMAIS par "
         "une phrase vide du type « l'agent va te répondre sur le prix » : c'est "
