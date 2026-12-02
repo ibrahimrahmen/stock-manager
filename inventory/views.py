@@ -2513,6 +2513,9 @@ def _delayed_price_autoreply(conv_id, page_id, sender_id, platform=""):
             # human replies. Cheap results (ad/fingerprint) hit on the first pass;
             # only ad_text (needs the Meta fetch) uses the later passes.
             _waits = [MESSENGER_AUTOREPLY_DELAY, 15, 25]  # ~10s, 25s, 50s total
+            _vision_ran = False  # at most ONE paid Vision call, but on the pass
+            # where the PHOTO is actually present (it can arrive a few seconds
+            # after the "Prix" text — running Vision on pass 0 then missed it).
             for _attempt, _w in enumerate(_waits):
                 _t.sleep(_w)
                 _c = _MC.objects.filter(pk=conv_id).first()
@@ -2578,8 +2581,15 @@ def _delayed_price_autoreply(conv_id, page_id, sender_id, platform=""):
                 # RUN VISION on the FIRST pass only (the customer photo is there
                 # from the start; the later passes just wait for a late ad
                 # attribution), so there's at most ONE paid Vision call per photo.
-                _tr = _price_agent_trace(_c, _pg, allow_vision=(_attempt == 0),
+                _has_photo_now = any(
+                    m.get("from") == "user"
+                    and [u for u in (m.get("images") or []) if u and u != "local"]
+                    for m in (_c.messages or []))
+                _do_vision = (_has_photo_now and not _vision_ran)
+                _tr = _price_agent_trace(_c, _pg, allow_vision=_do_vision,
                                          allow_photo_tiers=True, force_price=True)
+                if _do_vision:
+                    _vision_ran = True
                 # Remember a photo identification (identify once, reuse as text).
                 try:
                     _idp = (_tr.get("identified_product") or "").strip()
