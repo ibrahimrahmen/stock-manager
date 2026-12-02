@@ -27296,14 +27296,20 @@ def api_messenger_webhook(request):
                             else:
                                 _ans = _order_agent_line(conv) or ""
                         elif _dint == "availability":
-                            # AVAILABILITY / size question -> let LUNA answer it
-                            # naturally (it knows our sizes S..XXL / 40..44, so
-                            # "taille L dispo ?" -> "aah L disponible 🤍"). Computed
-                            # + sent in the background so the webhook stays fast;
-                            # only a safe, non-order reply goes out.
+                            # AVAILABILITY. « c'est disponible ? » from a product ad
+                            # = the product IS available → auto-send its PRICE (from
+                            # the ad / photo), exactly like a price question. The
+                            # price worker resolves + auto-sends a confident result,
+                            # and ONLY falls back to « envoie une photo » when it
+                            # can't (e.g. a pure "which sizes?" with no product). It
+                            # self-dedupes, so firing it here never double-texts.
                             _faq_fired = True
-                            _delayed_brain_autoreply(
-                                conv.id, page_id, sender_id, platform)
+                            if _price_only_on:
+                                _delayed_price_autoreply(
+                                    conv.id, page_id, sender_id, platform)
+                            else:
+                                _delayed_brain_autoreply(
+                                    conv.id, page_id, sender_id, platform)
                             _ans = ""
                         elif _price_only_on and (
                                 _dint == "price" or _price_q):
