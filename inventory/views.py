@@ -9455,24 +9455,27 @@ def _last_msg_epoch(msgs):
 
 
 def _clean_thread_for_display(msgs):
-    """Tidy a stored thread for the wall: drop Meta's own system notes
-    ('répondu à une publicité', 'Bonjour X…') and empty filler, and collapse our
-    sent messages with Meta's LATER echo of the same text — Meta re-delivers our
-    greeting/confirmation out of order, which made the thread look duplicated and
-    jumbled. Keeps the first (flagged) copy, drops the echo."""
-    seen_page = set()
+    """Tidy a stored thread for the wall, in the REAL (Facebook) order.
+
+    A proactive reply we send carries no timestamp (ts=''), so it was appended
+    where we sent it — often BEFORE the customer's next message — while Meta's
+    LATER echo of that same text (with the real delivery time) landed further
+    down. The old display kept the untimed copy in its early slot, so the thread
+    read out of order (e.g. the ad-click price shown BEFORE the customer's
+    'بقداش', when Facebook shows it AFTER).
+
+    Fix: reuse `_clean_conversation_messages`, which collapses our copy with
+    Meta's echo (the kept line INHERITS the echo's real timestamp) and sorts the
+    whole thread chronologically — so it matches what Facebook shows. Then drop
+    Meta's own system notes and empty filler."""
     out = []
-    for m in (msgs or []):
+    for m in _clean_conversation_messages(msgs or []):
         if _thread_msg_flag(m) == "system":
             continue
         txt = (m.get("text") or "").strip()
         imgs = [u for u in (m.get("images") or []) if u and u != "local"]
         if not txt and not imgs:
             continue
-        if m.get("from") == "page" and txt:
-            if txt in seen_page:
-                continue
-            seen_page.add(txt)
         out.append(m)
     return out
 
