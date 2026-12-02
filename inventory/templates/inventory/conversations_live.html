@@ -161,6 +161,7 @@ const analyzing={};  // id -> true WHILE analysing, so the wall refresh keeps th
                      // made it look like nothing happened -> repeated clicks)
 function methodLabel(by){ return ({ad:'🔗 lien de la pub',ad_text:'📣 prix écrit dans la pub',
   fingerprint:'🧬 photo identique au catalogue',vision:'🤖 reconnu par IA (Vision)',
+  vision_multi:'🤖 plusieurs produits reconnus (Vision)',
   ask_photo:'🙈 pas sûr → demande une photo',need_analysis:'photo à analyser',
   not_price:'pas une question de prix'}[by])||by||'—'; }
 // 📤 one-click SEND of the bot's proposition to the customer (manual, confirmed).
@@ -229,7 +230,7 @@ function analysisHtml(tr, id){
       h+='<div class="anstep" style="padding-left:16px;opacity:.85;">📸 comparé aux photos de : '+list+'</div>';
     }
   });
-  const ok = ['ad','ad_text','fingerprint','vision'].includes(tr.resolved_by);
+  const ok = ['ad','ad_text','fingerprint','vision','vision_multi'].includes(tr.resolved_by);
   h+='<div class="anreply '+(ok?'ok':'ask')+'">'+(ok?'✅ ':'📷 ')+esc(tr.reply)+'</div>';
   h+='<div class="anmeta">Méthode : <b>'+esc(methodLabel(tr.resolved_by))
      +'</b> · coût : '+esc(tr.cost_est||'0')+' · rien envoyé</div>';

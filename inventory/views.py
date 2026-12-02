@@ -726,6 +726,73 @@ def _customer_burst_text(conv):
     return (" ".join(reversed(parts)), had_photo)
 
 
+def _recent_customer_photos(conv, limit=4):
+    """Distinct photo URLs from the customer's most recent burst — ALL of them,
+    not just the last message's. A customer asking about SEVERAL products sends
+    one photo per message; `_capture_images_for_conv` only grabs the last one, so
+    the others were invisible. We stop at the first PAGE reply once we've seen a
+    photo (the burst boundary), ignoring system notes / out-of-order echoes."""
+    out = []
+    seen_photo = False
+    for m in reversed(conv.messages or []):
+        frm = m.get("from")
+        if frm == "user":
+            for u in (m.get("images") or []):
+                if u and u != "local" and u not in out:
+                    out.append(u)
+                    seen_photo = True
+        elif frm == "page":
+            if seen_photo and _thread_msg_flag(m) != "system":
+                break
+        if len(out) >= limit:
+            break
+    out.reverse()  # chronological
+    return out[:limit]
+
+
+def _multi_product_prices(conv, page, photos):
+    """Identify + price EACH photo separately (one Vision read per photo), so a
+    customer who sends several DIFFERENT products gets a price for each. Returns
+    a de-duplicated list [{name, price, score, photo}] of the CONFIDENT matches
+    (same product seen in two photos collapses to one). Only priced offers are
+    kept. Best-effort, never raises."""
+    from .models import Offer
+    try:
+        offers_data = _capture_page_offers_data(page) or _offers_data_for_conv(conv)
+    except Exception:
+        offers_data = []
+    results, seen = [], set()
+    for p in (photos or []):
+        try:
+            res = _match_product_by_image([], [p], offers_data)
+        except Exception:
+            res = None
+        if not res or not res.get("name") or not res.get("confident"):
+            continue
+        if res.get("_is_test"):
+            continue  # a test product has no reliable price
+        nm = str(res["name"]).strip()
+        key = nm.lower()
+        if not nm or key in seen:
+            continue
+        _o = (Offer.objects.filter(name__iexact=nm, is_active=True).first()
+              or Offer.objects.filter(name__iexact=nm).first())
+        _price = None
+        if _o:
+            try:
+                _price = _o.price_for_page(page) if page else None
+            except Exception:
+                _price = None
+            if not _price or _price <= 0:
+                _price = _o.bundle_price
+        if not _price or _price <= 0:
+            continue
+        seen.add(key)
+        results.append({"name": nm, "price": _fmt_price_dt(_price),
+                        "score": res.get("score"), "photo": p})
+    return results
+
+
 def _price_agent_trace(conv, page, allow_vision=True, allow_photo_tiers=True,
                        allow_ad_fetch=True, force_price=False):
     """PRICE AGENT (private test). Runs the 3-tier price cascade and returns a
@@ -1014,6 +1081,44 @@ def _price_agent_trace(conv, page, allow_vision=True, allow_photo_tiers=True,
                               % _camp[:40])
             trace["steps"].append(s1b)
         return False
+
+    # 0) MULTI-PRODUCT: the customer sent SEVERAL distinct photos (different
+    # items) and wants a price for EACH. Identify + price every photo and return
+    # a combined reply. Only when Vision is actually allowed to run (Analyser
+    # click / the delayed worker), not on a shared post, and only if 2+ DISTINCT
+    # products resolve confidently.
+    if (has_photo and allow_photo_tiers and allow_vision
+            and _bot_vision_enabled() and not _is_shared_post and not offer):
+        try:
+            _mphotos = _recent_customer_photos(conv)
+        except Exception:
+            _mphotos = []
+        if len(_mphotos) >= 2:
+            try:
+                _prods = _multi_product_prices(conv, page, _mphotos)
+            except Exception:
+                _prods = []
+            if len(_prods) >= 2:
+                trace["products"] = _prods
+                _lines = ["%s %s Dt" % (p["name"], p["price"]) for p in _prods]
+                trace["reply"] = (
+                    "\n".join(_lines)
+                    + "\n+ %s dt livraison 🤍\nBech t3adi commande ab3athelna "
+                      "taille, adresse w noumrou 🤍" % _LIVRAISON_FEE_DT)
+                trace["resolved_by"] = "vision_multi"
+                try:
+                    trace["vision_score"] = min((p.get("score") or 0)
+                                                for p in _prods)
+                except Exception:
+                    pass
+                trace["cost_est"] = "~0,02–0,06 DT (Vision ×%d)" % len(_prods)
+                trace["steps"].append({
+                    "tier": 3, "name": "Analyse IA — plusieurs produits",
+                    "tried": True, "found": True,
+                    "offer": " + ".join(p["name"] for p in _prods),
+                    "why": "%d produits identifiés" % len(_prods),
+                    "cost": "~0,02–0,06 DT"})
+                return trace
 
     # 1) GENUINE ad click -> the ad decides first (before any photo analysis).
     if _ad_first and not offer:
@@ -2419,11 +2524,15 @@ def _delayed_price_autoreply(conv_id, page_id, sender_id, platform=""):
                 _vscore = _tr.get("vision_score")
                 _vision_ok = (_by == "vision" and _vscore is not None
                               and _vscore >= VISION_ESCALATE_SCORE)
-                # LOOK-ALIKE HOLD: the photo matched one of several near-identical
-                # products at DIFFERENT prices (price_options). Never auto-send a
-                # guessed price — leave it on the wall for a human to pick the
-                # right one. (A human-reviewed send from the wall is still fine.)
-                if _tr.get("price_options") and len(_tr["price_options"]) > 1:
+                # LOOK-ALIKE HOLD: the photo matched several different-priced
+                # products AND the top match is NOT clearly dominant (Vision score
+                # below 94) — genuinely ambiguous, so leave it on the wall for a
+                # human to pick. A CONFIDENT top match (>=94) auto-sends even if
+                # other-priced items sit in the shortlist (those are rarely real
+                # look-alikes — the shortlist just shares a keyword). The wall still
+                # shows the price_options picker as a manual override either way.
+                if (_tr.get("price_options") and len(_tr["price_options"]) > 1
+                        and (_vscore or 0) < 94):
                     return
                 _is_price_ans = _by in ("ad", "ad_text", "fingerprint") or _vision_ok
                 if _is_price_ans and _ans:
