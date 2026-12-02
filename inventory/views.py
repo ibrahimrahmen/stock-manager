@@ -3145,12 +3145,12 @@ def _delivery_agent(conv):
         # Owner: NON_CONFIRMÉE gets the SAME auto reply as no-order.
         out.update(reply=promise, mode="auto")
     elif st == Order.CONFIRMEE:
-        out.update(reply=_delivery_confirmed_reply(lang, promise), mode="propose")
+        out.update(reply=_delivery_confirmed_reply(lang, promise), mode="auto")
     elif st == Order.EN_COURS:
         liv = (getattr(order, "navex_livreur", "") or "").strip()
         tel = (getattr(order, "navex_livreur_tel", "") or "").strip()
         out.update(reply=_delivery_encours_reply(lang, liv, tel),
-                   mode="propose", livreur=liv)
+                   mode="auto", livreur=liv)
     elif st == Order.AU_MAGASIN:
         out.update(reply=_delivery_au_magasin_reply(lang), mode="propose")
     elif st in (Order.RETURNING, Order.RETURNED):
