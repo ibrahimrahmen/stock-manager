@@ -2751,20 +2751,24 @@ def _parse_hw_from_text(text):
     m = _r.search(r"\b1\s*m\s*(\d{2})\b", t)
     if m:
         h = 100 + int(m.group(1))
-    # "1,75 m" / "1.80m"
+    # "1,75 m" / "1.80m" / "1:68" (colon is a very common way to write 1.68 m).
+    # CONSUME the match so its digits ("68") aren't later mistaken for the weight.
     if h is None:
-        m = _r.search(r"\b1\s*[.,]\s*(\d{2})\s*m?\b", t)
+        m = _r.search(r"\b1\s*[.,:]\s*(\d{2})(?!\d)\s*m?", t)
         if m:
             h = 100 + int(m.group(1))
+            t = t[:m.start()] + " " + t[m.end():]
     # explicit cm
     if h is None:
         m = _r.search(r"\b(1\d{2})\s*cm\b", t)
         if m:
             h = int(m.group(1))
-    # explicit kg
-    m = _r.search(r"\b(\d{2,3})\s*(?:kg|kilo|kilos|kilogramme|kilogrammes)\b", t)
+            t = t[:m.start()] + " " + t[m.end():]
+    # explicit kg — accept bare "k" too ("85 k"), but not "km" (k must end a word).
+    m = _r.search(r"\b(\d{2,3})\s*(?:kg|kilo|kilos|kilogramme|kilogrammes|k)\b", t)
     if m:
         w = int(m.group(1))
+        t = t[:m.start()] + " " + t[m.end():]
     # bare numbers (skip long runs like phone numbers)
     nums = [int(n) for n in _r.findall(r"(?<!\d)(\d{2,3})(?!\d)", t)]
     for n in nums:
@@ -2818,11 +2822,19 @@ def _size_guide_reply(text):
     if _shoe:
         return ("El sneakers 3andna mel %d lel %d 🤍 9ollna pointure mte3ek "
                 "(mathal 42) w nkamlou." % (_SHOE_MIN, _SHOE_MAX))
-    # 3) doesn't know their size / asks which size -> ask for height + weight
+    # 3) doesn't know their size / asks which size / asks HOW to know their size
+    #    -> ask for height + weight (NEVER « give us your size », which is what the
+    #    customer is literally asking us to help with).
     _size_q = any(k in t for k in _SIZE_CUES)
     _dk = any(k in t for k in _SIZE_DONTKNOW)
     _wh = any(k in t for k in _SIZE_WHICH)
-    if (_size_q and _dk) or _wh:
+    # « kifeh/comment na3rf/savoir el taille » = HOW do I know my size → size help.
+    _how_know = (
+        any(k in t for k in ("kifeh", "kifech", "kifh", "kife", "comment", "how"))
+        and any(k in t for k in ("na3rf", "na3raf", "na3ref", "a3ref", "3raf",
+                                 "3ref", "na3rfou", "n3arf", "savoir", "sais",
+                                 "know", "connai", "determin", "détermin")))
+    if (_size_q and (_dk or _how_know)) or _wh:
         return ("Bech na3rfou el taille eli tjik 🤍 9ollna 9adeh toulek (cm) w "
                 "weznek (kg) w na3tiwek el taille el mrigla.")
     return ""
@@ -6406,6 +6418,131 @@ def _messenger_send_action(page_id, recipient_id, action="typing_on",
             return resp.status == 200
     except Exception:
         return False
+
+
+def _messenger_react(page_id, recipient_id, message_id, reaction="love",
+                     platform="messenger"):
+    """React to a CUSTOMER's message with an emoji (❤️ = 'love', 👍 = 'like'…)
+    via the Meta Send API's sender_action:react — a warm acknowledgement without
+    sending another text, so the thread isn't spammed and the client isn't left
+    on read. Returns (ok, error). Best-effort, never raises. Needs the message's
+    real mid (we store it on inbound customer messages)."""
+    import urllib.request as _ureq
+    import json as _json
+    token = _messenger_page_token(page_id)
+    if not token or not recipient_id or not message_id:
+        return False, "token/recipient/mid manquant"
+    host = ("graph.instagram.com" if platform == "instagram"
+            else "graph.facebook.com")
+    url = (f"https://{host}/v21.0/me/messages?access_token="
+           + _ureq.quote(token, safe=""))
+    body = _json.dumps({
+        "recipient": {"id": str(recipient_id)},
+        "sender_action": "react",
+        "payload": {"message_id": str(message_id), "reaction": reaction},
+    }).encode("utf-8")
+    try:
+        req = _ureq.Request(url, data=body, method="POST")
+        req.add_header("Content-Type", "application/json")
+        with _ureq.urlopen(req, timeout=8) as resp:
+            return (resp.status == 200), ""
+    except Exception as e:
+        _reason = str(e)[:200]
+        try:
+            if hasattr(e, "read"):
+                _reason = e.read().decode("utf-8", "replace")[:300]
+        except Exception:
+            pass
+        return False, _reason
+
+
+def _react_and_mark(conv, page_id, sender_id, mid, reaction="love",
+                    platform="messenger"):
+    """React ❤️ to a customer message AND record it on the conversation as a
+    page 'reaction' line, so the wall counts the chat as RÉPONDU (not left on
+    read / waiting). Returns (ok, error). Never raises."""
+    try:
+        ok, err = _messenger_react(page_id, sender_id, mid, reaction, platform)
+    except Exception as e:
+        ok, err = False, str(e)[:200]
+    if ok:
+        try:
+            _emoji = {"love": "❤️", "like": "👍", "smile": "😊",
+                      "wow": "😮", "sad": "😢", "angry": "😠"}.get(reaction, "❤️")
+            mm = conv.messages or []
+            mm.append({"from": "page", "text": _emoji, "reaction": True,
+                       "react_to": str(mid), "ts": "", "mid": ""})
+            conv.messages = mm
+            conv.save(update_fields=["messages", "updated_at"])
+        except Exception:
+            pass
+    return ok, err
+
+
+def _closing_react_mid(conv):
+    """When the customer's LAST message is a short CLOSING signal (bare ok/thanks,
+    « wadha7/compris », or an emoji-only « ❤️ »/« 🍓 ») AND we've already replied
+    earlier in the chat, return the mid to REACT ❤️ to — instead of sending yet
+    another « marhbé ». Returns the mid, or None. We only react when there IS a
+    real mid (some events have none)."""
+    import re as _re
+    msgs = conv.messages or []
+    _idx = None
+    for i in range(len(msgs) - 1, -1, -1):
+        m = msgs[i]
+        if m.get("from") == "user" and (
+                (m.get("text") or "").strip()
+                or [u for u in (m.get("images") or []) if u and u != "local"]):
+            _idx = i
+            break
+    if _idx is None:
+        return None
+    _m = msgs[_idx]
+    mid = (_m.get("mid") or "").strip()
+    if not mid:
+        return None
+    if [u for u in (_m.get("images") or []) if u and u != "local"]:
+        return None  # a photo is not a closing signal
+    _t = (_m.get("text") or "").strip()
+    if not _t:
+        return None
+    _low = _t.lower()
+    # emoji / punctuation only (no letters or digits in any script) = a reaction.
+    _emoji_only = not _re.search(r"[0-9a-z؀-ۿ]", _low)
+    _understood = any(w in _low for w in (
+        "wadha7", "wath7", "wdha7", "wdhe7", "wadhe7", "wade7", "wdhah",
+        "compris", "clair", "fhemt", "fhmt", "fhemtek", "d'accord", "daccord",
+        "واضح", "فهمت"))
+    try:
+        _thanks = _is_bare_ack(_low) or _is_bare_thanks(_low)
+    except Exception:
+        _thanks = False
+    if not (_understood or _emoji_only or _thanks):
+        return None
+    # Must already be mid-conversation (we've replied before) — never react to a
+    # first message; skip our echoes / Meta system notes.
+    _we_replied = any(
+        m.get("from") == "page" and (m.get("text") or "").strip()
+        and _thread_msg_flag(m) != "system"
+        for m in msgs[:_idx])
+    if not _we_replied:
+        return None
+    # « understood / wadha7 / d'accord » needs NO text at all -> react.
+    if _understood:
+        return mid
+    # A thanks / ok / emoji reacts only when we've ALREADY sent a warm ack
+    # (marhbé / 3aychek / raby ykhalik / rabi ybarek) — i.e. it's a REPEAT, so a
+    # second « marhbé » would be spam. The FIRST thanks still gets a warm text.
+    _we_acked = any(
+        m.get("from") == "page" and any(
+            w in (m.get("text") or "").lower() for w in (
+                "marhb", "3aychek", "3aychik", "3ichek", "raby ykhalik",
+                "rabi ykhalik", "raby ykhallik", "ybarek", "ybarklek",
+                "مرحب", "عيشك", "يبارك", "يخليك"))
+        for m in msgs[:_idx])
+    if _we_acked:
+        return mid
+    return None
 
 
 def _log_send_failure(page_id, platform, reason):
@@ -10511,6 +10648,8 @@ def _ai_fallback_brain(conv, page=None, model=None):
         "Tu es le RESPONSABLE DES VENTES de Barats, une boutique tunisienne de "
         "vêtements en ligne (paiement à la livraison partout en Tunisie, livraison "
         "7 DT, le client peut OUVRIR et VÉRIFIER le colis avant de payer). "
+        "TON DE MARQUE : ne dis JAMAIS « ma3lich » / « ma3lish » — dis toujours "
+        "« mech mochkol » (مش مشكل = pas de problème). "
         "OBJECTIF : accueillir chaleureusement et amener le client à passer "
         "commande, en douceur, sans être lourd. Mets en avant nos atouts quand "
         "c'est utile (paiement à la livraison, vérifier avant de payer, livraison "
@@ -11687,6 +11826,35 @@ def api_send_proposed(request, pk):
     except Exception:
         pass
     return JsonResponse({"status": "ok"})
+
+
+@csrf_exempt
+@login_required(login_url="/login/")
+def api_react_conv(request, pk):
+    """React ❤️ (or ?r=like/smile…) to the customer's LAST message — a warm
+    acknowledgement without a text, and it marks the chat RÉPONDU. Superuser only.
+    GET or POST. Used by the wall's react button and for testing."""
+    if not request.user.is_superuser:
+        return JsonResponse({"status": "error", "message": "Accès refusé."}, status=403)
+    from .models import MessengerConversation
+    conv = MessengerConversation.objects.filter(pk=pk).first()
+    if not conv:
+        return JsonResponse({"status": "error", "message": "introuvable"}, status=404)
+    mid = ""
+    for m in reversed(conv.messages or []):
+        if m.get("from") == "user" and (m.get("mid") or "").strip():
+            mid = m["mid"]
+            break
+    if not mid:
+        return JsonResponse({"status": "error",
+                             "message": "aucun message client avec un mid (impossible de réagir)."},
+                            status=400)
+    reaction = (request.GET.get("r") or "love").strip() or "love"
+    ok, err = _react_and_mark(conv, str(conv.page_id or ""),
+                              str(conv.sender_id or ""), mid, reaction,
+                              conv.platform or "messenger")
+    return JsonResponse({"status": "ok" if ok else "error",
+                         "reacted": ok, "mid": mid, "error": err})
 
 
 @csrf_exempt
@@ -26995,7 +27163,25 @@ def api_messenger_webhook(request):
                         _dint = _classify_intent(conv)[0]
                         _lang = _customer_lang(conv)
                         _ans = ""
-                        if _dint == "faq":
+                        # CLOSING ack ("ok / merci / ❤️ / wadha7") after we've
+                        # already replied -> REACT ❤️ to it instead of texting
+                        # again, so we don't spam « marhbé » and the client isn't
+                        # left on read. Skips when the customer is mid-order (phone
+                        # given) — there the confirmation flow owns it.
+                        _react_mid = None
+                        try:
+                            if not has_phone_now:
+                                _react_mid = _closing_react_mid(conv)
+                        except Exception:
+                            _react_mid = None
+                        if _react_mid:
+                            try:
+                                _react_and_mark(conv, page_id, sender_id,
+                                                _react_mid, "love", platform)
+                            except Exception:
+                                pass
+                            _faq_fired = True  # handled by a reaction; send no text
+                        elif _dint == "faq":
                             _ans = _faq_answer(text, None) or ""
                         elif _dint == "feedback":
                             # The customer is giving an OPINION on the product (not
