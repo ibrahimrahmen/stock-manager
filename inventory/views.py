@@ -6548,6 +6548,27 @@ def _closing_react_mid(conv):
     return None
 
 
+def _last_user_mid_if_replied(conv):
+    """The mid of the customer's LAST message, but only if we've ALREADY replied
+    earlier (never react to a first message). Used when luna's decider says
+    'react' — we trust her reading over the keyword cues in _closing_react_mid."""
+    msgs = conv.messages or []
+    _idx = None
+    for i in range(len(msgs) - 1, -1, -1):
+        m = msgs[i]
+        if m.get("from") == "user" and (m.get("mid") or "").strip() and not [
+                u for u in (m.get("images") or []) if u and u != "local"]:
+            _idx = i
+            break
+    if _idx is None:
+        return None
+    _replied = any(
+        m.get("from") == "page" and (m.get("text") or "").strip()
+        and _thread_msg_flag(m) != "system"
+        for m in msgs[:_idx])
+    return (msgs[_idx].get("mid") or "") if _replied else None
+
+
 def _log_send_failure(page_id, platform, reason):
     """Best-effort, throttled log of a failed Meta send so silent failures
     (e.g. an expired Instagram token) become visible instead of ghosting the
@@ -10109,6 +10130,7 @@ _AI_DECIDER_INTENTS = {
     "order": ("order", "📝 commande"), "exchange": ("exchange", "🔁 échange"),
     "feedback": ("feedback", "💬 avis"),
     "faq": ("faq", "🤖 FAQ"), "greeting": ("greeting", "👋 bonjour"),
+    "react": ("react", "❤️ réaction"),
     "other": ("other", "💬 autre"),
 }
 
@@ -10330,6 +10352,13 @@ def _classify_intent_ai(conv):
         "avant d'acheter, c'est TOUJOURS faq — même si une couleur/taille est "
         "aussi mentionnée (jamais product dans ce cas).\n"
         "greeting = juste un bonjour et rien d'autre\n"
+        "react = le client REMERCIE ou CLÔT la discussion, SANS nouvelle question "
+        "— « ok / merci / 3aychek / عيشك / يعيشك / شكرا / wadha7/واضح/compris/"
+        "d'accord », un cœur ❤️, un emoji seul (👍😍🙏🥰), un sticker — APRÈS qu'on "
+        "l'a déjà aidé/répondu. Là on RÉAGIT avec un ❤️, on n'envoie PAS de texte "
+        "(répéter « marhbé » serait du spam). ATTENTION: si le même mot porte une "
+        "VRAIE question (« merci, 9adeh el prix ? », « ok taille L dispo ? »), ce "
+        "n'est PAS react — classe selon la question.\n"
         "other = autre chose ou pas clair\n"
         "Réponds UNIQUEMENT par le mot exact, en minuscules.")
     try:
@@ -10432,6 +10461,17 @@ def _classify_intent(conv):
     FREE keyword router (also the fallback when the AI didn't run). The keyword
     router classifies the LATEST burst only (no stale-context widening)."""
     text, last_photo = _customer_burst_text(conv)
+    # luna's call wins: if she read a pure CLOSING ack (merci / عيشك / wadha7 /
+    # ❤️...) that deserves a ❤️ REACTION instead of a text, honour it BEFORE the
+    # keyword ack/thanks short-circuits below (so « عيشك » the keyword list misses
+    # still reacts). AI understanding > keyword list.
+    if not last_photo:
+        try:
+            _air = _ai_intent_from_cache(conv)
+            if _air and _air[0] == "react":
+                return ("react", "❤️ réaction")
+        except Exception:
+            pass
     # Bare acknowledgement ("ok" / "👍" / "باهي"...) is its OWN intent — handled
     # by a fixed one-word 'marhbé', NEVER sent to the AI brain (which would write
     # a long "saha w farha" reply). Short-circuited here (before the AI call) so
@@ -11554,7 +11594,8 @@ def api_conversations_live(request):
         # case: the customer's closing thanks came after our replies.)
         if waiting:
             try:
-                if _closing_react_mid(c):
+                _airw = _ai_intent_from_cache(c)
+                if (_airw and _airw[0] == "react") or _closing_react_mid(c):
                     waiting = False
             except Exception:
                 pass
@@ -27185,7 +27226,12 @@ def api_messenger_webhook(request):
                         _react_mid = None
                         try:
                             if not has_phone_now:
-                                _react_mid = _closing_react_mid(conv)
+                                if _dint == "react":
+                                    # luna decided: react ❤️ (trust her reading).
+                                    _react_mid = _last_user_mid_if_replied(conv)
+                                else:
+                                    # keyword fallback (AI off / over cap).
+                                    _react_mid = _closing_react_mid(conv)
                         except Exception:
                             _react_mid = None
                         if _react_mid:
