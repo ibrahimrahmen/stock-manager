@@ -800,6 +800,49 @@ def _customer_burst_text(conv):
     return (" ".join(reversed(parts)), had_photo)
 
 
+def _match_offer_by_text(text, offers_data):
+    """Match a customer's TYPED product description — « le manteau north face
+    double face », « el bomber ferrari », « prix pull polo » — to a catalogue
+    offer, using luna (no photo needed). Returns (offer_name, confident) or
+    (None, False). luna answers 0 when nothing matches OR when it hesitates
+    between several, so we never quote a wrong price on a vague description."""
+    text = (text or "").strip()
+    if not text or len(text) < 3:
+        return None, False
+    offers = [o for o in (offers_data or []) if o.get("name")]
+    if not offers:
+        return None, False
+    _lines = []
+    for i, o in enumerate(offers[:60], 1):
+        _lines.append("%d. %s — %s" % (i, o.get("name", ""),
+                                       (o.get("desc") or "")[:130]))
+    system = (
+        "Tu es le vendeur de Barats (vêtements, Tunisie). Le CLIENT décrit par des "
+        "MOTS le produit qu'il veut (pas de photo). Trouve LEQUEL de nos produits "
+        "c'est, par le modèle / la marque / le type (ex: « manteau north face "
+        "double face » = la veste The North Face réversible ; « bomber ferrari » = "
+        "la veste Ferrari ; « pull polo » = le polo). Si AUCUN ne correspond "
+        "vraiment, OU si tu hésites entre plusieurs, réponds 0 — mieux vaut "
+        "demander qu'un mauvais prix. Format STRICT: le NUMÉRO, une virgule, 'sur' "
+        "ou 'pasur'. Ex: '3,sur' ou '0,sur'.")
+    prompt = "Client veut: « %s »\n\nNos produits:\n%s" % (text, "\n".join(_lines))
+    try:
+        out = _agent_generate(prompt, max_tokens=2000, temperature=0.0,
+                              system=system, timeout=30)
+    except Exception:
+        out = ""
+    import re as _re
+    out = (out or "").strip().lower()
+    m = _re.search(r"\d+", out)
+    if not m:
+        return None, False
+    idx = int(m.group())
+    if idx <= 0 or idx > len(offers):
+        return None, False
+    conf = ("pasur" not in out and "pas sur" not in out and "pas sûr" not in out)
+    return offers[idx - 1].get("name"), conf
+
+
 def _recent_customer_photos(conv, limit=4):
     """Distinct photo URLs from the customer's most recent burst — ALL of them,
     not just the last message's. A customer asking about SEVERAL products sends
@@ -1231,6 +1274,44 @@ def _price_agent_trace(conv, page, allow_vision=True, allow_photo_tiers=True,
                                "tried": False, "found": False,
                                "why": "photo présente — clique « Analyser »",
                                "cost": "0"})
+
+    # TEXT tier: no ad, no photo, but the customer DESCRIBED the product in words
+    # (« le manteau north face double face », « bomber ferrari »). luna matches it
+    # to the catalogue so we quote the price WITHOUT asking for a photo. Runs only
+    # where we're allowed to spend on luna (worker / Analyser), not on the 10s feed.
+    if (not offer and not has_photo and allow_photo_tiers
+            and (text or "").strip()):
+        import re as _re2
+        _words = [w for w in _re2.findall(r"[a-z؀-ۿ]{3,}", (text or "").lower())
+                  if w not in _PRICE_QUESTION_KWS and w not in _AVAIL_QUESTION_KWS
+                  and w not in ("prix", "svp", "stp", "please", "bonjour", "salut",
+                                "aslema", "asslema", "salem", "slm", "merci",
+                                "dispo", "disponible")]
+        s_txt = {"tier": 2, "name": "Produit décrit (texte)", "cost": "~0,01 DT"}
+        if len(_words) >= 1:
+            try:
+                _od = _offers_data_for_conv(conv) or []
+                _tn, _tc = _match_offer_by_text(text, _od)
+            except Exception:
+                _tn, _tc = None, False
+            if _tn and _tc:
+                _to = (Offer.objects.filter(name__iexact=_tn, is_active=True).first()
+                       or Offer.objects.filter(name__iexact=_tn).first())
+                if _to:
+                    offer, by = _to, "text"
+                    s_txt["found"] = True
+                    s_txt["offer"] = _to.name
+                else:
+                    s_txt["found"] = False
+                    s_txt["why"] = "produit « %s » introuvable au catalogue" % _tn
+            else:
+                s_txt["found"] = False
+                s_txt["why"] = "pas de produit clair dans le texte"
+        else:
+            s_txt["tried"] = False
+            s_txt["found"] = False
+            s_txt["why"] = "pas de description de produit"
+        trace["steps"].append(s_txt)
 
     # RESOLVE
     if offer:
@@ -2622,7 +2703,8 @@ def _delayed_price_autoreply(conv_id, page_id, sender_id, platform=""):
                 if (_tr.get("price_options") and len(_tr["price_options"]) > 1
                         and (_vscore or 0) < 94):
                     return
-                _is_price_ans = _by in ("ad", "ad_text", "fingerprint") or _vision_ok
+                _is_price_ans = (_by in ("ad", "ad_text", "fingerprint", "text")
+                                 or _vision_ok)
                 if _is_price_ans and _ans:
                     if _messenger_send_text(page_id, sender_id, _ans, platform):
                         mm = _c.messages or []
@@ -27245,12 +27327,35 @@ def api_messenger_webhook(request):
                         except Exception:
                             _react_mid = None
                         if _react_mid:
+                            # luna decided to react ❤️. Capture the result — do NOT
+                            # assume it worked. On Instagram a react can be rejected
+                            # (window / non-reactable message / transient) even
+                            # though our payload matches Meta's docs exactly, and if
+                            # we swallow that the customer gets NO heart AND NO text
+                            # while the chat looks answered (the "she decided react
+                            # but didn't react" bug the owner flagged).
+                            _rok, _rerr = False, ""
                             try:
-                                _react_and_mark(conv, page_id, sender_id,
-                                                _react_mid, "❤️", platform)
-                            except Exception:
-                                pass
-                            _faq_fired = True  # handled by a reaction; send no text
+                                _rok, _rerr = _react_and_mark(
+                                    conv, page_id, sender_id,
+                                    _react_mid, "❤️", platform)
+                            except Exception as _re_e:
+                                _rok, _rerr = False, str(_re_e)[:200]
+                            if _rok:
+                                _faq_fired = True  # heart landed; send no text
+                            else:
+                                # Make the failure VISIBLE (send-failure log) instead
+                                # of silent, so the real Meta error is diagnosable,
+                                # and fall back to a tiny warm heart TEXT so the
+                                # customer still gets a warm close, not silence.
+                                try:
+                                    _log_send_failure(
+                                        page_id, platform,
+                                        "react KO (%s): %s"
+                                        % (platform, (_rerr or "?")[:150]))
+                                except Exception:
+                                    pass
+                                _ans = "🤍"
                         elif _dint == "faq":
                             _ans = _faq_answer(text, None) or ""
                         elif _dint == "feedback":
