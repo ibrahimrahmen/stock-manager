@@ -11593,8 +11593,9 @@ def api_recover_vocal(request):
             "thread_count": len(data.get("data", [])),
             "message_count": len(_raw)}
     if str(request.GET.get("raw") or "") in ("1", "true", "yes"):
+        # raw_messages only — never the raw Graph payload, whose paging URLs
+        # embed the access token.
         _out["raw_messages"] = _raw
-        _out["raw_graph"] = data
     return JsonResponse(_out,
                         json_dumps_params={"ensure_ascii": False, "indent": 2})
 
