@@ -687,13 +687,49 @@ def _order_agent_line(conv):
                         if m.get("from") == "user")
     except Exception:
         _all = ""
-    if _extract_tn_phone(_all):
-        # Number given, but address / size still missing -> nudge for those.
-        _l = _customer_lang(conv)
-        return (MESSENGER_ASK_INFO_FR if _l == "fr"
-                else MESSENGER_ASK_INFO_ARABIC if _l == "ar"
-                else MESSENGER_ASK_INFO_AR)
-    return "Bech t3adi commande ab3athelna taille, adresse w noumrouk 🤍"
+    po = getattr(conv, "pending_order", None)
+    # Figure out what the customer HAS ALREADY given, so we ask ONLY for the gap
+    # (don't tell someone who sent « Taille XL » + « Monastir » to resend their
+    # size and address — just ask for the phone).
+    has_phone = bool(_extract_tn_phone(_all))
+    try:
+        has_size = bool(_order_has_size(conv, po))
+    except Exception:
+        has_size = False
+    has_addr = bool(po and (
+        (getattr(po, "address", "") or "").strip()
+        or (getattr(po, "ville", "") or "").strip()
+        or getattr(po, "region_id", None)))
+    if not has_addr:
+        _low = (_all or "").lower()
+        try:
+            has_addr = any(_g.lower() in _low for _g in SHOP_GOVERNORATES)
+        except Exception:
+            has_addr = False
+    _miss = []
+    if not has_size:
+        _miss.append("size")
+    if not has_addr:
+        _miss.append("address")
+    if not has_phone:
+        _miss.append("phone")
+    if not _miss:
+        return ""  # everything is there; the confirmation worker owns it
+    _l = _customer_lang(conv)
+    _LBL = {
+        "tn": {"size": "el taille", "address": "el adresse",
+               "phone": "noumrou téléphone"},
+        "fr": {"size": "la taille", "address": "l'adresse",
+               "phone": "le numéro de téléphone"},
+        "ar": {"size": "القياس", "address": "العنوان", "phone": "رقم الهاتف"},
+    }
+    _lk = _l if _l in _LBL else "tn"
+    _labels = [_LBL[_lk][k] for k in _miss]
+    if _lk == "fr":
+        return "Pour finaliser votre commande 🤍 envoyez-nous %s 🤍" % ", ".join(_labels)
+    if _lk == "ar":
+        return "باش نكمّلو الكوموند 🤍 ابعثلنا %s 🤍" % " و ".join(_labels)
+    return "Bech nkamlou el commande 🤍 ab3athelna %s 🤍" % " w ".join(_labels)
 
 
 def _customer_burst_text(conv):
