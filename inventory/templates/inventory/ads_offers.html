@@ -307,7 +307,10 @@ select{background:var(--surface2);color:var(--text);border:0.5px solid var(--bor
   {% if link_rows %}
   <div class="section-title" style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
     <span>🔗 Lier les campagnes à une offre + page</span>
-    <button class="btn" style="background:var(--green);" onclick="autolinkByName(this)">🤖 Auto-lier par nom</button>
+    <span style="display:flex;gap:8px;flex-wrap:wrap;">
+      <button class="btn" style="background:var(--green);" onclick="autolinkByName(this, false)">🤖 Auto-lier par nom</button>
+      <button class="btn" style="background:var(--blue);" onclick="autolinkByName(this, true)" title="Utilise l'IA (luna) pour les noms difficiles — abréviations, synonymes. Coûte un appel IA par campagne non résolue.">🧠 + IA (cas difficiles)</button>
+    </span>
   </div>
   <div class="muted" style="margin-bottom:12px;">
     Chaque campagne (hors Barats.tn) peut être liée à une ou plusieurs paires <b>offre + page</b> — utilisez « + Offre » pour en ajouter, car une même offre peut tourner sur plusieurs pages.
@@ -371,17 +374,19 @@ function rmPair(btn) {
 
 // Batch: read the offer from each campaign name ("Page | Offre") and auto-link
 // the confident matches. Shows a summary of what it linked vs left to do.
-async function autolinkByName(btn) {
+async function autolinkByName(btn, useAi) {
   const old = btn.textContent;
-  btn.disabled = true; btn.textContent = '⏳ Analyse…';
+  btn.disabled = true; btn.textContent = useAi ? '🧠 IA en cours…' : '⏳ Analyse…';
   try {
-    const res = await fetch('/api/ads/autolink-by-name/', {
+    const url = '/api/ads/autolink-by-name/' + (useAi ? '?ai=1' : '');
+    const res = await fetch(url, {
       method: 'POST', headers: {'X-CSRFToken': csrf()},
     });
     const d = await res.json();
     if (d.status === 'ok') {
       let msg = '✅ ' + d.linked_count + ' campagne(s) liée(s) automatiquement.\n'
               + '❓ ' + d.ambiguous_count + ' à lier à la main';
+      if (d.ai_used) msg += '\n🧠 IA consultée sur ' + d.ai_used + ' campagne(s)';
       if (d.no_name) msg += '\nℹ️ ' + d.no_name + ' sans « | Offre » dans le nom';
       if (d.ambiguous_count) {
         msg += '\n\nÀ lier à la main :\n' + d.ambiguous.slice(0, 15)

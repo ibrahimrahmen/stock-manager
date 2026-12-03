@@ -954,6 +954,14 @@ def _fuzzy_offer_match(text, offers):
     nb = " ".join(sorted(best_toks))
     if nb and len(best_toks) >= 2 and (nb in nq or nq in nb):
         confident = True
+    # Glued-word match: "PoloTricotage laine" and "polo tricotage laine" become
+    # the same once spaces are dropped. Compare the space-free forms so camelCase
+    # / run-together names still match (requires a decent length so short generic
+    # words don't collide).
+    gq = "".join(_norm_match_tokens(text))
+    gb = "".join(best_toks)
+    if gb and len(gb) >= 6 and (gb in gq or gq in gb):
+        confident = True
     return best, best_score, confident
 
 
@@ -19942,8 +19950,22 @@ def api_ads_autolink(request):
     if not _orders_role_check(request):
         return JsonResponse({"status": "error", "message": "Accès refusé."}, status=403)
     from .models import Ad, Offer, AdOfferLink
+    # ?ai=1 turns on a luna fallback for the names the free word-match can't
+    # resolve (abbreviations / synonyms / word-order, e.g. "casa premium" =
+    # "Ensemble Premium Casa"). Costs one AI call per still-ambiguous campaign,
+    # so it's opt-in behind its own button.
+    import time as _time
+    use_ai = request.GET.get("ai") in ("1", "true", "yes")
+    # Keep one request short so it never hits the server timeout: spend at most
+    # ~20s on AI calls, then stop asking luna (remaining ones just stay
+    # "ambiguous"); the owner clicks again to continue where it left off.
+    _AI_TIME_BUDGET = 20.0
+    _ai_deadline = _time.monotonic() + _AI_TIME_BUDGET
     offers = list(Offer.objects.filter(is_active=True))
-    linked, ambiguous, no_name = [], [], 0
+    offers_by_name = {o.name: o for o in offers}
+    ai_offers_data = ([{"name": o.name, "desc": o.description} for o in offers]
+                      if use_ai else [])
+    linked, ambiguous, no_name, ai_used = [], [], 0, 0
     ads = (Ad.objects.filter(archived=False)
            .exclude(attribution=Ad.ATTR_BARATS)
            .prefetch_related("links")
@@ -19956,6 +19978,17 @@ def api_ads_autolink(request):
             no_name += 1
             continue
         offer, score, confident = _fuzzy_offer_match(oname, offers)
+        via = "nom"
+        if (not (offer and confident) and use_ai
+                and _time.monotonic() < _ai_deadline):
+            # Ask luna. It returns the offer NAME and whether it is sure.
+            ai_used += 1
+            try:
+                ai_name, ai_conf = _match_offer_by_text(oname, ai_offers_data)
+            except Exception:
+                ai_name, ai_conf = None, False
+            if ai_name and ai_conf and ai_name in offers_by_name:
+                offer, score, confident, via = offers_by_name[ai_name], 1.0, True, "IA"
         if offer and confident:
             page = ad.auto_sales_page
             AdOfferLink.objects.get_or_create(ad=ad, offer=offer, sales_page=page)
@@ -19964,7 +19997,7 @@ def api_ads_autolink(request):
                 ad.offer_id = offer.id  # keep legacy FK in sync
                 ad.save(update_fields=["attribution", "offer", "updated_at"])
             linked.append({
-                "campaign": ad.campaign_name, "offer": offer.name,
+                "campaign": ad.campaign_name, "offer": offer.name, "via": via,
                 "page": page.name if page else None, "score": round(score, 2),
             })
         else:
@@ -19974,7 +20007,7 @@ def api_ads_autolink(request):
             })
     ambiguous.sort(key=lambda a: a["score"], reverse=True)
     return JsonResponse({
-        "status": "ok",
+        "status": "ok", "ai": use_ai, "ai_used": ai_used,
         "linked_count": len(linked), "ambiguous_count": len(ambiguous),
         "no_name": no_name, "linked": linked, "ambiguous": ambiguous,
     })
