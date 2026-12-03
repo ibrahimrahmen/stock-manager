@@ -159,7 +159,7 @@
 
 <div id="voiceCap"></div>
 <button id="stopTalk">⏹ Stop</button>
-<div class="hint" id="hint">Cliquez sur un employé pour lui donner une tâche. Glissez pour tourner, molette pour zoomer. <span style="opacity:.5">· v14</span></div>
+<div class="hint" id="hint">Cliquez sur un employé pour lui donner une tâche. Glissez pour tourner, molette pour zoomer. <span style="opacity:.5">· v15</span></div>
 
 <aside id="panel" aria-hidden="true">
   <div class="p-head">
@@ -1057,7 +1057,14 @@ let rec = null, voiceOn = false, lastHeardAt = 0, micMuted = false;
 const NAME_ALIASES = {
   finance: ['سامي', 'سامى', 'sami', 'sammy', 'المحاسب', 'الفينونس', 'الفينانس', 'finance'],
   marketing: ['نور', 'nour', 'noor', 'الماركتينغ', 'الماركتنغ', 'marketing'],
+  stock: ['سلمى', 'سلمي', 'سلمة', 'سلمه', 'سالمة', 'سالمه', 'salma', 'selma', 'الستوك', 'stock'],
 };
+// Arabic spelling of the employee's own name, for the hints.
+const NAME_AR = { finance: 'سامي', marketing: 'نور', stock: 'سلمى' };
+function exampleName() {
+  const p = [...people.values()][0];
+  return p ? (NAME_AR[p.data.role] || p.data.name) : 'سلمى';
+}
 const COME_WORDS = ['اجا', 'إجا', 'ايجا', 'إيجا', 'اجي', 'إجي', 'ايجي', 'ايجى', 'اجى', 'تعال', 'تعالي', 'لهنا', 'لهني', 'ija', 'iji', 'lenna', 'lehna', 'l hna', 'viens', 'venez'];
 const BACK_WORDS = ['ارجع', 'ارجعي', 'أرجع', 'روح', 'روحي', 'بلاصتك', 'مكتبك', 'برا اخدم', 'retourne', 'va travailler'];
 const norm = t => String(t).toLowerCase().replace(/[أإآ]/g, 'ا').replace(/ى/g, 'ي').replace(/ة/g, 'ه').replace(/[،,.!?؟]/g, ' ').replace(/\s+/g, ' ').trim();
@@ -1084,8 +1091,13 @@ function parseOrder(text, p) {
 }
 function handleHeard(text) {
   lastHeardAt = performance.now();
-  let p = whoIn(text) || (selected ? people.get(selected) : null);
-  if (!p) { caption(text, 'Dites le nom : « نور … » ou « سامي … »'); return; }
+  // Named employee, else the one whose panel is open, else the only one there.
+  let p = whoIn(text) || (selected ? people.get(selected) : null)
+    || (people.size === 1 ? [...people.values()][0] : null);
+  if (!p) {
+    const names = [...people.values()].map(o => '« ' + (NAME_AR[o.data.role] || o.data.name) + ' … »').join(' ou ');
+    caption(text, 'Dites le nom : ' + names); return;
+  }
   const o = parseOrder(text, p);
   if (o.back) { sendBack(p); caption(text, `${p.data.name} retourne à son bureau`); return; }
   if (o.come) goToMeeting(p);
@@ -1130,7 +1142,8 @@ $('voiceBtn').onclick = () => {
   if (voiceOn) {
     if (!rec) setupRec();
     startRec();
-    caption('🎤 Je vous écoute', 'Ex. : « نور إجا لهنا » · « سامي علاش الربح نقص؟ » · « ارجع لبلاصتك »');
+    const nm = exampleName();
+    caption('🎤 Je vous écoute', `Ex. : « ${nm} إجا لهنا » · « ${nm} شنوة باش يوفى من الستوك؟ » · « ارجع لبلاصتك »`);
   } else {
     try { rec.abort(); } catch (_) {}
     caption('');
