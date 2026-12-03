@@ -27511,7 +27511,21 @@ def api_messenger_webhook(request):
                         # given) — there the confirmation flow owns it.
                         _react_mid = None
                         try:
-                            if not has_phone_now:
+                            # Normally the react/thanks handler is skipped mid-order
+                            # (phone given) so it can't collide with order collection
+                            # — BUT a bare CLOSING (ok / merci / emoji) is NEVER order
+                            # data, and a « Ok merci » AFTER the order confirmation
+                            # must still get a warm reply or ❤️. Without this it fell
+                            # in a gap: the WALL hid it (thought it was a closing) but
+                            # the order flow skipped it -> no reply, no react, not on
+                            # the wall (the ou.ssama_aouini bug).
+                            import re as _re_cl
+                            _lt = (text or "").strip()
+                            _closing_now = bool(
+                                _is_bare_ack(_lt) or _is_bare_thanks(_lt)
+                                or (_lt and not _re_cl.search(
+                                    r"[0-9a-z؀-ۿ]", _lt.lower())))
+                            if (not has_phone_now) or _closing_now:
                                 if _dint == "react":
                                     # Owner's rule: the FIRST warm/thanks word gets a
                                     # warm TEXT (marhbé / rabi ykhalik), NOT a
@@ -27530,8 +27544,15 @@ def api_messenger_webhook(request):
                                     else:
                                         _react_mid = _last_user_mid_if_replied(conv)
                                 else:
-                                    # keyword fallback (AI off / over cap).
+                                    # keyword fallback (AI off / over cap) — also the
+                                    # path for a bare closing when the decider didn't
+                                    # label it 'react'.
                                     _react_mid = _closing_react_mid(conv)
+                                    if (not _react_mid) and _closing_now \
+                                            and _last_user_is_thanks(conv):
+                                        # repeat-thanks not yet acked? send warm text
+                                        _ans = (_faq_answer(text, None)
+                                                or "3aychek, raby ykhalik 🤍")
                         except Exception:
                             _react_mid = None
                         if _react_mid:
