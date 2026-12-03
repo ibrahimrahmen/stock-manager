@@ -86,6 +86,7 @@ class FinanceFiguresTests(TestCase):
 
 class RunTaskTests(TestCase):
     def setUp(self):
+        AIEmployee.objects.update(is_active=True)   # migration 0116 deactivated Sami/Nour live
         self.emp = AIEmployee.objects.get(slug="finance")   # hired by the migration
 
     def test_seeded_employee(self):
@@ -134,6 +135,7 @@ class RunTaskTests(TestCase):
 @patch("inventory.views._claude_generate", return_value="rapport")
 class OfficeApiTests(TestCase):
     def setUp(self):
+        AIEmployee.objects.update(is_active=True)   # migration 0116 deactivated Sami/Nour live
         self.owner = User.objects.create_superuser("owner", "o@example.com", "pw")
         self.staff = User.objects.create_user("staff", "s@example.com", "pw", is_staff=True)
         for u in (self.owner, self.staff):   # skip the forced first-login password change
@@ -201,13 +203,11 @@ class OfficeApiTests(TestCase):
         self.assertEqual(r.status_code, 400)
 
     def test_cron_one_employee_per_call_once_per_day(self, gen, _ads):
-        with patch("inventory.views._meta_fetch_spend_by_campaign", return_value={}):
-            r1 = self.client.get("/cron/ai-office-daily/").json()
-            r2 = self.client.get("/cron/ai-office-daily/").json()
-            r3 = self.client.get("/cron/ai-office-daily/").json()
-        self.assertEqual({r1["employee"], r2["employee"]}, {"finance", "marketing"})
-        self.assertEqual(r3["status"], "skipped")
-        self.assertEqual(gen.call_count, 2)
+        with patch("inventory.views._meta_fetch_spend_by_campaign", return_value={}),                 patch("inventory.views._openai_generate", return_value="stock ok"):
+            rs = [self.client.get("/cron/ai-office-daily/").json() for _ in range(4)]
+        self.assertEqual({r.get("employee") for r in rs[:3]}, {"finance", "marketing", "stock"})
+        self.assertEqual(rs[3]["status"], "skipped")
+        self.assertEqual(gen.call_count, 2)          # Claude only for finance + marketing
         mk = AITask.objects.get(triggered_by="cron", employee__slug="marketing")
         self.assertEqual((mk.period_to - mk.period_from).days, 6)   # last 7 days
 
@@ -246,7 +246,7 @@ class ClaudeTemperatureTests(TestCase):
 
 
 
-from .models import Ad, AdOfferLink, Customer, MessengerConversation, Offer, OfferProduct, Order, OrderLine, OrderOffer, SalesPage
+from .models import AIConversation, Ad, AdOfferLink, Customer, MessengerConversation, Offer, OfferProduct, Order, OrderLine, OrderOffer, SalesPage
 
 
 class MarketingFiguresTests(TestCase):
@@ -329,6 +329,7 @@ class UntrackedCampaignTests(MarketingFiguresTests):
 
 class ChatTests(TestCase):
     def setUp(self):
+        AIEmployee.objects.update(is_active=True)   # migration 0116 deactivated Sami/Nour live
         self.owner = User.objects.create_superuser("owner2", "o2@example.com", "pw")
         prof = getattr(self.owner, "profile", None)
         if prof is not None and prof.must_change_password:
@@ -439,3 +440,88 @@ class PagesDailyTests(TestCase):
             d = ai_office.compute_pages_daily(DAY, DAY)
         self.assertEqual(d["days"][0]["benefit_pages"], float(page_ctx["totals"]["benefit"]))
         self.assertEqual(d["days"][0]["benefit_pages"], 35.0)   # 60 - 25
+
+
+
+class StockAgentTests(TestCase):
+    """Salma: stock forecast per product x colour x size, brain = luna."""
+
+    def setUp(self):
+        self.today = date(2026, 12, 3)
+        self.p = Product.objects.create(name="Ensemble Velour", code="VEL", buy_price=Decimal("40"),
+                                        sell_price=Decimal("89"))
+        self.black = ProductVariant.objects.create(product=self.p, color_name="BLK", color_label="Noir")
+        self.grey = ProductVariant.objects.create(product=self.p, color_name="GRY", color_label="Gris")
+        self.cust = Customer.objects.create(phone="22000000", name="S")
+        self.n = 0
+
+    def units(self, variant, size, n, status=ProductUnit.IN_STOCK):
+        for _ in range(n):
+            self.n += 1
+            ProductUnit.objects.create(variant=variant, barcode=f"U{self.n}", size=size, status=status)
+
+    def order(self, variant, size, status, days_ago, qty=1):
+        o = Order.objects.create(customer=self.cust, status=status, total=Decimal("96"))
+        Order.objects.filter(pk=o.pk).update(created_at=_at(self.today - timedelta(days=days_ago)))
+        OrderLine.objects.create(order=o, product=self.p, variant=variant, size=size,
+                                 quantity=qty, unit_price=Decimal("89"))
+
+    def test_forecast_colour_size(self):
+        # paid rate from finished orders: 6 paid, 4 returned -> 60 %
+        for i in range(6):
+            self.order(self.grey, "M", "payee", 20 + i)
+        for i in range(4):
+            self.order(self.grey, "M", "returned", 20 + i)
+        # black L: 14 ordered in the last 14 days, 5 still waiting to ship; 6 on the shelf
+        for i in range(9):
+            self.order(self.black, "L", "en_cours", 1 + i)
+        for i in range(5):
+            self.order(self.black, "L", "confirmee", 1 + (i % 3))
+        self.units(self.black, "L", 6)
+        self.units(self.black, "L", 2, ProductUnit.EARLY_RETURN)
+        # grey M: plenty of stock, slow
+        self.units(self.grey, "M", 80)
+        self.order(self.grey, "M", "en_cours", 2)
+
+        d = ai_office.compute_stock(today=self.today)
+        rows = {(r["colour"], r["size"]): r for r in d["items"]}
+        bl = rows[("Noir", "L")]
+        self.assertEqual(bl["paid_rate_pct"], 60)
+        self.assertEqual(bl["paid_rate_basis"], "produit")
+        self.assertEqual(bl["on_shelf"], 6)
+        self.assertEqual(bl["coming_back"], 2)
+        self.assertEqual(bl["waiting_orders_units"], 5)
+        self.assertEqual(bl["available"], 3.0)                 # 6 - 5 x 60 %
+        # last 7 days: 12 ordered -> 12/7/day x 60 % ~ 1.03/day -> ~2.9 days left
+        self.assertAlmostEqual(bl["real_sales_per_day"], 1.03, places=2)
+        self.assertEqual(bl["status"], "rouge")
+        self.assertGreater(bl["reorder_units"], 20)
+        self.assertEqual(rows[("Gris", "M")]["status"], "vert")
+        self.assertEqual(d["items"][0]["colour"], "Noir")       # worst first
+        json.dumps(d)
+
+    def test_salma_uses_luna(self):
+        emp = AIEmployee.objects.get(slug="stock")
+        self.assertEqual(emp.role, AIEmployee.ROLE_STOCK)
+        t = ai_office.create_task(emp, self.today, self.today, "Aujourd'hui")
+        def fake(prompt, **kw):
+            kw["usedbox"].append(kw["model"])
+            return "  الفيلور الأسود L باش يوفى  "
+        with patch("inventory.views._openai_generate", side_effect=fake) as og, \
+                patch("inventory.views._claude_generate") as cg:
+            ai_office.run_task(t)
+        t.refresh_from_db()
+        self.assertEqual(t.status, AITask.DONE)
+        self.assertEqual(t.result_text, "الفيلور الأسود L باش يوفى")
+        self.assertTrue(og.call_args.kwargs["model"].startswith("gpt"))
+        self.assertGreaterEqual(og.call_args.kwargs["max_tokens"], 4000)   # reasoning model
+        self.assertEqual(t.result_data["answered_by"], og.call_args.kwargs["model"])
+        cg.assert_not_called()
+
+    def test_salma_chat_uses_luna(self):
+        emp = AIEmployee.objects.get(slug="stock")
+        conv = AIConversation.objects.create(employee=emp)
+        with patch("inventory.views._openai_generate", return_value="We have 3 left.") as og:
+            reply, err = ai_office.chat(emp, conv, "قداش بقى؟")
+        self.assertEqual(reply, "We have 3 left.")
+        self.assertIn("قداش بقى؟", og.call_args.args[0])

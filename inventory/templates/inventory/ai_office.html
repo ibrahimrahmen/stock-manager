@@ -121,6 +121,14 @@
     .pg{display:grid;grid-template-columns:1fr auto;gap:2px 8px;padding:8px 12px;border-top:1px solid var(--border);font-size:12px}
     .pg .nm{font-weight:700}
     .pg .mt{grid-column:1 / -1;color:var(--muted)}
+    .stk{display:grid;grid-template-columns:auto 1fr auto;gap:4px 10px;align-items:center;background:var(--surface2);
+      border:1px solid var(--border);border-radius:10px;padding:9px 11px;margin-top:6px;font-size:12px}
+    .stk .tag2{font-size:10px;font-weight:700;padding:2px 7px;border-radius:999px;text-transform:uppercase}
+    .stk .rupture,.stk .rouge{background:rgba(224,80,80,.15);color:var(--red)}
+    .stk .orange{background:rgba(232,160,32,.15);color:var(--amber)}
+    .stk .vert{background:rgba(61,186,138,.15);color:var(--green)}
+    .stk .nm{font-weight:700;font-size:13px}
+    .stk .mt{grid-column:1 / -1;color:var(--muted);line-height:1.5}
     .hist{list-style:none}
     .hist li{display:flex;justify-content:space-between;gap:8px;padding:10px 0;border-bottom:1px solid var(--border);font-size:13px;cursor:pointer}
     .hist li:hover{color:var(--green)}
@@ -151,7 +159,7 @@
 
 <div id="voiceCap"></div>
 <button id="stopTalk">⏹ Stop</button>
-<div class="hint" id="hint">Cliquez sur un employé pour lui donner une tâche. Glissez pour tourner, molette pour zoomer. <span style="opacity:.5">· v11</span></div>
+<div class="hint" id="hint">Cliquez sur un employé pour lui donner une tâche. Glissez pour tourner, molette pour zoomer. <span style="opacity:.5">· v12</span></div>
 
 <aside id="panel" aria-hidden="true">
   <div class="p-head">
@@ -621,6 +629,10 @@ function fillPanel(e, first) {
     $('result').innerHTML = ''; $('taskStatus').textContent = ''; showTab('chat');
     $('chatStatus').textContent = ''; loadChat(e.slug);
     period = e.default_period || 'yesterday';
+    const isStock = e.role === 'stock';
+    $('periods').style.display = isStock ? 'none' : '';
+    $('periods').previousElementSibling.style.display = isStock ? 'none' : '';
+    $('giveTask').textContent = isStock ? 'Analyser le stock maintenant' : 'Donner la tâche';
     document.querySelectorAll('#periods button').forEach(x => x.classList.toggle('on', x.dataset.p === period));
     $('question').placeholder = e.role === 'marketing'
       ? 'مثلاً: اكتبلي نص إشهار للدودون'
@@ -643,6 +655,7 @@ async function loadTask(id, quiet) {
 function renderResult(t, quiet) {
   const d = t.result_data || {};
   if (d.campaigns) return renderMarketing(t, d, quiet);
+  if (d.items && d.rules) return renderStock(t, d, quiet);
   if (!d.sales) {
     $('result').innerHTML = t.error ? `<div class="note" style="color:var(--red)">${esc(t.error)}</div>` : '';
     return;
@@ -692,6 +705,36 @@ function renderPagesByDay(pb) {
       <div class="cell"><div class="lbl">Jours fermés ✅ (exact)</div><div class="val ${pb.profit_closed_days_exact < 0 ? 'neg' : 'pos'}">${money(pb.profit_closed_days_exact)}</div><div class="lbl">${pb.closed_days} jour(s)</div></div>
       <div class="cell"><div class="lbl">Jours ouverts ⏳ (provisoire)</div><div class="val">${money(pb.profit_open_days_provisional)}</div><div class="lbl">${pb.open_days} jour(s), commandes encore en route</div></div>
     </div>${days}`;
+}
+
+
+/* Salma (stock, luna): per product x colour x size, worst first. */
+function renderStock(t, d, quiet) {
+  const c = d.counts || {};
+  const urgent = d.items.filter(r => r.status !== 'vert');
+  const lbl = { rupture: 'Rupture', rouge: 'Urgent', orange: 'Bientôt', vert: 'OK' };
+  const row = r => `<div class="stk">
+      <span class="tag2 ${r.status}">${lbl[r.status]}</span>
+      <span class="nm">${esc(r.product)} · ${esc(r.colour)} · ${esc(r.size)}</span>
+      <b>${r.days_left == null ? '—' : Math.round(r.days_left) + ' j'}</b>
+      <span class="mt">${r.on_shelf} en stock${r.coming_back ? ` (+${r.coming_back} en retour)` : ''} · ${r.waiting_orders_units} en commandes pas encore expédiées
+        · vend vraiment ~${r.real_sales_per_day}/jour (payé ${r.paid_rate_pct}%${r.paid_rate_basis === 'global' ? ' moyen' : ''})
+        ${r.runs_out_on ? ` · rupture vers le ${esc(r.runs_out_on)}` : ''}${r.reorder_units ? ` · <b>refaire ~${r.reorder_units}</b>` : ''}</span>
+    </div>`;
+  $('result').innerHTML = `
+    <div class="section-title">${esc(t.title)}${quiet ? ' (dernière analyse)' : ''} · ${esc(d.today)}${d.answered_by ? ' · 🧠 ' + esc(d.answered_by) : ''}</div>
+    <div class="grid">
+      <div class="cell"><div class="lbl">Rupture / urgent</div><div class="val neg">${(c.rupture || 0) + (c.rouge || 0)}</div></div>
+      <div class="cell"><div class="lbl">À lancer cette semaine</div><div class="val" style="color:var(--amber)">${c.orange || 0}</div></div>
+      <div class="cell"><div class="lbl">OK</div><div class="val pos">${c.vert || 0}</div></div>
+      <div class="cell"><div class="lbl">Taux payé moyen</div><div class="val">${d.overall_paid_rate_pct}%</div></div>
+    </div>
+    ${t.result_text ? `<div class="report">${esc(t.result_text)}</div>` : ''}
+    ${t.error ? `<div class="note" style="color:var(--amber)">${esc(t.error)}</div>` : ''}
+    <div class="section-title">À surveiller (${urgent.length})</div>
+    ${urgent.map(row).join('') || '<div class="note">Rien d\'urgent 🎉</div>'}
+    ${d.units_without_colour_or_size ? `<div class="note">${d.units_without_colour_or_size} pièce(s) commandées sans couleur ou taille : pas comptées.</div>` : ''}
+    <div class="note">Réassort ${d.rules.restock_days} j. Rouge = sera en rupture avant qu'un réassort lancé aujourd'hui arrive. Les chiffres sont calculés par le logiciel ; Salma (luna) les explique.</div>`;
 }
 
 const VERDICT = { scale: 'Augmenter', watch: 'Surveiller', stop: 'Arrêter', untracked: 'Lien manquant' };

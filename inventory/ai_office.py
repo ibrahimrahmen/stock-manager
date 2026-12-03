@@ -274,6 +274,196 @@ def compute_pages_daily(date_from, date_to):
 
 
 # ---------------------------------------------------------------------------
+# Stock agent: will what we sell right now run out? (product x colour x size)
+# ---------------------------------------------------------------------------
+STOCK_LEAD_DAYS = 14        # time to restock (owner: ~2 weeks)
+STOCK_COVER_DAYS = 14       # a reorder should also cover 2 weeks after it arrives
+STOCK_RATE_WINDOW = 30      # days of finished orders used to measure the paid rate
+STOCK_MIN_FINISHED = 10     # below this, a product uses the overall paid rate
+PAID = ("payee", "livree")
+FAILED = ("returned", "returning", "annulee", "pas_serieux", "supprime_navex")
+NOT_SHIPPED_ALIVE = ("non_confirmee", "confirmee", "rappeler_plus_tard", "injoignable")
+
+
+def _root(product):
+    return product.parent_product or product
+
+
+def compute_stock(date_from=None, date_to=None, today=None):
+    """Stock forecast per (product family, colour, size) for what sells NOW.
+
+    paid rate   = share of recent FINISHED orders of the product that end payée/livrée
+                  (a confirmed order is not a sale: many come back or cancel)
+    real speed  = units ordered per day (max of last 7 / last 14 days) x paid rate
+    reserved    = units in orders not shipped yet x paid rate
+    available   = units on the shelf (en stock + retourné) - reserved
+    days left   = available / real speed ; status vs the 2-week restock time
+    reorder     = units to cover restock time + 2 weeks, minus available.
+    """
+    import math
+    from collections import defaultdict
+    from .models import OrderLine, Product
+    today = today or timezone.localdate()
+    d14 = today - timedelta(days=14)
+    d7 = today - timedelta(days=7)
+    d_rate = today - timedelta(days=STOCK_RATE_WINDOW)
+
+    base = (Order.objects.filter(exchange_of__isnull=True, sent_to_test__isnull=True))
+
+    # 1) paid rate per product family, from finished orders of the last 30 days
+    fin = defaultdict(lambda: [0, 0])          # root_id -> [paid, failed]
+    rate_lines = (OrderLine.objects
+                  .filter(order__in=base.filter(created_at__date__gte=d_rate,
+                                                created_at__date__lt=today,
+                                                status__in=PAID + FAILED))
+                  .select_related("product__parent_product", "order"))
+    seen = set()
+    for ln in rate_lines:
+        key = (_root(ln.product).id, ln.order_id)
+        if key in seen:                         # one order counts once per product
+            continue
+        seen.add(key)
+        fin[key[0]][0 if ln.order.status in PAID else 1] += 1
+    tot_paid = sum(v[0] for v in fin.values())
+    tot_fin = sum(v[0] + v[1] for v in fin.values())
+    overall_rate = (tot_paid / tot_fin) if tot_fin else 0.5
+
+    def rate_for(root_id):
+        paid, failed = fin.get(root_id, (0, 0))
+        n = paid + failed
+        if n >= STOCK_MIN_FINISHED:
+            return paid / n, n, "produit"
+        return overall_rate, n, "global"
+
+    # 2) demand: units ordered in the last 14 days (and 7), per family/colour/size
+    def units(ln):
+        mult = (ln.order_offer.quantity or 1) if ln.order_offer_id else 1
+        return (ln.quantity or 1) * mult
+
+    q14 = defaultdict(int); q7 = defaultdict(int); pending = defaultdict(int)
+    info = {}
+    no_detail = defaultdict(int)               # lines without colour/size
+    recent = (OrderLine.objects
+              .filter(order__in=base.filter(created_at__date__gte=d14, created_at__date__lt=today))
+              .select_related("product__parent_product", "variant", "order", "order_offer"))
+    for ln in recent:
+        root = _root(ln.product)
+        if not ln.variant_id or not (ln.size or "").strip():
+            no_detail[root.id] += units(ln)
+            info.setdefault(("p", root.id), root)
+            continue
+        key = (root.id, (ln.variant.color_name or "").upper(), ln.size.strip().upper())
+        info.setdefault(key, (root, ln.variant))
+        q14[key] += units(ln)
+        if ln.order.created_at.date() >= d7:
+            q7[key] += units(ln)
+    # orders still waiting to ship (any age) reserve stock
+    waiting = (OrderLine.objects
+               .filter(order__in=base.filter(status__in=NOT_SHIPPED_ALIVE),
+                       variant__isnull=False)
+               .exclude(size="")
+               .select_related("product__parent_product", "variant", "order_offer"))
+    for ln in waiting:
+        key = (_root(ln.product).id, (ln.variant.color_name or "").upper(), ln.size.strip().upper())
+        pending[key] += units(ln)
+
+    # 3) shelf stock per family/colour/size (+ units on their way back)
+    shelf = defaultdict(int); coming_back = defaultdict(int)
+    roots = {k[0] for k in q14}
+    if roots:
+        fam_ids = list(Product.objects.filter(models_Q_family(roots)).values_list("id", flat=True))
+        for u in (ProductUnit.objects.filter(variant__product_id__in=fam_ids)
+                  .exclude(status__in=(ProductUnit.SHIPPED, ProductUnit.PAID))
+                  .select_related("variant__product__parent_product")):
+            key = (_root(u.variant.product).id, (u.variant.color_name or "").upper(),
+                   (u.size or "").strip().upper())
+            if u.status in (ProductUnit.IN_STOCK, ProductUnit.RETURNED):
+                shelf[key] += 1
+            else:                               # early return / at Navex depot
+                coming_back[key] += 1
+
+    items = []
+    for key, n14 in q14.items():
+        root, variant = info[key]
+        rate, n_fin, rate_basis = rate_for(root.id)
+        ordered_per_day = max(n14 / 14.0, q7.get(key, 0) / 7.0)
+        speed = ordered_per_day * rate
+        reserved = pending.get(key, 0) * rate
+        available = shelf.get(key, 0) - reserved
+        days_left = (available / speed) if speed > 0 else None
+        if available <= 0:
+            status = "rupture"
+        elif days_left is not None and days_left < STOCK_LEAD_DAYS:
+            status = "rouge"
+        elif days_left is not None and days_left < STOCK_LEAD_DAYS + 7:
+            status = "orange"
+        else:
+            status = "vert"
+        need = speed * (STOCK_LEAD_DAYS + STOCK_COVER_DAYS) - available
+        reorder = max(0, math.ceil(need)) if status != "vert" else 0
+        items.append({
+            "product": root.name, "code": root.code,
+            "colour": variant.color_label or variant.color_name, "size": key[2],
+            "status": status,
+            "on_shelf": shelf.get(key, 0), "coming_back": coming_back.get(key, 0),
+            "waiting_orders_units": pending.get(key, 0),
+            "reserved_expected": round(reserved, 1),
+            "available": round(available, 1),
+            "ordered_14d": n14, "ordered_7d": q7.get(key, 0),
+            "paid_rate_pct": round(rate * 100), "paid_rate_basis": rate_basis,
+            "real_sales_per_day": round(speed, 2),
+            "days_left": round(days_left, 1) if days_left is not None else None,
+            "runs_out_on": (today + timedelta(days=int(days_left))).isoformat()
+                           if days_left is not None else None,
+            "reorder_units": reorder,
+        })
+    order_rank = {"rupture": 0, "rouge": 1, "orange": 2, "vert": 3}
+    items.sort(key=lambda r: (order_rank[r["status"]],
+                              r["days_left"] if r["days_left"] is not None else 1e9))
+    counts = {k: sum(1 for r in items if r["status"] == k) for k in order_rank}
+    return {
+        "today": today.isoformat(),
+        "rules": {"restock_days": STOCK_LEAD_DAYS, "cover_after_restock_days": STOCK_COVER_DAYS,
+                  "paid_rate_window_days": STOCK_RATE_WINDOW,
+                  "red_if_days_left_below": STOCK_LEAD_DAYS,
+                  "orange_if_days_left_below": STOCK_LEAD_DAYS + 7},
+        "overall_paid_rate_pct": round(overall_rate * 100),
+        "counts": counts,
+        "items": items,
+        "units_without_colour_or_size": sum(no_detail.values()),
+    }
+
+
+def models_Q_family(root_ids):
+    from django.db.models import Q
+    return Q(id__in=root_ids) | Q(parent_product_id__in=root_ids)
+
+
+def _stock_prompt(task, data):
+    urgent = [r for r in data["items"] if r["status"] != "vert"]
+    parts = [
+        "Voici l'état du stock calculé par le logiciel, par produit x couleur x taille, "
+        "pour ce qui se vend en ce moment. Ce sont les seuls chiffres que tu peux citer.",
+        "Définitions : paid_rate_pct = part des commandes récentes de ce produit qui finissent "
+        "PAYÉES (les autres reviennent ou sont annulées) ; real_sales_per_day = commandes par jour "
+        "x ce taux = pièces qui partent vraiment ; available = stock en rayon − commandes pas "
+        "encore expédiées x ce taux ; days_left = jours avant rupture ; reorder_units = pièces "
+        "à produire/commander pour couvrir le délai de réassort (2 semaines) + 2 semaines.",
+        "status : rupture = plus rien de disponible ; rouge = sera en rupture AVANT qu'un "
+        "réassort lancé aujourd'hui arrive (urgent) ; orange = à lancer cette semaine ; vert = ok.",
+        "CHIFFRES (JSON) :",
+        json.dumps({**data, "items": urgent[:60],
+                    "green_items_count": data["counts"].get("vert", 0)}, ensure_ascii=False),
+    ]
+    parts += _common_prompt_tail(task)
+    parts.append("Écris un message court (max ~150 mots), comme un message WhatsApp au patron : "
+                 "d'abord les ruptures et les rouges (produit, couleur, taille, jours restants, "
+                 "combien en refaire), puis les oranges en une ligne, puis « le reste est ok ». "
+                 "Regroupe les tailles d'un même produit/couleur sur une ligne.")
+    return "\n\n".join(parts)
+
+
+# ---------------------------------------------------------------------------
 # Marketing figures: real profit per Meta campaign
 # ---------------------------------------------------------------------------
 # Order status buckets (v2 Order) for ad performance.
@@ -539,6 +729,7 @@ def period_for(key, today=None):
 ROLE_TASK_TITLES = {
     AIEmployee.ROLE_FINANCE: "Bénéfice / pertes",
     AIEmployee.ROLE_MARKETING: "Pubs : garder / surveiller / arrêter",
+    AIEmployee.ROLE_STOCK: "Stock : ruptures à venir",
 }
 # The period each employee reports on in the automatic morning run.
 ROLE_DAILY_PERIOD = {
@@ -546,6 +737,7 @@ ROLE_DAILY_PERIOD = {
     # closed, so the report shows both the exact and the provisional profit.
     AIEmployee.ROLE_FINANCE: "last14",
     AIEmployee.ROLE_MARKETING: "last7",   # one day is too little to judge an ad
+    AIEmployee.ROLE_STOCK: "last14",      # the stock forecast uses its own windows
 }
 
 
@@ -637,7 +829,26 @@ def _marketing_prompt(task, data):
 WORKERS = {
     AIEmployee.ROLE_FINANCE: (compute_finance, _finance_prompt),
     AIEmployee.ROLE_MARKETING: (compute_marketing, _marketing_prompt),
+    AIEmployee.ROLE_STOCK: (compute_stock, _stock_prompt),
 }
+# Employees whose brain is luna (OpenAI, cheap) instead of Claude.
+LUNA_ROLES = {AIEmployee.ROLE_STOCK}
+
+
+def _luna_model():
+    from .views import _cfg, _openai_model
+    return (_cfg("AI_OFFICE_STOCK_MODEL", "") or _openai_model() or "gpt-6-luna").strip()
+
+
+def _luna(prompt, system, errbox):
+    """luna is a reasoning model: it needs a big max_tokens or it answers empty.
+    Returns (text, model_that_answered); _openai_generate falls back to Claude
+    on any OpenAI failure, and usedbox says which one really answered."""
+    from .views import _openai_generate
+    used = []
+    text = _openai_generate(prompt, max_tokens=8000, system=system or None,
+                            model=_luna_model(), errbox=errbox, timeout=80, usedbox=used)
+    return text, (used[-1] if used else _luna_model())
 
 
 def run_task(task):
@@ -658,12 +869,18 @@ def run_task(task):
         task.save(update_fields=["result_data"])
 
         errbox = []
-        model = (_cfg("AI_OFFICE_MODEL", "") or DEFAULT_MODEL).strip()
-        text = _claude_generate(
-            build_prompt(task, data), max_tokens=3000, temperature=None,
-            system=task.employee.job_description or None, model=model,
-            errbox=errbox, timeout=60,
-        )
+        if task.employee.role in LUNA_ROLES:
+            text, answered_by = _luna(build_prompt(task, data),
+                                      task.employee.job_description, errbox)
+            task.result_data = {**data, "answered_by": answered_by}
+            task.save(update_fields=["result_data"])
+        else:
+            model = (_cfg("AI_OFFICE_MODEL", "") or DEFAULT_MODEL).strip()
+            text = _claude_generate(
+                build_prompt(task, data), max_tokens=3000, temperature=None,
+                system=task.employee.job_description or None, model=model,
+                errbox=errbox, timeout=60,
+            )
         if text:
             task.result_text = text.strip()
         else:
@@ -786,8 +1003,17 @@ def chat(employee, conversation, text):
     if history[0]["role"] != "user":       # the API needs to start with a user turn
         history = history[1:]
     errbox = []
-    model = (_cfg("AI_OFFICE_MODEL", "") or DEFAULT_MODEL).strip()
-    reply = _claude_chat(_chat_system(employee), history, model, errbox=errbox)
+    if employee.role in LUNA_ROLES:
+        # Chat Completions takes the history as one conversation transcript.
+        transcript = chr(10).join(
+            ("PATRON : " if m["role"] == "user" else "TOI : ") + m["content"] for m in history)
+        reply, _ = _luna("Conversation jusqu'ici :" + chr(10) + transcript + chr(10) * 2
+                         + "Réponds au dernier message du PATRON.",
+                         _chat_system(employee), errbox)
+        reply = (reply or "").strip() or None
+    else:
+        model = (_cfg("AI_OFFICE_MODEL", "") or DEFAULT_MODEL).strip()
+        reply = _claude_chat(_chat_system(employee), history, model, errbox=errbox)
     if reply:
         msgs.append({"role": "assistant", "text": reply, "at": timezone.now().isoformat()})
     conversation.messages = msgs
