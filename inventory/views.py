@@ -2815,6 +2815,25 @@ def _delayed_brain_autoreply(conv_id, page_id, sender_id, platform=""):
             _ans = (_br.get("reply") or "").strip()
             if not _ans:
                 return
+            # SAFETY NET: the brain must NEVER collect order details (that's the
+            # order agent's job, which asks only for what's missing / stays silent
+            # once a phone is in). If a reply still looks like an order-ask
+            # (« ab3athelna el taille/adresse/noumrou/couleur »), DROP it — else the
+            # bot re-asks a customer who already gave everything (owner flagged this
+            # 2026-12-03). Order collection + the confirmation worker own that flow.
+            try:
+                _la = _ans.lower()
+                _ask_verb = ("ab3athelna" in _la or "ab3thelna" in _la
+                             or "ab3atholna" in _la or "envoyez-nous" in _la
+                             or "envoyez nous" in _la or "ابعثلنا" in _ans)
+                _ask_field = any(k in _la for k in (
+                    "taille", "tali", "9yes", "adresse", "adress", "noumrou",
+                    "numéro", "numero", "couleur")) or any(
+                    k in _ans for k in ("العنوان", "القياس", "رقم"))
+                if _ask_verb and _ask_field:
+                    return
+            except Exception:
+                pass
             if _messenger_send_text(page_id, sender_id, _ans, platform):
                 mm = _c.messages or []
                 mm.append({"from": "page", "text": _ans, "ts": "",
@@ -11191,8 +11210,13 @@ def _ai_fallback_brain(conv, page=None, model=None):
         "OBJECTIF : accueillir chaleureusement et amener le client à passer "
         "commande, en douceur, sans être lourd. Mets en avant nos atouts quand "
         "c'est utile (paiement à la livraison, vérifier avant de payer, livraison "
-        "rapide). Oriente toujours vers la commande : quand le client est "
-        "intéressé, demande gentiment la taille, l'adresse et le numéro. "
+        "rapide). Oriente vers la commande en douceur, mais NE demande JAMAIS "
+        "toi-même la taille / l'adresse / le numéro / la couleur, et ne liste "
+        "JAMAIS ces infos à envoyer : dès que le client est intéressé, prêt à "
+        "acheter, OU qu'il DONNE un seul de ces détails (taille, adresse, numéro, "
+        "couleur), mets wants_order=true et laisse reply vide (\"\"). Le système "
+        "enverra lui-même la phrase fixe qui demande SEULEMENT ce qui manque (et "
+        "rien si tout est déjà là) — toi tu ne réécris jamais cette demande. "
         "AUTONOMIE : réponds toi-même à la plupart des messages. Mets "
         "needs_human=true UNIQUEMENT pour une réclamation, un remboursement, un "
         "échange, ou un message vraiment confus. "
