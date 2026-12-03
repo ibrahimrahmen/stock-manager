@@ -19360,6 +19360,7 @@ def ads_offers_dashboard(request):
     camp_orders = defaultdict(int)                      # ad_id -> order count
     camp_rev = defaultdict(lambda: Decimal("0"))       # ad_id -> net revenue
     camp_page_count = defaultdict(int)                 # (ad_id, page_id) -> count
+    camp_manual = defaultdict(int)                     # ad_id -> orders credited by a MANUAL Offre->campagne override (capture was empty)
     page_ad_orders = defaultdict(int)                  # page_id -> ad-driven orders
     page_ad_rev = defaultdict(lambda: Decimal("0"))
     page_org_orders = defaultdict(int)                 # page_id -> organic orders
@@ -19393,12 +19394,31 @@ def ads_offers_dashboard(request):
             if _cv.matched_ad_id and _cv.matched_ad_id in ad_ids_visible:
                 _cap_ad_id = _cv.matched_ad_id
                 break
+        # MANUAL OVERRIDE fallback: if no ad reference was captured on the
+        # conversation (would otherwise leak to "Organique"), credit the order
+        # to a campaign the owner manually linked to one of the order's offers
+        # on the cost dashboard. Reuses the offer->ad maps built above. Only
+        # fires when capture is empty, so it never double-counts a captured
+        # order; at most one campaign is credited per order.
+        _manual = False
+        if _cap_ad_id is None:
+            for _oo in o.order_offers.all():
+                if not _oo.offer_id:
+                    continue
+                _a = (offer_page_to_ad.get((_oo.offer_id, page_id))
+                      or offer_nopage_to_ad.get(_oo.offer_id))
+                if _a is not None and _a.id in ad_ids_visible:
+                    _cap_ad_id = _a.id
+                    _manual = True
+                    break
         if _cap_ad_id is not None:
             camp_orders[_cap_ad_id] += 1
             camp_rev[_cap_ad_id] += order_net
             camp_page_count[(_cap_ad_id, page_id)] += 1
             page_ad_orders[page_id] += 1
             page_ad_rev[page_id] += order_net
+            if _manual:
+                camp_manual[_cap_ad_id] += 1
         else:
             organic_orders += 1
             organic_rev += order_net
@@ -19606,6 +19626,7 @@ def ads_offers_dashboard(request):
         spend = a.spend or Decimal("0")
         if not (spend > 0 or n > 0):
             continue  # hide campaigns with neither spend nor a captured order
+        _lk0 = next(iter(a.links.all()), None)  # current manual override link, if any
         camp_rows.append({
             "ad": a,
             "spend": spend,
@@ -19616,12 +19637,18 @@ def ads_offers_dashboard(request):
             "cpo": (spend / n) if n else None,
             "profit": rev - spend,
             "status": a.effective_status or "",
+            "linked_offer_id": _lk0.offer_id if _lk0 else None,
+            "manual_orders": camp_manual.get(a.id, 0),
         })
     camp_rows.sort(key=lambda r: r["spend"], reverse=True)
     camp_total_spend = sum((r["spend"] for r in camp_rows), Decimal("0"))
     camp_total_orders = sum(r["orders"] for r in camp_rows)
     camp_total_rev = sum((r["revenue"] for r in camp_rows), Decimal("0"))
     camp_total_profit = camp_total_rev - camp_total_spend
+    # An active campaign now carries its own manual-link dropdown in the camp
+    # table, so drop its legacy "non assignée" card to avoid showing it twice.
+    _camp_ad_ids = {r["ad"].id for r in camp_rows}
+    unassigned = [r for r in unassigned if r["ad"].id not in _camp_ad_ids]
     organic = {
         "orders": organic_orders,
         "revenue": organic_rev,
