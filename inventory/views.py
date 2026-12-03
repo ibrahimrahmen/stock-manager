@@ -19569,6 +19569,14 @@ def ads_offers_dashboard(request):
             g["spend"] += r["spend"]
             g["ads"].append(r)
 
+    # Every non-Barats campaign in one editable list, so the owner can set its
+    # manual Offre + Page link(s) (the capture fallback). Excludes Barats.tn-only
+    # ads (they have the carousel pool + their own offer block). Includes both
+    # not-yet-linked ads (ex-"unassigned") and ads already linked to a page.
+    link_rows = [r for r in rows
+                 if not (r["page_ids"] and r["page_ids"] <= barats_page_ids)]
+    link_rows.sort(key=lambda r: r["spend"], reverse=True)
+
     barats_offer_block = None
     if barats_offer_rows:
         _bspend = sum((r["spend"] for r in barats_offer_rows), Decimal("0"))
@@ -19626,7 +19634,6 @@ def ads_offers_dashboard(request):
         spend = a.spend or Decimal("0")
         if not (spend > 0 or n > 0):
             continue  # hide campaigns with neither spend nor a captured order
-        _lk0 = next(iter(a.links.all()), None)  # current manual override link, if any
         camp_rows.append({
             "ad": a,
             "spend": spend,
@@ -19637,7 +19644,6 @@ def ads_offers_dashboard(request):
             "cpo": (spend / n) if n else None,
             "profit": rev - spend,
             "status": a.effective_status or "",
-            "linked_offer_id": _lk0.offer_id if _lk0 else None,
             "manual_orders": camp_manual.get(a.id, 0),
         })
     camp_rows.sort(key=lambda r: r["spend"], reverse=True)
@@ -19645,10 +19651,6 @@ def ads_offers_dashboard(request):
     camp_total_orders = sum(r["orders"] for r in camp_rows)
     camp_total_rev = sum((r["revenue"] for r in camp_rows), Decimal("0"))
     camp_total_profit = camp_total_rev - camp_total_spend
-    # An active campaign now carries its own manual-link dropdown in the camp
-    # table, so drop its legacy "non assignée" card to avoid showing it twice.
-    _camp_ad_ids = {r["ad"].id for r in camp_rows}
-    unassigned = [r for r in unassigned if r["ad"].id not in _camp_ad_ids]
     organic = {
         "orders": organic_orders,
         "revenue": organic_rev,
@@ -19710,6 +19712,7 @@ def ads_offers_dashboard(request):
         "rows": rows,                 # kept for back-compat / any other use
         "page_blocks": page_blocks,   # per-page summary + detailed ads
         "unassigned": unassigned,     # ads with no page link
+        "link_rows": link_rows,       # every non-Barats campaign, editable (offre+page)
         "barats": barats_block,
         "barats_offers": barats_offer_block,   # Barats.tn ads linked to offers
         "advice_losing": advice_losing,

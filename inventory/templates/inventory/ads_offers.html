@@ -146,30 +146,22 @@ select{background:var(--surface2);color:var(--text);border:0.5px solid var(--bor
   <!-- ===== PAR CAMPAGNE — attribution directe (pub captée) ===== -->
   <div class="section-title">🎯 Par campagne — attribution directe (pub captée)</div>
   <div class="muted" style="margin-bottom:8px;">Chaque commande est attribuée à la campagne d'où le client est réellement venu (référence captée dans la conversation). Statuts comptés : En cours + Livrée + Payée.</div>
-  <div class="muted" style="margin-bottom:8px;">💡 <b>Lier à une offre</b> (dernière colonne) : secours manuel. Si une commande n'a <i>aucune</i> pub captée (elle irait dans « Organique »), elle est créditée à la campagne liée à son offre. N'affecte jamais une commande déjà captée.</div>
+  <div class="muted" style="margin-bottom:8px;">💡 Une commande sans pub captée (qui irait dans « Organique ») est créditée à la campagne liée à son <b>offre + page</b> — réglez ces liens dans « 🔗 Lier les campagnes » plus bas. 📌 = commandes créditées par ce lien manuel.</div>
   {% if camp_rows %}
   <div class="camp-wrap">
     <table class="camptable">
       <thead><tr>
-        <th>Campagne</th><th>Dépense</th><th>Commandes</th><th>Revenu</th><th>Coût / cmd</th><th>Profit</th><th>Lier à une offre</th>
+        <th>Campagne</th><th>Dépense</th><th>Commandes</th><th>Revenu</th><th>Coût / cmd</th><th>Profit</th>
       </tr></thead>
       <tbody>
       {% for r in camp_rows %}
         <tr>
           <td>{{ r.ad.campaign_name }}{% if r.status and r.status != 'ACTIVE' %}<span class="status-badge sb-other">{{ r.status }}</span>{% endif %}</td>
           <td class="num">{{ r.spend|floatformat:2 }} DT</td>
-          <td class="num">{{ r.orders }}{% if r.manual_orders %} <span class="pill pill-blue" title="commandes créditées par lien manuel">📌{{ r.manual_orders }}</span>{% endif %}</td>
+          <td class="num">{{ r.orders }}{% if r.manual_orders %} <span class="pill pill-blue" title="commandes créditées par lien manuel offre+page">📌{{ r.manual_orders }}</span>{% endif %}</td>
           <td class="num">{{ r.revenue|floatformat:2 }} DT</td>
           <td class="num cpo">{% if r.cpo %}{{ r.cpo|floatformat:3 }} DT{% else %}—{% endif %}</td>
           <td class="num {% if r.profit < 0 %}neg{% else %}pos{% endif %}">{{ r.profit|floatformat:2 }} DT</td>
-          <td>
-            <select onchange="linkCamp({{ r.ad.id }}, this.value)" title="Lier cette campagne à une offre (secours si la pub n'est pas captée)">
-              <option value="none">— aucune —</option>
-              {% for offer in offers %}
-              <option value="{{ offer.id }}" {% if r.linked_offer_id == offer.id %}selected{% endif %}>{{ offer.name }}</option>
-              {% endfor %}
-            </select>
-          </td>
         </tr>
       {% endfor %}
       </tbody>
@@ -180,7 +172,6 @@ select{background:var(--surface2);color:var(--text);border:0.5px solid var(--bor
         <td class="num">{{ camp_total_rev|floatformat:2 }} DT</td>
         <td class="num">—</td>
         <td class="num {% if camp_total_profit < 0 %}neg{% else %}pos{% endif %}">{{ camp_total_profit|floatformat:2 }} DT</td>
-        <td></td>
       </tr></tfoot>
     </table>
   </div>
@@ -310,11 +301,14 @@ select{background:var(--surface2);color:var(--text);border:0.5px solid var(--bor
   {% endfor %}
   {% endif %}
 
-  <!-- (Ancienne section « par page » en pool remplacée par « Par page — attribution directe » ci-dessus.) -->
-
-  {% if unassigned %}
-  <div class="section-title">❔ Pubs non assignées à une page</div>
-  {% for r in unassigned %}
+  <!-- ===== LIER LES CAMPAGNES — offre + page (secours d'attribution) ===== -->
+  {% if link_rows %}
+  <div class="section-title">🔗 Lier les campagnes à une offre + page</div>
+  <div class="muted" style="margin-bottom:12px;">
+    Chaque campagne (hors Barats.tn) peut être liée à une ou plusieurs paires <b>offre + page</b> — utilisez « + Offre » pour en ajouter, car une même offre peut tourner sur plusieurs pages.
+    Ce lien sert <b>uniquement de secours</b> : si une commande n'a aucune pub captée (elle irait dans « Organique »), elle est créditée à la campagne liée à son offre <b>sur sa page</b>. Les commandes déjà captées ne sont jamais touchées.
+  </div>
+  {% for r in link_rows %}
     {% include "inventory/_ad_card.html" %}
   {% endfor %}
   {% endif %}
@@ -367,17 +361,6 @@ function rmPair(btn) {
   const row = btn.closest('.pair');
   if (wrap.querySelectorAll('.pair').length > 1) row.remove();
   else { row.querySelectorAll('select').forEach(s => s.value = 'none'); }
-}
-
-// Camp table: link (or unlink) a campaign to a single offer — the manual
-// override used only when a conversation captured no ad reference.
-async function linkCamp(adId, offerId) {
-  const payload = (offerId && offerId !== 'none')
-    ? {attribution: 'offer', pairs: [{offer_id: offerId, page_id: null}]}
-    : {attribution: 'offer', pairs: []};
-  const data = await post(adId, payload);
-  if (data.status === 'ok') { setTimeout(() => location.reload(), 300); }
-  else { alert(data.message || 'Erreur.'); }
 }
 
 async function setAttr(adId, attribution) {
