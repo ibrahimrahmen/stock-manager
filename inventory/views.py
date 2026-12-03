@@ -3500,8 +3500,11 @@ BOT_SYSTEM_PROMPT_AR = (
     "w n7ebou el 7arif ykoun radhi') wala khalli el equipe tjaweb. MA "
     "TKHALTECH bin el zouz m3ani.\n\n"
 
-    "GUIDE DES TAILLES (kén el 7arif ma ya3rafch 9is mte3ou wala ysa2el 'anhi "
-    "taille tjini'): OTLOB mennou TOULOU (cm) w WEZNOU (kg), baadha 5amnlou el "
+    "GUIDE DES TAILLES (kén el 7arif ma ya3rafch 9is mte3ou, wala ysa2el 'anhi "
+    "taille tjini', wala METMAHHEL BIN ZOUZ TAILLES ('S wala M?', 'nekhou s "
+    "wala m', 's ou m'), wala 7ab taille mte3 CADEAU l 7add okhor, wala talab "
+    "3awnek ('3awenni', 'nhebek taaweni', 'aidez-moi', 'conseille-moi')): OTLOB "
+    "mennou TOULOU (cm) w WEZNOU (kg) mte3 eli bech yelbes, baadha 5amnlou el "
     "taille mel tableau hedha (libes men S lel XXL barka):\n"
     "  S = 55-63 kg / 160-170 cm ; M = 63-73 kg / 167-178 cm ; L = 73-84 kg / "
     "174-186 cm ; XL = 84-96 kg / 181-192 cm ; XXL = 96-110 kg / 186-197 cm.\n"
@@ -3511,6 +3514,12 @@ BOT_SYSTEM_PROMPT_AR = (
     "(mathal 42), el toul/wazn ma y9ollekch 3al pointure.\n"
     "  Kén el 7arif 3tak toul + wazn: 3tih el taille mrigla direct b jomla "
     "wa7da. Kén ma 3andouch, otlob barka 'toulek (cm) w weznek (kg)'.\n"
+    "  MOHIM BARCHA (ki el 7arif METMAHHEL wala 7ayer — 's wala m?', cadeau, "
+    "'3awenni'): 3OMREK ma t9ollou barka 'khou S' 3la 9ad ma 9allek 'yelbes S'. "
+    "OTLOB owwel 3al TOUL + WAZN mte3 eli bech yelbes, w baadha 9ARRAR ENTI "
+    "taille WA7DA b thi9a ('5amemt, khou taille M khouya 🤍') w zidlou eli el "
+    "badlan momken ken ma jetech mrigla. Enti eli t3awnou ya5tar, ma tkhallihch "
+    "7ayer.\n"
     "  TAILLES MAWJOUDIN: ki el 7arif ysa2el 'chnowa el tailles el mawjoudin', "
     "'anhi tailles 3andkom', 'chnma tayet lmwjouden'... 3tih: 'el libes 3andna "
     "men S lel XXL 🤍, w el sneakers mel 40 lel 44. 9ollna taille eli t7eb w "
@@ -7225,13 +7234,41 @@ def _openai_generate(prompt, max_tokens=1024, temperature=0.0, cached_prefix=Non
     return _claude_fallback("→ bascule Claude")
 
 
+def _looks_like_garbage_transcript(text):
+    """True when a voice transcript is almost certainly a Whisper HALLUCINATION.
+    Whisper-family models invent text in a random language (Korean/CJK/Cyrillic/
+    Thai…) on silent, noisy or music-only audio — e.g. a real Tunisian vocal
+    came back as « 물려해볼 걸 수 있어 ». Barats customers speak Tunisian: Arabic
+    script + Latin (arabizi / French) + digits. If a foreign script dominates
+    the letters, it's garbage -> reject so the caller keeps the clean
+    '🎤 Message vocal' marker instead of feeding nonsense to luna."""
+    t = (text or "").strip()
+    if not t:
+        return True
+    letters = foreign = 0
+    for ch in t:
+        if not ch.isalpha():
+            continue
+        letters += 1
+        o = ord(ch)
+        if o < 0x250:                                  # Latin (incl. extended-A)
+            continue
+        if (0x600 <= o <= 0x6FF or 0x750 <= o <= 0x77F   # Arabic blocks
+                or 0xFB50 <= o <= 0xFDFF or 0xFE70 <= o <= 0xFEFF):
+            continue
+        foreign += 1
+    return bool(letters) and (foreign / letters) > 0.3
+
+
 def _transcribe_voice_note(audio_url, timeout=20):
     """Download a Meta voice-note (audio attachment) and transcribe it with
     OpenAI so luna can READ a vocal like a typed message — the transcript then
-    flows through the normal decider/reply pipeline. Auto-detects the language
-    (Tunisian customers mix Arabic + French). Returns the transcript, or "" on
-    ANY failure (the caller then falls back to the '🎤 Message vocal' marker and
-    a human handles it). Best-effort, never raises."""
+    flows through the normal decider/reply pipeline. A Tunisian/French `prompt`
+    hint biases decoding toward the right vocabulary (and away from random-
+    language hallucinations), and a garbage-script guard drops a hallucinated
+    transcript. Returns the transcript, or "" on ANY failure or garbage (the
+    caller then falls back to the '🎤 Message vocal' marker and a human handles
+    it). Best-effort, never raises."""
     import urllib.request as _ureq
     import json as _json
     api_key = _cfg("OPENAI_API_KEY", "").strip()
@@ -7262,13 +7299,21 @@ def _transcribe_voice_note(audio_url, timeout=20):
     elif ".wav" in _lu:
         _fname, _ctype = "voice.wav", "audio/wav"
 
-    def _model_part(mname):
+    # A decoding hint: the audio is a Tunisian clothing-shop customer (Arabic +
+    # French). It biases the model toward real ar/fr words and sharply cuts the
+    # "hallucinate in Korean/Chinese on unclear audio" failure.
+    _HINT = ("Message vocal d'un client tunisien d'une boutique de vêtements, "
+             "en arabe tunisien et français : taille, couleur, livraison, "
+             "commande, adresse.")
+
+    def _part(name, value):
         return (("--" + boundary + "\r\n"
-                 "Content-Disposition: form-data; name=\"model\"\r\n\r\n"
-                 + mname + "\r\n").encode("utf-8"))
+                 "Content-Disposition: form-data; name=\"" + name + "\"\r\n\r\n"
+                 + value + "\r\n").encode("utf-8"))
 
     def _build(mname):
-        b = _model_part(mname)
+        b = _part("model", mname)
+        b += _part("prompt", _HINT)
         b += ("--" + boundary + "\r\n"
               "Content-Disposition: form-data; name=\"file\"; filename=\""
               + _fname + "\"\r\n"
@@ -7286,7 +7331,11 @@ def _transcribe_voice_note(audio_url, timeout=20):
                        "multipart/form-data; boundary=" + boundary)
         with _ureq.urlopen(req, timeout=timeout) as resp:
             rd = _json.loads(resp.read().decode("utf-8"))
-        return (rd.get("text") or "").strip()
+        _txt = (rd.get("text") or "").strip()
+        # Drop a hallucinated transcript (random foreign script on noisy audio).
+        if _looks_like_garbage_transcript(_txt):
+            return ""
+        return _txt
 
     try:
         return _post(model)
@@ -10497,6 +10546,18 @@ def _availability_reply(conv, page=None):
     except Exception:
         lang = "tn"
     _shoe = any(k in low for k in _SIZE_SHOE_CUES)
+
+    # 0) SIZE-ADVICE / hesitation ("S wala M?", a gift, "aide-moi choisir") is
+    #    NOT a stock question -> bail to '' so luna's brain handles it (it asks
+    #    the height + weight and recommends from the size guide). This keeps the
+    #    generic "we carry S..XXL" range from pre-empting the real advice.
+    if any(k in low for k in (
+            "s wala m", "m wala s", "s ou m", "m ou s", "m wala l", "l wala m",
+            "l ou m", "m ou l", "cadeau", "cadaou", "3awenni", "3aweni",
+            "aidez", "aide moi", "aide-moi", "conseil", "taaweni", "t3awenni",
+            "metmahhel", "mtmahhel", "7ayer", "7ayra", "chnowa ne5ou",
+            "chnowa nekhou", "ay taille ne5ou", "anhi taille ne5ou")):
+        return ""
 
     # 1) KIDS / age question -> we carry adult sizes only. Answer honestly.
     _age = _kids_age_in_text(low)
