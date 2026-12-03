@@ -186,19 +186,18 @@ select{background:var(--surface2);color:var(--text);border:0.5px solid var(--bor
     <div class="crev"><span class="clabel">Revenu</span><br><b>{{ organic.revenue|floatformat:2 }} DT</b></div>
   </div>
 
-  <!-- ===== PAR PAGE — attribution directe (campagnes groupées par page) ===== -->
-  <div class="section-title">📄 Par page — attribution directe</div>
-  <div class="muted" style="margin-bottom:8px;">Chaque campagne est placée sous la page où ses commandes captées ont atterri. Totaux page = somme de ses campagnes.</div>
+  <!-- ===== PAR BOX (préfixe de page dans le nom de campagne) ===== -->
+  <div class="section-title">📄 Par box — préfixe « Page | … » du nom de campagne</div>
+  <div class="muted" style="margin-bottom:8px;">Chaque campagne est rangée dans la box de son <b>préfixe</b> (le texte avant « | » dans « Page | Offre »), pas selon la page où la commande est tombée. Total box = somme de ses campagnes.</div>
   {% for pb in pageblocks_direct %}
   <div class="barats-card" style="margin-bottom:8px;">
-    <div class="cname" style="font-weight:600;margin-bottom:8px;font-size:15px;">{{ pb.page_name }}</div>
+    <div class="cname" style="font-weight:600;margin-bottom:8px;font-size:15px;">📦 {{ pb.page_name }}</div>
     <div class="barats-metrics">
       <div class="bm"><div class="l">Dépense</div><div class="v">{{ pb.spend|floatformat:2 }} DT</div></div>
       <div class="bm"><div class="l">Commandes (pub)</div><div class="v">{{ pb.orders }}</div></div>
       <div class="bm"><div class="l">Coût / cmd</div><div class="v cpo">{% if pb.cpo %}{{ pb.cpo|floatformat:3 }} DT{% else %}—{% endif %}</div></div>
       <div class="bm"><div class="l">Revenu</div><div class="v">{{ pb.revenue|floatformat:2 }} DT</div></div>
       <div class="bm"><div class="l">Profit</div><div class="v {% if pb.profit < 0 %}neg{% else %}pos{% endif %}">{{ pb.profit|floatformat:2 }} DT</div></div>
-      <div class="bm"><div class="l">Organique</div><div class="v">{{ pb.organic_orders }} cmd · {{ pb.organic_rev|floatformat:0 }} DT</div></div>
     </div>
   </div>
   <div class="camp-wrap">

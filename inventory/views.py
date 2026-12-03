@@ -110,6 +110,26 @@ WEBSITE_DOMAIN_TO_SALESPAGE_NAME = {
 }
 
 
+def _campaign_box(campaign_name):
+    """The owner names campaigns "<Page> | <Offre>" (e.g.
+    "Next Gen | Gillet capuche nk Sherpa"). The part BEFORE the first '|' is the
+    page/box the campaign belongs to. Returns that prefix, or the whole name if
+    there is no '|', or "—" when empty."""
+    s = (campaign_name or "").strip()
+    if "|" in s:
+        return s.split("|", 1)[0].strip() or "—"
+    return s or "—"
+
+
+def _campaign_offer_name(campaign_name):
+    """The part AFTER the first '|' in "<Page> | <Offre>" — the offer the
+    campaign advertises (e.g. "Gillet capuche nk Sherpa"). Empty if no '|'."""
+    s = (campaign_name or "").strip()
+    if "|" in s:
+        return s.split("|", 1)[1].strip()
+    return ""
+
+
 def _extract_tn_phone(text):
     """Extract a valid Tunisian mobile (8 digits) from free text.
 
@@ -19656,24 +19676,18 @@ def ads_offers_dashboard(request):
         "revenue": organic_rev,
     }
 
-    # --- NEW: per-page blocks from direct attribution. Each campaign is placed
-    # under the page where it captured the MOST orders (a campaign = one account
-    # = one page in practice). Page totals are just the sum of its campaigns. ---
-    camp_primary_page = {}
-    _best_n = {}
-    for (aid, pid), n in camp_page_count.items():
-        if n > _best_n.get(aid, -1):
-            _best_n[aid] = n
-            camp_primary_page[aid] = pid
+    # --- BOX blocks: a "box" is the PAGE PREFIX in the campaign name, which the
+    # owner writes as "<Page> | <Offre>" (e.g. "Next Gen | Gillet capuche" ->
+    # box "Next Gen"). Campaigns are grouped by that prefix, NOT by the captured
+    # page, so a campaign lands in its intended box even if its orders came in
+    # through a different FB page. Box totals = sum of its campaigns. ---
     _pbd = {}
     for r in camp_rows:
-        pid = camp_primary_page.get(r["ad"].id)
-        blk = _pbd.get(pid)
+        box = _campaign_box(r["ad"].campaign_name)
+        blk = _pbd.get(box)
         if blk is None:
-            _pg = page_by_id.get(pid)
-            blk = _pbd[pid] = {
-                "page": _pg,
-                "page_name": (_pg.name if _pg else "—"),
+            blk = _pbd[box] = {
+                "page_name": box,
                 "spend": Decimal("0"), "orders": 0, "revenue": Decimal("0"),
                 "campaigns": [],
             }
@@ -19682,11 +19696,9 @@ def ads_offers_dashboard(request):
         blk["revenue"] += r["revenue"]
         blk["campaigns"].append(r)
     pageblocks_direct = []
-    for pid, blk in _pbd.items():
+    for box, blk in _pbd.items():
         blk["cpo"] = (blk["spend"] / blk["orders"]) if blk["orders"] else None
         blk["profit"] = blk["revenue"] - blk["spend"]
-        blk["organic_orders"] = page_org_orders.get(pid, 0)
-        blk["organic_rev"] = page_org_rev.get(pid, Decimal("0"))
         pageblocks_direct.append(blk)
     pageblocks_direct.sort(key=lambda b: b["spend"], reverse=True)
 
