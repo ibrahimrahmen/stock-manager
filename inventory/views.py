@@ -11198,7 +11198,11 @@ def _ai_fallback_brain(conv, page=None, model=None):
         "cas, résume ce qu'il COMMANDE (produit + taille + couleur + adresse) et "
         "mets needs_human=true pour confirmer. "
         "RÈGLE ABSOLUE : n'invente JAMAIS un prix, une date de livraison précise, "
-        "ni une promotion — aucun chiffre de ta part. MAIS ne réponds JAMAIS par "
+        "ni une promotion — aucun chiffre de ta part. DÉLAI DE LIVRAISON : si le "
+        "contexte te donne une ligne « DÉLAI LIVRAISON », tu PEUX répondre à "
+        "« wa9tech tousel ? / quand ça arrive ? » en utilisant EXACTEMENT cette "
+        "phrase (c'est la vraie, calculée) ; sans cette ligne, ne donne aucune "
+        "date. MAIS ne réponds JAMAIS par "
         "une phrase vide du type « l'agent va te répondre sur le prix » : c'est "
         "un non-sens qui frustre le client. Si le client demande le prix et que "
         "tu ne connais pas le produit, demande-lui simplement une PHOTO de "
@@ -11239,7 +11243,18 @@ def _ai_fallback_brain(conv, page=None, model=None):
         'que veut le client, 1 ligne en français>", "reply": "<réponse courte '
         'dans la langue du client, ou \"\" si wants_order=true>"}'
     )
-    prompt = "Conversation:\n%s\n\nJSON:" % transcript
+    # Give luna the LIVE delivery delay (computed from the clock + the Navex
+    # Sunday-skip schedule) as an AUTHORIZED phrase, so it can answer a « wa9tech
+    # tousel ? » itself with the RIGHT days instead of dodging — without ever
+    # inventing a date. Harmless on non-delivery questions (luna uses it only when
+    # asked about timing).
+    try:
+        _deliv_line = _delivery_promise_tn(lang=_customer_lang(conv))
+    except Exception:
+        _deliv_line = ""
+    prompt = (("DÉLAI LIVRAISON (si le client demande QUAND ça arrive, réponds "
+               "EXACTEMENT par : « %s »):\n\n" % _deliv_line) if _deliv_line
+              else "") + "Conversation:\n%s\n\nJSON:" % transcript
     errbox = []
     # When the owner switched the agent to OpenAI, the sales reply runs on GPT —
     # even if a caller passed a Claude model override (that override was only a
@@ -27847,21 +27862,24 @@ def api_messenger_webhook(request):
                                     pass
                                 _ans = "🤍"
                         elif _dint == "faq":
-                            # Fixed FAQ answer first (free, instant, exact — open
-                            # parcel, delivery timing, size-swap…). When NO canned
-                            # line fits the question, don't just propose on the
-                            # wall — let LUNA's brain answer and AUTO-SEND it, the
-                            # SAME safe path availability already uses. luna's own
-                            # needs_human flag is the gate: a clear factual answer
-                            # (e.g. « new, not friperie ») goes out on its own,
-                            # while an uncertain or risky one sets needs_human and
-                            # stays on the wall for a human. So we never have to
-                            # hand-add a keyword line for every possible question.
-                            _ans = _faq_answer(text, None) or ""
-                            if (not _ans) and _price_only_on:
+                            # Owner's rule 2026-12-03: on BARATS the canned FAQ is
+                            # OFF — luna's BRAIN answers FAQ itself. It already knows
+                            # our policies (open-before-pay, size-swap, quality /
+                            # real-photo, online shop + cash-on-delivery, the sizes)
+                            # and now the LIVE delivery delay, injected into its
+                            # context — so it answers naturally, in the client's
+                            # language, handling phrasings a keyword list misses. It
+                            # AUTO-SENDS when confident and only holds on the wall
+                            # for a complaint / refund / exchange / confused message
+                            # (luna's own needs_human flag). Other pages keep the
+                            # instant canned FAQ line.
+                            if _price_only_on:
                                 _faq_fired = True
                                 _delayed_brain_autoreply(
                                     conv.id, page_id, sender_id, platform)
+                                _ans = ""
+                            else:
+                                _ans = _faq_answer(text, None) or ""
                         elif _dint == "feedback":
                             # The customer is giving an OPINION on the product (not
                             # asking to exchange) -> thank + graciously acknowledge.
