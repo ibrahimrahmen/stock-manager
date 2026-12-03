@@ -3246,7 +3246,7 @@ def _exchange_reply(lang, when, in_progress=False):
         if lang == "ar":
             return ("باش تبدّل، كلّمنا توّا على %s (من 10 للـ16) ونعملولك "
                     "التبديل 🤍" % num)
-        return ("Bech tbaddel, 3ayetelna taw 3al %s (mel 10 lel 16h) "
+        return ("Bech tbaddel, kallemna taw 3al %s (mel 10 lel 16h) "
                 "w na3mloulek l'échange 🤍" % num)
     if when == "tomorrow":
         if in_progress:
@@ -3257,7 +3257,7 @@ def _exchange_reply(lang, when, in_progress=False):
             if lang == "ar":
                 return ("الكولي مازال في الطريق 🤍 كي يوصلك، كلّمنا غدوة من 10 "
                         "للـ16 على %s باش نبدلولك" % num)
-            return ("El colis mazel fi tri9 🤍 ki yousel, 3ayetelna ghodwa mel "
+            return ("El colis mazel fi tri9 🤍 ki yousel, kallemna ghodwa mel "
                     "10 lel 16h 3al %s w na3mloulek l'échange" % num)
         if lang == "fr":
             return ("Pour l'échange, appelle-nous demain entre 10h et 16h au %s "
@@ -3265,7 +3265,7 @@ def _exchange_reply(lang, when, in_progress=False):
         if lang == "ar":
             return ("باش تبدّل، كلّمنا غدوة من 10 للـ16 على %s ونعملولك "
                     "التبديل 🤍" % num)
-        return ("Bech tbaddel, 3ayetelna ghodwa mel 10 lel 16h 3al %s "
+        return ("Bech tbaddel, kallemna ghodwa mel 10 lel 16h 3al %s "
                 "w na3mloulek l'échange 🤍" % num)
     # generic: we don't know the order state -> just the line + window
     if lang == "fr":
@@ -3273,7 +3273,7 @@ def _exchange_reply(lang, when, in_progress=False):
                 "fait l'échange 🤍" % num)
     if lang == "ar":
         return ("باش تبدّل، كلّمنا على %s من 10 للـ16 ونعملولك التبديل 🤍" % num)
-    return ("Bech tbaddel, 3ayetelna 3al %s mel 10 lel 16h w na3mloulek "
+    return ("Bech tbaddel, kallemna 3al %s mel 10 lel 16h w na3mloulek "
             "l'échange 🤍" % num)
 
 
