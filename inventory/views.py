@@ -2694,14 +2694,16 @@ def _delayed_price_autoreply(conv_id, page_id, sender_id, platform=""):
                 _vision_ok = (_by == "vision" and _vscore is not None
                               and _vscore >= VISION_ESCALATE_SCORE)
                 # LOOK-ALIKE HOLD: the photo matched several different-priced
-                # products AND the top match is NOT clearly dominant (Vision score
-                # below 94) — genuinely ambiguous, so leave it on the wall for a
-                # human to pick. A CONFIDENT top match (>=94) auto-sends even if
-                # other-priced items sit in the shortlist (those are rarely real
-                # look-alikes — the shortlist just shares a keyword). The wall still
-                # shows the price_options picker as a manual override either way.
+                # products AND the top match is below the auto-send bar (Vision
+                # score < VISION_ESCALATE_SCORE = 90) — genuinely ambiguous, so
+                # leave it on the wall for a human to pick. At/above 90% the top
+                # match auto-sends even if other-priced items sit in the shortlist
+                # (owner's rule 2026-12-03: "only send auto when it's above 90%" —
+                # unified with the single 90% bar used everywhere else, instead of
+                # the old stricter 94). The wall still shows the price_options
+                # picker as a manual override either way.
                 if (_tr.get("price_options") and len(_tr["price_options"]) > 1
-                        and (_vscore or 0) < 94):
+                        and (_vscore or 0) < VISION_ESCALATE_SCORE):
                     return
                 _is_price_ans = (_by in ("ad", "ad_text", "fingerprint", "text")
                                  or _vision_ok)
