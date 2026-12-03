@@ -528,6 +528,20 @@ MIN_ORDERS_TO_SCALE = 5
 STOP_RETURN_RATE = 50.0               # % of finished orders returned
 SCALE_MAX_RETURN_RATE = 30.0
 MIN_FINISHED_FOR_RATE = 4             # finished orders needed to trust a return rate
+PAID_RATE_LOOKBACK_DAYS = 45          # window for the shop-wide "really paid" rate
+
+
+def _shop_success_rate(date_to):
+    """Share of SHIPPED orders that end delivered/paid (vs returned), measured on
+    finished orders of the last weeks. Used for campaigns too young to have their
+    own rate. None if there is no history."""
+    from django.db.models import Count, Q
+    agg = (Order.objects.filter(created_at__date__gt=date_to - timedelta(days=PAID_RATE_LOOKBACK_DAYS),
+                                created_at__date__lte=date_to, exchange_of__isnull=True)
+           .aggregate(ok=Count("id", filter=Q(status__in=DELIVERED)),
+                      ko=Count("id", filter=Q(status__in=RETURNED))))
+    n = (agg["ok"] or 0) + (agg["ko"] or 0)
+    return (agg["ok"] / n) if n >= MIN_FINISHED_FOR_RATE else None
 
 
 def _verdict(c):
@@ -544,9 +558,12 @@ def _verdict(c):
         return "watch", "trop tôt pour juger (peu de dépense et de commandes)"
     if rr_known and rr >= STOP_RETURN_RATE:
         return "stop", f"{rr:.0f}% des commandes terminées reviennent en retour"
-    if c["est_profit"] < 0 and spend >= MIN_SPEND_TO_JUDGE:
-        return "stop", "la pub coûte plus que la marge qu'elle rapporte"
-    if (c["est_profit"] > 0 and c["confirmed"] >= MIN_ORDERS_TO_SCALE
+    # Judge on the EXPECTED profit: orders still on the way only count for the
+    # share that really ends up paid (owner: "confirmée" is not a sale).
+    profit = c.get("expected_profit", c["est_profit"])
+    if profit < 0 and spend >= MIN_SPEND_TO_JUDGE:
+        return "stop", "la pub coûte plus que la marge des commandes qui seront vraiment payées"
+    if (profit > 0 and c["confirmed"] >= MIN_ORDERS_TO_SCALE
             and (not rr_known or rr < SCALE_MAX_RETURN_RATE)):
         return "scale", "rentable avec assez de commandes et peu de retours"
     return "watch", "résultat moyen ou pas encore assez clair"
@@ -680,6 +697,7 @@ def compute_marketing(date_from, date_to, with_previous=True):
     from .models import Product
     prod_info = {p.id: p for p in Product.objects.filter(id__in=all_pids)}
 
+    shop_rate = _shop_success_rate(date_to)
     rows = []
     for key, c in camps.items():
         if c["spend"] <= 0 and c["leads"] == 0:
@@ -688,6 +706,20 @@ def compute_marketing(date_from, date_to, with_previous=True):
         finished = c["delivered"] + c["returned"]
         margin = c["net_sales"] - c["cost"]
         est_profit = margin - c["spend"] - RETURN_FEE * c["returned"]
+        # Orders still on the way: only the share that really gets paid counts.
+        if finished >= MIN_FINISHED_FOR_RATE:
+            rate, rate_src = c["delivered"] / finished, "campagne"
+        elif shop_rate is not None:
+            rate, rate_src = shop_rate, "boutique"
+        else:
+            rate, rate_src = (c["delivered"] / finished if finished else 1.0), "campagne"
+        shipped_kept = c["pending"] + c["delivered"]
+        unit_margin = (margin / shipped_kept) if shipped_kept else Decimal("0")
+        r = Decimal(str(round(rate, 4)))
+        exp_lost = c["pending"] * (1 - r)
+        expected_profit = (margin - unit_margin * exp_lost - c["spend"]
+                           - RETURN_FEE * (c["returned"] + exp_lost))
+        expected_paid = c["delivered"] + c["pending"] * r
         low_stock = []
         for pid in sorted(key_products.get(key, ())):
             p = prod_info.get(pid)
@@ -709,6 +741,11 @@ def compute_marketing(date_from, date_to, with_previous=True):
             "cost_per_confirmed": _f(c["spend"] / confirmed) if confirmed else None,
             "net_sales": _f(c["net_sales"]), "margin": _f(margin),
             "est_profit": _f(est_profit), "low_stock_products": low_stock[:5],
+            "paid_rate_pct": round(100 * rate, 1), "paid_rate_source": rate_src,
+            "expected_paid_orders": round(float(expected_paid), 1),
+            "expected_profit": _f(expected_profit),
+            "cost_per_paid_order": (_f(c["spend"] / expected_paid)
+                                    if expected_paid > 0 else None),
             "is_organic": key == "organic",
         }
         if key == "organic":
@@ -730,6 +767,9 @@ def compute_marketing(date_from, date_to, with_previous=True):
             "ad_orders_confirmed": tot_conf,
             "cost_per_confirmed": round(tot_spend / tot_conf, 3) if tot_conf else None,
             "ad_est_profit": round(sum(r["est_profit"] for r in paid), 3),
+            "ad_expected_profit": round(sum(r["expected_profit"] for r in paid), 3),
+            "ad_expected_paid_orders": round(sum(r["expected_paid_orders"] for r in paid), 1),
+            "shop_paid_rate_pct": round(100 * shop_rate, 1) if shop_rate is not None else None,
             "campaigns": len(paid),
             "scale": sum(1 for r in paid if r["verdict"] == "scale"),
             "watch": sum(1 for r in paid if r["verdict"] == "watch"),
@@ -850,28 +890,51 @@ def _finance_prompt(task, data):
     return "\n\n".join(parts)
 
 
+def _ads_brief(data, limit=25):
+    """The campaign figures an ads report / chat / call needs, without noise."""
+    keep = ("name", "meta_status", "verdict", "reason", "spend", "leads", "confirmed",
+            "not_shipped", "pending", "delivered", "returned", "return_rate_pct",
+            "paid_rate_pct", "paid_rate_source", "expected_paid_orders",
+            "cost_per_paid_order", "expected_profit", "low_stock_products")
+    return {
+        "period": data["period"], "ads_available": data["ads_available"],
+        "totals": data["totals"], "rules": data["rules"],
+        "previous_period": data.get("previous_period"),
+        "campaigns": [{k: r.get(k) for k in keep} for r in data["campaigns"][:limit]],
+    }
+
+
 def _marketing_prompt(task, data):
     parts = [
         "Voici la performance de chaque campagne Meta, calculée par le logiciel "
         "(montants en TND). Ce sont les seuls chiffres que tu as le droit d'utiliser.",
-        "Définitions : leads = commandes reçues ; confirmed = commandes expédiées "
-        "(en route + livrées + retournées) ; not_shipped = annulées / injoignables / "
-        "pas sérieux ; return_rate_pct = retours / commandes terminées (livrées + "
-        "retournées) ; est_profit = (ventes nettes − prix d'achat) des commandes "
-        "non retournées − pub − 1 DT par retour. Les commandes 'pending' peuvent "
-        "encore revenir en retour. verdict = décision calculée par des règles fixes "
-        "(scale = augmenter, watch = surveiller, stop = arrêter, untracked = on ne "
-        "voit pas ses commandes) avec sa raison : explique-la, ne la change pas. "
-        "Une campagne 'untracked' n'est PAS une mauvaise pub : dis au patron de la "
-        "lier à son offre dans la page « Ads & offres », ne recommande jamais de "
-        "l'arrêter.",
+        "Définitions : leads = commandes reçues ; not_shipped = annulées / injoignables / "
+        "pas sérieux ; pending = en route (peuvent encore revenir) ; delivered = livrées "
+        "ou payées ; returned = retours. paid_rate_pct = part des commandes expédiées qui "
+        "finissent VRAIMENT payées (de la campagne si elle a assez de commandes terminées, "
+        "sinon celle de toute la boutique : paid_rate_source). expected_paid_orders = "
+        "livrées + en route x ce taux. cost_per_paid_order = pub / commandes qui seront "
+        "vraiment payées (LE chiffre clé). expected_profit = marge des commandes qui seront "
+        "vraiment payées − pub − 1 DT par retour. Une commande confirmée n'est PAS une vente.",
+        "verdict = décision calculée par des règles fixes (scale = augmenter, watch = "
+        "surveiller, stop = arrêter, untracked = on ne voit pas ses commandes) avec sa "
+        "raison : explique-la, ne la change pas. Une campagne 'untracked' n'est PAS une "
+        "mauvaise pub : dis au patron de la lier à son offre dans « Ads & offres », ne "
+        "recommande jamais de l'arrêter.",
         "CHIFFRES (JSON):",
-        json.dumps(data, ensure_ascii=False, indent=1),
+        json.dumps(_ads_brief(data), ensure_ascii=False),
     ]
     parts += _common_prompt_tail(task)
-    parts.append("Écris ton rapport maintenant (max ~250 mots) et termine-le "
-                 "complètement. Tu RECOMMANDES seulement : le patron décide et "
-                 "agit lui-même dans Ads Manager.")
+    parts.append(
+        "Écris un message court comme un WhatsApp au patron, 10 lignes maximum. "
+        "Ligne 1 : pub dépensée, commandes qui seront vraiment payées, coût par commande "
+        "payée et bénéfice attendu (compare à la période d'avant si elle est là). Puis "
+        "« ⛔ à arrêter » (combien chacune fait perdre), « 🚀 à augmenter », « 👀 à "
+        "surveiller » : une ligne par campagne avec son nom tel quel et la raison en "
+        "quelques mots. Signale une pub qui pousse un produit presque en rupture "
+        "(low_stock_products). Pas de chiffres négatifs bruts (dis « perd 24 DT »), "
+        "arrondis. Tu RECOMMANDES seulement : le patron décide et agit lui-même dans "
+        "Ads Manager.")
     return "\n\n".join(parts)
 
 
@@ -881,7 +944,7 @@ WORKERS = {
     AIEmployee.ROLE_STOCK: (compute_stock, _stock_prompt),
 }
 # Employees whose brain is luna (OpenAI, cheap) instead of Claude.
-LUNA_ROLES = {AIEmployee.ROLE_STOCK}
+LUNA_ROLES = {AIEmployee.ROLE_STOCK, AIEmployee.ROLE_MARKETING}
 
 
 def _luna_model():
@@ -1067,6 +1130,22 @@ def _chat_system(employee):
             return "\n".join(parts)
         except Exception as exc:
             parts.append(f"(Calcul du stock impossible à l'instant : {type(exc).__name__}.)")
+    if employee.role == AIEmployee.ROLE_MARKETING:
+        # Fresh figures of the last 7 days (code + one Meta call, no AI cost).
+        try:
+            d_from, d_to, _ = period_for("last7")
+            now = compute_marketing(d_from, d_to, with_previous=False)
+            parts += [
+                "PUBS DES 7 DERNIERS JOURS (calculé par le logiciel à l'instant, les seuls "
+                "chiffres que tu peux citer). cost_per_paid_order = pub / commandes qui seront "
+                "vraiment payées ; expected_profit = bénéfice attendu en comptant le vrai taux "
+                "de paiement ; verdict = règle fixe (scale/watch/stop/untracked), ne le change "
+                "pas. Tu recommandes seulement, le patron agit dans Ads Manager.",
+                json.dumps(_ads_brief(now, limit=30), ensure_ascii=False),
+            ]
+            return "\n".join(parts)
+        except Exception as exc:
+            parts.append(f"(Calcul des pubs impossible à l'instant : {type(exc).__name__}.)")
     if last:
         parts += [
             f"Ton dernier rapport : « {last.title} » (du {last.period_from} au "
@@ -1197,14 +1276,47 @@ LIVE_TOOLS = [{
 }]
 
 
+ADS_TOOL = {
+    "type": "function",
+    "name": "get_ads",
+    "description": ("Meta ads performance computed by the shop's software, per campaign: spend, "
+                    "orders, orders that will REALLY be paid (real paid rate), cost per paid "
+                    "order, expected profit and a fixed-rule verdict (scale / watch / stop / "
+                    "untracked). 'period' = yesterday, last7 (default) or last14. Optional "
+                    "'campaign' filters by campaign name (partial, any case). Always call this "
+                    "before giving a number; never invent figures."),
+    "parameters": {"type": "object",
+                   "properties": {
+                       "period": {"type": "string", "enum": ["yesterday", "last7", "last14"]},
+                       "campaign": {"type": "string",
+                                    "description": "Part of a campaign name, e.g. 'ferrari'. Empty = all."}},
+                   "required": [], "additionalProperties": False},
+}
+ROLE_LIVE_TOOLS = {AIEmployee.ROLE_STOCK: LIVE_TOOLS, AIEmployee.ROLE_MARKETING: [ADS_TOOL]}
+
+
+def _ads_tool(args):
+    key = args.get("period") if args.get("period") in ("yesterday", "last7", "last14") else "last7"
+    d_from, d_to, label = period_for(key)
+    brief = _ads_brief(compute_marketing(d_from, d_to, with_previous=False), limit=40)
+    q = str(args.get("campaign") or "").strip().lower()
+    if q:
+        brief["campaigns"] = [c for c in brief["campaigns"] if q in (c["name"] or "").lower()]
+    brief["campaigns"] = brief["campaigns"][:20]
+    brief["period_label"] = label
+    return brief
+
+
 def live_tool(name, arguments):
     """Run a tool the live voice asked for. Returns a JSON-able dict."""
-    if name != "get_stock":
-        return {"error": f"unknown tool {name}"}
     try:
         args = json.loads(arguments or "{}") if isinstance(arguments, str) else (arguments or {})
     except ValueError:
         args = {}
+    if name == "get_ads":
+        return _ads_tool(args)
+    if name != "get_stock":
+        return {"error": f"unknown tool {name}"}
     q = str(args.get("product") or "").strip().lower()
     data = compute_stock()
     products = data["products"]
@@ -1249,7 +1361,39 @@ TUNISIAN_EXAMPLE_TURNS = [
 ]
 
 
+ADS_EXAMPLE_TURNS = [
+    {"role": "user", "content": "{name}، لاباس؟"},
+    {"role": "assistant", "content": "لاباس الحمد لله، وإنتي؟ شنوة نشوفلك في الpubs توة؟"},
+    {"role": "user", "content": "شنوة الpub اللي لازم نسكرها؟"},
+    {"role": "assistant", "content": "باهي، نشوف الأرقام توة… فما وحدة تخسر فينا: الcommande "
+                                     "المخلصة توصلنا بالغالي برشة و الretours كثار. أنا ننصحك تسكرها، "
+                                     "و القرار ليك."},
+    {"role": "user", "content": "و شكون اللي تمشي مليح؟"},
+    {"role": "assistant", "content": "اللي متاع الدودون ماشية مليح بالحق، الcommandes تتخلص و الcoût "
+                                     "معقول. تنجم تزيدلها شوية فالbudget. تحب نقلك قداش بالضبط؟"},
+]
+
+
+def _example_turns(employee):
+    if employee.role == AIEmployee.ROLE_MARKETING:
+        return [{**t, "content": t["content"].replace("{name}", employee.name)}
+                for t in ADS_EXAMPLE_TURNS]
+    return TUNISIAN_EXAMPLE_TURNS
+
+
 def _live_instructions(employee):
+    if employee.role == AIEmployee.ROLE_MARKETING:
+        return (
+            f"Tu es {employee.name}, {employee.title or employee.get_role_display()} de Barats "
+            "et Arrow.tn (vêtements vendus en ligne en Tunisie, pubs Meta, paiement à la "
+            "livraison). Tu parles AU PATRON, à voix haute, comme une collègue au téléphone. "
+            + TUNISIAN_DIALECT_RULES + " "
+            "Réponses courtes (1 à 3 phrases), chaleureuses, jamais de liste. S'il te coupe, "
+            "arrête-toi et écoute. Pour TOUT chiffre de pub, utilise l'outil get_ads : "
+            "n'invente jamais un chiffre. Une commande confirmée n'est pas une vente : parle "
+            "en commandes VRAIMENT payées et en coût par commande payée. Explique le verdict "
+            "(stop / scale / watch) sans le changer. Tu recommandes seulement : c'est le "
+            "patron qui décide et agit dans Ads Manager. Arrondis les chiffres.")
     return (
         f"Tu es {employee.name}, {employee.title or employee.get_role_display()} de Barats "
         "et Arrow.tn (vêtements vendus en ligne en Tunisie). Tu parles AU PATRON, à voix "
@@ -1274,7 +1418,7 @@ def create_live_session(employee, sdp, errbox=None):
         "delegation": {"type": "responses", "responses": {
             "model": backend,
             "instructions": (employee.job_description or "") + "\n\n" + _live_instructions(employee),
-            "tools": LIVE_TOOLS,
+            "tools": ROLE_LIVE_TOOLS.get(employee.role, LIVE_TOOLS),
             "tool_choice": "auto",
         }},
         "wake_policy": {"type": "speech"},
@@ -1308,7 +1452,7 @@ def create_live_session(employee, sdp, errbox=None):
         # GPT-Live wants each message's content as a list of typed parts.
         turns = [{"role": t["role"], "content": [{
                     "type": "input_text" if t["role"] == "user" else "output_text",
-                    "text": t["content"]}]} for t in TUNISIAN_EXAMPLE_TURNS]
+                    "text": t["content"]}]} for t in _example_turns(employee)]
         out = post({**session, "input": turns})
     except ValueError as first:
         if errbox is not None:

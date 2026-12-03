@@ -207,7 +207,7 @@ class OfficeApiTests(TestCase):
             rs = [self.client.get("/cron/ai-office-daily/").json() for _ in range(4)]
         self.assertEqual({r.get("employee") for r in rs[:3]}, {"finance", "marketing", "stock"})
         self.assertEqual(rs[3]["status"], "skipped")
-        self.assertEqual(gen.call_count, 2)          # Claude only for finance + marketing
+        self.assertEqual(gen.call_count, 1)          # Claude only for finance (Nour + Salma = luna)
         mk = AITask.objects.get(triggered_by="cron", employee__slug="marketing")
         self.assertEqual((mk.period_to - mk.period_from).days, 6)   # last 7 days
 
@@ -702,3 +702,40 @@ class LiveDialectFallbackTests(TestCase):
         self.assertEqual(len(bodies), 2)
         self.assertNotIn("input", bodies[1]["session"])
         self.assertTrue(notes)
+
+
+class AdsAgentTests(MarketingFiguresTests):
+    """Nour (ads) judges on orders that will REALLY be paid, runs on luna, has a call tool."""
+
+    def test_pending_orders_count_only_at_paid_rate(self):
+        # Shop history: 1 paid out of 4 finished -> 25% (Bad camp's own orders).
+        for _ in range(3):
+            self.order("returned", "Bad camp")
+        self.order("livree", "Bad camp")
+        for _ in range(3):
+            self.order("en_cours", "Good camp")     # too young: uses the shop rate
+        d = self.compute({"C1": 100, "C2": 10})
+        g = {r["name"]: r for r in d["campaigns"]}["Good camp"]
+        self.assertEqual(g["paid_rate_source"], "boutique")
+        self.assertEqual(g["paid_rate_pct"], 25.0)
+        self.assertEqual(g["expected_paid_orders"], 0.8)        # 3 x 25 %, rounded
+        # optimistic old figure: 3 x 60 - 100 = +80 ; real: 0.75 paid x 60 - 100 - 2.25 returns
+        self.assertEqual(g["est_profit"], 80.0)
+        self.assertAlmostEqual(g["expected_profit"], -57.25, places=2)
+        self.assertEqual(g["verdict"], "stop")
+        self.assertEqual(d["totals"]["shop_paid_rate_pct"], 25.0)
+
+    def test_nour_is_luna_and_has_ads_tool(self):
+        self.assertIn(AIEmployee.ROLE_MARKETING, ai_office.LUNA_ROLES)
+        emp = AIEmployee.objects.get(slug="marketing")
+        self.assertTrue(emp.is_active)                            # re-hired by 0123
+        self.assertEqual(ai_office.ROLE_LIVE_TOOLS[emp.role][0]["name"], "get_ads")
+        self.assertIn("get_ads", ai_office._live_instructions(emp))
+        self.assertIn(emp.name, ai_office._example_turns(emp)[0]["content"])
+        self.order("livree", "Good camp")
+        m = {"C1": {"name": "Good camp", "spend": 50}}
+        with patch("inventory.views._meta_fetch_spend_by_campaign", return_value=m):
+            out = ai_office.live_tool("get_ads", '{"period": "last7", "campaign": "good"}')
+        self.assertEqual(out["period_label"], "7 derniers jours")
+        self.assertTrue(all("good" in c["name"].lower() for c in out["campaigns"]))
+        json.dumps(out)
