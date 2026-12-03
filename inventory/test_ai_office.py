@@ -732,10 +732,54 @@ class AdsAgentTests(MarketingFiguresTests):
         self.assertEqual(ai_office.ROLE_LIVE_TOOLS[emp.role][0]["name"], "get_ads")
         self.assertIn("get_ads", ai_office._live_instructions(emp))
         self.assertIn(emp.name, ai_office._example_turns(emp)[0]["content"])
-        self.order("livree", "Good camp")
-        m = {"C1": {"name": "Good camp", "spend": 50}}
+        m = {"C1": {"name": "Arrow | Doudoune offre vid", "spend": 50}}
         with patch("inventory.views._meta_fetch_spend_by_campaign", return_value=m):
-            out = ai_office.live_tool("get_ads", '{"period": "last7", "campaign": "good"}')
+            out = ai_office.live_tool("get_ads", '{"period": "last7", "offer": "doudoune"}')
         self.assertEqual(out["period_label"], "7 derniers jours")
-        self.assertTrue(all("good" in c["name"].lower() for c in out["campaigns"]))
+        self.assertEqual([o["offer"] for o in out["offers"]], ["Doudoune offre"])
         json.dumps(out)
+
+
+class AdsByOfferTests(MarketingFiguresTests):
+    """Owner's method: add up all the ads of one offer, divide by that offer's sales."""
+
+    def test_match_campaign_to_offer_by_name(self):
+        offers = ["Veste Ferrari Double Face", "veste nk double face", "Bombers Double Face TNF",
+                  "Doudoune The North Face Classic Noir", "POLO TRICOTAGE LAINE",
+                  "Gillet capuche nk", "Ensemble Velour"]
+        m = ai_office.match_campaign_offer
+        self.assertEqual(m("Converty | Veste Ferrari Double Face vid Rouge", offers), "Veste Ferrari Double Face")
+        self.assertEqual(m("Traffic | Veste Ferrari Double Face noir", offers), "Veste Ferrari Double Face")
+        self.assertEqual(m("Veste Ferrari Double Face Prospect Multi ads", offers), "Veste Ferrari Double Face")
+        self.assertEqual(m("Handsome collection | PoloTricotage laine", offers), "POLO TRICOTAGE LAINE")
+        self.assertEqual(m("Next Gen | Gillet capuche nk Sherpa", offers), "Gillet capuche nk")
+        self.assertEqual(m("Handsome Collection | ENSEMBLE VELOUR", offers), "Ensemble Velour")
+        self.assertEqual(m("Barats | tnf", offers), "Bombers Double Face TNF")
+        self.assertIsNone(m("Arrow Sportwear |  tenue Adds", offers))
+        self.assertIsNone(m("Arrow.tn | ensemble ads", offers))
+
+    def test_three_ads_one_offer_cost_per_order(self):
+        for _ in range(4):
+            self.order("payee")
+        self.order("returned")
+        for _ in range(5):
+            self.order("en_cours")
+        m = {"A": {"name": "Converty | Doudoune offre rouge", "spend": 100},
+             "B": {"name": "Traffic | Doudoune offre noir", "spend": 60},
+             "C": {"name": "Doudoune offre Prospect Multi ads", "spend": 40},
+             "D": {"name": "Arrow | tenue Adds", "spend": 25}}
+        with patch("inventory.views._meta_fetch_spend_by_campaign", return_value=m):
+            d = ai_office.compute_ads(DAY, DAY, with_previous=False)
+        o = d["offers"][0]
+        self.assertEqual(o["offer"], "Doudoune offre")
+        self.assertEqual(len(o["campaigns"]), 3)
+        self.assertEqual(o["spend"], 200.0)
+        self.assertEqual(o["orders"], 10)
+        self.assertEqual(o["cost_per_order"], 20.0)
+        # paid rate 4/5 = 80% -> 4 paid + 5 en route x 0.8 = 8 really paid
+        self.assertEqual(o["paid_rate_pct"], 80.0)
+        self.assertEqual(o["expected_paid_orders"], 8.0)
+        self.assertEqual(o["cost_per_paid_order"], 25.0)
+        self.assertEqual(d["unmatched_campaigns"], [{"campaign": "Arrow | tenue Adds", "spend": 25.0}])
+        self.assertEqual(d["totals"]["ad_spend"], 225.0)
+        json.dumps(d)

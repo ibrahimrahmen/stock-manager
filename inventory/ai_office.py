@@ -797,6 +797,196 @@ def compute_marketing(date_from, date_to, with_previous=True):
 
 
 # ---------------------------------------------------------------------------
+# Ads by OFFER (owner's method, 2026-12-03): every campaign name contains the
+# offer it sells ("Converty | Veste Ferrari Double Face vid Rouge"). Nour adds up
+# the spend of all the ads of one offer, takes that offer's sales from
+# Statistiques > Offres, and gets the real cost per order. No manual links.
+# ---------------------------------------------------------------------------
+ADS_HIGH_COST_FACTOR = 1.5     # cost per paid order > 1.5x the average -> "trop cher"
+ADS_CHEAP_FACTOR = 0.75        # < 0.75x the average -> "pas cher"
+
+
+def _compact(s):
+    import unicodedata
+    s = unicodedata.normalize("NFKD", s or "")
+    return "".join(ch for ch in s.lower() if ch.isalnum() and ord(ch) < 128)
+
+
+def _words(s):
+    import re
+    import unicodedata
+    s = unicodedata.normalize("NFKD", s or "").encode("ascii", "ignore").decode().lower()
+    return set(re.findall(r"[a-z0-9]+", s))
+
+
+def match_campaign_offer(campaign_name, offer_names):
+    """Which offer a campaign advertises, read from its name. Returns the offer
+    name or None.
+    1) the offer name (spaces/accents/case ignored) appears inside the campaign
+       name -> the longest such offer wins ("Veste Ferrari Double Face" inside
+       "Traffic | Veste Ferrari Double Face noir");
+    2) else every word after the last "|" belongs to exactly one offer
+       ("Barats | tnf" -> "Bombers Double Face TNF")."""
+    cc = _compact(campaign_name)
+    hits = [n for n in offer_names if len(_compact(n)) >= 4 and _compact(n) in cc]
+    if hits:
+        return max(hits, key=lambda n: len(_compact(n)))
+    tail = _words((campaign_name or "").split("|")[-1])
+    if tail:
+        owners = [n for n in offer_names if tail <= _words(n)]
+        if len(owners) == 1:
+            return owners[0]
+    return None
+
+
+def compute_ads(date_from, date_to, with_previous=True):
+    """Spend of all the ads of each offer, against that offer's sales on
+    Statistiques > Offres over the same days."""
+    from .models import Offer
+    from .views import _meta_fetch_spend_by_campaign, _stats_offres_data
+    try:
+        spend_map = _meta_fetch_spend_by_campaign(date_from, date_to) or {}
+    except Exception:
+        spend_map = {}
+    per_offer, _tot = _stats_offres_data(date_from, date_to)
+
+    # One group per offer NAME (duplicate offers with the same name merge).
+    groups = {}
+
+    def group(name):
+        key = _compact(name)
+        g = groups.get(key)
+        if g is None:
+            g = groups[key] = {"offer": name, "campaigns": [], "spend": 0.0,
+                               "orders": 0, "sortie": 0, "payee": 0, "livree": 0,
+                               "retour": 0, "encours": 0, "annulee": 0, "injrap": 0}
+        return g
+
+    for r in per_offer:
+        g = group(r["offer"])
+        for k in ("sortie", "payee", "livree", "retour", "encours", "annulee", "injrap"):
+            g[k] += r.get(k, 0)
+        g["orders"] += r.get("total", 0)
+
+    offer_names = sorted({g["offer"] for g in groups.values()}
+                         | set(Offer.objects.values_list("name", flat=True)))
+    unmatched = []
+    for cid, v in spend_map.items():
+        name = (v.get("name") or cid).strip()
+        spend = float(v.get("spend") or 0)
+        if spend <= 0:
+            continue
+        hit = match_campaign_offer(name, offer_names)
+        if hit is None:
+            unmatched.append({"campaign": name, "spend": round(spend, 3)})
+            continue
+        g = group(hit)
+        g["campaigns"].append({"campaign": name, "spend": round(spend, 3)})
+        g["spend"] += spend
+
+    shop_rate = _shop_success_rate(date_to)
+    rows = []
+    for g in groups.values():
+        if g["spend"] <= 0:
+            continue
+        ok = g["payee"] + g["livree"]
+        finished = ok + g["retour"]
+        if finished >= MIN_FINISHED_FOR_RATE:
+            rate, src = ok / finished, "offre"
+        elif shop_rate is not None:
+            rate, src = shop_rate, "boutique"
+        else:
+            rate, src = (ok / finished if finished else 1.0), "offre"
+        expected_paid = ok + g["encours"] * rate
+        g["campaigns"].sort(key=lambda c: -c["spend"])
+        rows.append({
+            **g, "spend": round(g["spend"], 3),
+            "paid_rate_pct": round(100 * rate, 1), "paid_rate_source": src,
+            "retour_pct": round(100 * g["retour"] / g["sortie"], 1) if g["sortie"] else 0.0,
+            "expected_paid_orders": round(expected_paid, 1),
+            "cost_per_order": round(g["spend"] / g["orders"], 2) if g["orders"] else None,
+            "cost_per_sortie": round(g["spend"] / g["sortie"], 2) if g["sortie"] else None,
+            "cost_per_paid_order": round(g["spend"] / expected_paid, 2) if expected_paid > 0 else None,
+        })
+    rows.sort(key=lambda r: -r["spend"])
+
+    tot_spend = sum(r["spend"] for r in rows)
+    tot_paid = sum(r["expected_paid_orders"] for r in rows)
+    avg_paid = (tot_spend / tot_paid) if tot_paid else None
+    for r in rows:
+        cpp = r["cost_per_paid_order"]
+        if r["orders"] == 0 and r["spend"] >= float(MIN_SPEND_TO_JUDGE):
+            r["flag"] = "aucune_commande"
+        elif cpp is None or avg_paid is None:
+            r["flag"] = "pas_assez_de_donnees"
+        elif cpp > ADS_HIGH_COST_FACTOR * avg_paid:
+            r["flag"] = "trop_cher"
+        elif cpp < ADS_CHEAP_FACTOR * avg_paid:
+            r["flag"] = "pas_cher"
+        else:
+            r["flag"] = "normal"
+    unmatched.sort(key=lambda c: -c["spend"])
+    data = {
+        "period": {"from": date_from.isoformat(), "to": date_to.isoformat(),
+                   "days": (date_to - date_from).days + 1},
+        "ads_available": bool(spend_map),
+        "totals": {
+            "ad_spend": round(tot_spend + sum(c["spend"] for c in unmatched), 3),
+            "matched_spend": round(tot_spend, 3),
+            "unmatched_spend": round(sum(c["spend"] for c in unmatched), 3),
+            "orders": sum(r["orders"] for r in rows),
+            "expected_paid_orders": round(tot_paid, 1),
+            "avg_cost_per_order": (round(tot_spend / sum(r["orders"] for r in rows), 2)
+                                   if sum(r["orders"] for r in rows) else None),
+            "avg_cost_per_paid_order": round(avg_paid, 2) if avg_paid else None,
+            "shop_paid_rate_pct": round(100 * shop_rate, 1) if shop_rate is not None else None,
+            "offers_with_ads": len(rows),
+        },
+        "rules": {"trop_cher_if_cost_per_paid_above_x_avg": ADS_HIGH_COST_FACTOR,
+                  "pas_cher_if_below_x_avg": ADS_CHEAP_FACTOR,
+                  "aucune_commande_if_spend_at_least": float(MIN_SPEND_TO_JUDGE)},
+        "offers": rows[:30],
+        "unmatched_campaigns": unmatched[:20],
+    }
+    if with_previous:
+        length = date_to - date_from
+        prev_to = date_from - timedelta(days=1)
+        prev = compute_ads(prev_to - length, prev_to, with_previous=False)
+        data["previous_period"] = {"period": prev["period"], **prev["totals"]}
+    return data
+
+
+def _ads_offer_prompt(task, data):
+    parts = [
+        "Voici les pubs Meta regroupées PAR OFFRE, calculées par le logiciel (montants en "
+        "TND). Ce sont les seuls chiffres que tu as le droit d'utiliser.",
+        "Méthode du patron : toutes les pubs d'une même offre (ex. les 3 pubs Veste Ferrari) "
+        "sont additionnées (spend, et la liste 'campaigns'), puis comparées aux ventes de "
+        "cette offre dans Statistiques > Offres sur les mêmes jours. orders = commandes "
+        "reçues ; sortie = expédiées ; payee/livree = vraiment réussies ; retour ; encours = "
+        "en route. paid_rate_pct = part des commandes terminées vraiment payées (de l'offre, "
+        "ou de toute la boutique si l'offre a trop peu de commandes terminées). "
+        "cost_per_order = pub / commandes reçues ; cost_per_paid_order = pub / commandes qui "
+        "seront vraiment payées (LE chiffre clé). flag : trop_cher = coût par commande payée "
+        "bien au-dessus de la moyenne, pas_cher = bien en dessous, aucune_commande = de la "
+        "pub sans aucune commande. unmatched_campaigns = pubs dont le nom ne contient aucun "
+        "nom d'offre : dis au patron de les renommer « Page | Nom de l'offre ».",
+        "CHIFFRES (JSON):",
+        json.dumps(data, ensure_ascii=False),
+    ]
+    parts += _common_prompt_tail(task)
+    parts.append(
+        "Écris un message court comme un WhatsApp au patron, 10 lignes maximum. Ligne 1 : "
+        "pub totale, commandes, coût moyen par commande et par commande payée (compare à la "
+        "période d'avant si elle est là). Puis une ligne par offre, de la plus grosse dépense "
+        "à la plus petite : nom de l'offre, nombre de pubs, pub totale, commandes, coût par "
+        "commande et par commande payée, et ⛔ si trop_cher ou aucune_commande, 🚀 si "
+        "pas_cher. Termine par les pubs non reconnues (montant total). Arrondis. Tu "
+        "RECOMMANDES seulement : le patron décide et agit dans Ads Manager.")
+    return "\n\n".join(parts)
+
+
+# ---------------------------------------------------------------------------
 # Running tasks
 # ---------------------------------------------------------------------------
 def period_for(key, today=None):
@@ -942,7 +1132,7 @@ def _marketing_prompt(task, data):
 
 WORKERS = {
     AIEmployee.ROLE_FINANCE: (compute_finance, _finance_prompt),
-    AIEmployee.ROLE_MARKETING: (compute_marketing, _marketing_prompt),
+    AIEmployee.ROLE_MARKETING: (compute_ads, _ads_offer_prompt),
     AIEmployee.ROLE_STOCK: (compute_stock, _stock_prompt),
 }
 # Employees whose brain is luna (OpenAI, cheap) instead of Claude.
@@ -1136,14 +1326,15 @@ def _chat_system(employee):
         # Fresh figures of the last 7 days (code + one Meta call, no AI cost).
         try:
             d_from, d_to, _ = period_for("last7")
-            now = compute_marketing(d_from, d_to, with_previous=False)
+            now = compute_ads(d_from, d_to, with_previous=False)
             parts += [
-                "PUBS DES 7 DERNIERS JOURS (calculé par le logiciel à l'instant, les seuls "
-                "chiffres que tu peux citer). cost_per_paid_order = pub / commandes qui seront "
-                "vraiment payées ; expected_profit = bénéfice attendu en comptant le vrai taux "
-                "de paiement ; verdict = règle fixe (scale/watch/stop/untracked), ne le change "
-                "pas. Tu recommandes seulement, le patron agit dans Ads Manager.",
-                json.dumps(_ads_brief(now, limit=30), ensure_ascii=False),
+                "PUBS DES 7 DERNIERS JOURS PAR OFFRE (calculé par le logiciel à l'instant, les "
+                "seuls chiffres que tu peux citer). Toutes les pubs d'une offre sont "
+                "additionnées et comparées aux ventes de l'offre (Statistiques > Offres). "
+                "cost_per_order = pub / commandes ; cost_per_paid_order = pub / commandes qui "
+                "seront vraiment payées ; flag trop_cher / pas_cher / aucune_commande. Tu "
+                "recommandes seulement, le patron agit dans Ads Manager.",
+                json.dumps(now, ensure_ascii=False),
             ]
             return "\n".join(parts)
         except Exception as exc:
@@ -1281,17 +1472,18 @@ LIVE_TOOLS = [{
 ADS_TOOL = {
     "type": "function",
     "name": "get_ads",
-    "description": ("Meta ads performance computed by the shop's software, per campaign: spend, "
-                    "orders, orders that will REALLY be paid (real paid rate), cost per paid "
-                    "order, expected profit and a fixed-rule verdict (scale / watch / stop / "
-                    "untracked). 'period' = yesterday, last7 (default) or last14. Optional "
-                    "'campaign' filters by campaign name (partial, any case). Always call this "
-                    "before giving a number; never invent figures."),
+    "description": ("Meta ads grouped PER OFFER, computed by the shop's software: the spend of "
+                    "all the ads of one offer added up, against that offer's sales (orders, "
+                    "shipped, paid, returns) -> cost per order and cost per really-paid order, "
+                    "with a flag (trop_cher / pas_cher / aucune_commande). Also lists ads whose "
+                    "name matches no offer. 'period' = yesterday, last7 (default) or last14. "
+                    "Optional 'offer' filters by offer or ad name (partial, any case). Always "
+                    "call this before giving a number; never invent figures."),
     "parameters": {"type": "object",
                    "properties": {
                        "period": {"type": "string", "enum": ["yesterday", "last7", "last14"]},
-                       "campaign": {"type": "string",
-                                    "description": "Part of a campaign name, e.g. 'ferrari'. Empty = all."}},
+                       "offer": {"type": "string",
+                                 "description": "Part of an offer or ad name, e.g. 'ferrari'. Empty = all."}},
                    "required": [], "additionalProperties": False},
 }
 ROLE_LIVE_TOOLS = {AIEmployee.ROLE_STOCK: LIVE_TOOLS, AIEmployee.ROLE_MARKETING: [ADS_TOOL]}
@@ -1300,13 +1492,14 @@ ROLE_LIVE_TOOLS = {AIEmployee.ROLE_STOCK: LIVE_TOOLS, AIEmployee.ROLE_MARKETING:
 def _ads_tool(args):
     key = args.get("period") if args.get("period") in ("yesterday", "last7", "last14") else "last7"
     d_from, d_to, label = period_for(key)
-    brief = _ads_brief(compute_marketing(d_from, d_to, with_previous=False), limit=40)
-    q = str(args.get("campaign") or "").strip().lower()
+    data = compute_ads(d_from, d_to, with_previous=False)
+    q = str(args.get("offer") or args.get("campaign") or "").strip().lower()
     if q:
-        brief["campaigns"] = [c for c in brief["campaigns"] if q in (c["name"] or "").lower()]
-    brief["campaigns"] = brief["campaigns"][:20]
-    brief["period_label"] = label
-    return brief
+        data["offers"] = [o for o in data["offers"]
+                          if q in o["offer"].lower()
+                          or any(q in c["campaign"].lower() for c in o["campaigns"])]
+    data["period_label"] = label
+    return data
 
 
 def live_tool(name, arguments):
@@ -1392,9 +1585,10 @@ def _live_instructions(employee):
             + TUNISIAN_DIALECT_RULES + " "
             "Réponses courtes (1 à 3 phrases), chaleureuses, jamais de liste. S'il te coupe, "
             "arrête-toi et écoute. Pour TOUT chiffre de pub, utilise l'outil get_ads : "
-            "n'invente jamais un chiffre. Une commande confirmée n'est pas une vente : parle "
-            "en commandes VRAIMENT payées et en coût par commande payée. Explique le verdict "
-            "(stop / scale / watch) sans le changer. Tu recommandes seulement : c'est le "
+            "n'invente jamais un chiffre. Les pubs sont regroupées PAR OFFRE : toutes les pubs "
+            "d'une offre additionnées, comparées aux ventes de l'offre. Donne le coût par "
+            "commande et le coût par commande VRAIMENT payée (une commande confirmée n'est pas "
+            "une vente). Tu recommandes seulement : c'est le "
             "patron qui décide et agit dans Ads Manager. Arrondis les chiffres.")
     return (
         f"Tu es {employee.name}, {employee.title or employee.get_role_display()} de Barats "

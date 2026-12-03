@@ -26521,13 +26521,33 @@ def stats_offres(request):
         end_date = today
     if start_date > end_date:
         start_date, end_date = end_date, start_date
+    source_filter = request.GET.get("source", "all")
+    per_offer, totals = _stats_offres_data(start_date, end_date, source_filter)
+    return render(request, "inventory/stats_offres.html", {
+        "per_offer": per_offer,
+        "totals": totals,
+        "from_date": start_date.isoformat(),
+        "to_date": end_date.isoformat(),
+        "source_filter": source_filter,
+    })
+
+
+def _stats_offres_data(start_date, end_date, source_filter="all"):
+    """Per-offer rows of the Statistiques > Offres page (also used by Nour, the
+    ads agent). Returns (per_offer, totals)."""
+    from .models import Order, ShippingOrder, OrderOffer, Offer
+    from collections import defaultdict
+    try:
+        import zoneinfo
+        tz = zoneinfo.ZoneInfo("Africa/Tunis")
+    except Exception:
+        tz = timezone.get_current_timezone()
 
     win_start, _ = _business_day_bounds(start_date, tz)
     _, win_end = _business_day_bounds(end_date, tz)
 
     orders = Order.objects.filter(created_at__gte=win_start, created_at__lt=win_end,
                                   sent_to_test__isnull=True)  # exclude orders sent to a test/production
-    source_filter = request.GET.get("source", "all")
     if source_filter == "barats":
         orders = orders.filter(sales_page__name__iexact="Barats.tn")
     elif source_filter == "arrow":
@@ -26615,13 +26635,7 @@ def stats_offres(request):
     per_offer.sort(key=lambda r: -r["total"])
     totals["retour_pct"] = round(totals["retour"] / totals["sortie"] * 100, 1) if totals["sortie"] else 0.0
 
-    return render(request, "inventory/stats_offres.html", {
-        "per_offer": per_offer,
-        "totals": dict(totals),
-        "from_date": start_date.isoformat(),
-        "to_date": end_date.isoformat(),
-        "source_filter": source_filter,
-    })
+    return per_offer, dict(totals)
 
 
 def _stats_pages_data(start_date, end_date, source_filter="all", spend=None):
