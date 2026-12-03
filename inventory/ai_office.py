@@ -427,8 +427,40 @@ def compute_stock(date_from=None, date_to=None, today=None):
     items.sort(key=lambda r: (not r["important"], order_rank[r["status"]],
                               -r["real_sales_per_day"]))
     counts = {k: sum(1 for r in items if r["status"] == k) for k in order_rank}
+
+    # Totals per product (all colours and sizes) and per product + colour, so
+    # "how many Gillet do we sell a day?" has an answer.
+    def _total(rows):
+        speed = sum(r["real_sales_per_day"] for r in rows)
+        avail = sum(max(0.0, r["available"]) for r in rows)
+        return {
+            "ordered_14d": sum(r["ordered_14d"] for r in rows),
+            "ordered_7d": sum(r["ordered_7d"] for r in rows),
+            "ordered_per_day_7d": round(sum(r["ordered_7d"] for r in rows) / 7.0, 1),
+            "real_sales_per_day": round(speed, 1),
+            "on_shelf": sum(r["on_shelf"] for r in rows),
+            "available": round(avail, 1),
+            "days_left_all_sizes": round(avail / speed, 1) if speed > 0 else None,
+            "sizes_in_rupture": sum(1 for r in rows if r["status"] == "rupture"),
+            "reorder_units": sum(r["reorder_units"] for r in rows),
+        }
+    by_prod = defaultdict(list); by_colour = defaultdict(list)
+    for r in items:
+        by_prod[r["product"]].append(r)
+        by_colour[(r["product"], r["colour"])].append(r)
+    products = []
+    for name, rows in by_prod.items():
+        entry = {"product": name, **_total(rows), "colours": []}
+        for (pn, colour), crow in by_colour.items():
+            if pn == name:
+                entry["colours"].append({"colour": colour, **_total(crow)})
+        entry["colours"].sort(key=lambda c: -c["real_sales_per_day"])
+        products.append(entry)
+    products.sort(key=lambda p: -p["real_sales_per_day"])
+
     return {
         "today": today.isoformat(),
+        "products": products,
         "rules": {"restock_days": STOCK_LEAD_DAYS, "cover_after_restock_days": STOCK_COVER_DAYS,
                   "paid_rate_window_days": STOCK_RATE_WINDOW,
                   "red_if_days_left_below": STOCK_LEAD_DAYS,
@@ -463,6 +495,8 @@ def _stock_prompt(task, data):
         "CHIFFRES (JSON) — seulement les articles qui se vendent vraiment, déjà triés "
         "du plus vendu au moins vendu :",
         json.dumps({"today": data["today"], "overall_paid_rate_pct": data["overall_paid_rate_pct"],
+                    "top_products_totals": [{k: v for k, v in pr.items() if k != "colours"}
+                                            for pr in data.get("products", [])[:10]],
                     "items": urgent, "petites_ventes_en_alerte": minor,
                     "articles_ok": data["counts"].get("vert", 0)}, ensure_ascii=False),
     ]
@@ -1009,6 +1043,30 @@ def _chat_system(employee):
                  "de liste, pas de symboles ni de markdown. 2 ou 3 chiffres maximum, "
                  "arrondis. Si c'est utile, termine par une courte question.",
                  f"Nous sommes le {timezone.localdate()}."]
+    if employee.role == AIEmployee.ROLE_STOCK:
+        # Always talk about the stock as it is NOW (pure code, ~1 s, no AI cost).
+        try:
+            now = compute_stock()
+            small = {
+                "today": now["today"], "overall_paid_rate_pct": now["overall_paid_rate_pct"],
+                "products": now["products"][:40],
+                "alerts": [{k: r[k] for k in ("product", "colour", "size", "status",
+                                              "available", "real_sales_per_day",
+                                              "days_left", "reorder_units")}
+                           for r in now["items"] if r["status"] != "vert"][:40],
+                "counts": now["counts"], "rules": now["rules"],
+            }
+            parts += [
+                "STOCK EN CE MOMENT (calculé par le logiciel à l'instant, les seuls chiffres "
+                "que tu peux citer). 'products' = TOTAUX par produit, toutes couleurs et "
+                "tailles (avec le détail par couleur), triés du plus vendu ; 'alerts' = les "
+                "couleurs/tailles en rupture, rouge ou orange. Quand le patron demande un "
+                "produit en général, réponds avec le TOTAL du produit, pas taille par taille.",
+                json.dumps(small, ensure_ascii=False),
+            ]
+            return "\n".join(parts)
+        except Exception as exc:
+            parts.append(f"(Calcul du stock impossible à l'instant : {type(exc).__name__}.)")
     if last:
         parts += [
             f"Ton dernier rapport : « {last.title} » (du {last.period_from} au "

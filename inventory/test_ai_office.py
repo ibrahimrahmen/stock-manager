@@ -500,6 +500,12 @@ class StockAgentTests(TestCase):
         self.assertGreater(bl["reorder_units"], 20)
         self.assertEqual(rows[("Gris", "M")]["status"], "vert")
         self.assertEqual(d["items"][0]["colour"], "Noir")       # worst first
+        # totals for the whole product (all colours/sizes) and per colour
+        prod = d["products"][0]
+        self.assertEqual(prod["product"], "Ensemble Velour")
+        self.assertEqual(prod["ordered_14d"], 15)              # 14 black L + 1 grey M
+        self.assertEqual(prod["on_shelf"], 86)                 # 6 black L + 80 grey M
+        self.assertEqual(prod["colours"][0]["colour"], "Noir") # faster seller first
         json.dumps(d)
 
     def test_salma_uses_luna(self):
@@ -526,6 +532,7 @@ class StockAgentTests(TestCase):
         with patch("inventory.views._openai_generate", return_value="We have 3 left.") as og:
             reply, err = ai_office.chat(emp, conv, "قداش بقى؟")
         self.assertEqual(reply, "We have 3 left.")
+        self.assertIn("TOTAUX par produit", og.call_args.kwargs["system"])   # fresh stock + totals
         self.assertIn("قداش بقى؟", og.call_args.args[0])
 
 
