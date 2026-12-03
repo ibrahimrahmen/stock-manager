@@ -1171,3 +1171,108 @@ def synthesize(employee, text, errbox=None):
             if errbox is not None:
                 errbox.append(msg[:300])
     return None
+
+
+# ---------------------------------------------------------------------------
+# Live voice call (OpenAI GPT-Live over WebRTC). The browser sends its SDP offer
+# to our server; the server (which holds the API key) creates the session and
+# returns OpenAI's SDP answer. GPT-Live talks; a delegated Responses backend
+# reasons and calls our get_stock tool for real figures.
+# ---------------------------------------------------------------------------
+LIVE_MODEL_DEFAULT = "gpt-live-1.1"
+LIVE_IDLE_TIMEOUT_S = 30        # back to cheap standby after 30 s of silence
+
+LIVE_TOOLS = [{
+    "type": "function",
+    "name": "get_stock",
+    "description": ("Stock as it is right now, computed by the shop's software: totals per "
+                    "product (all colours and sizes) with a per-colour breakdown, and the "
+                    "colour/size alerts (rupture, rouge, orange). Optional 'product' filters "
+                    "by product name (partial, any case). Always call this before giving a "
+                    "number; never invent figures."),
+    "parameters": {"type": "object",
+                   "properties": {"product": {"type": "string",
+                                              "description": "Part of a product name, e.g. 'gillet', 'ferrari'. Empty = everything."}},
+                   "required": [], "additionalProperties": False},
+}]
+
+
+def live_tool(name, arguments):
+    """Run a tool the live voice asked for. Returns a JSON-able dict."""
+    if name != "get_stock":
+        return {"error": f"unknown tool {name}"}
+    try:
+        args = json.loads(arguments or "{}") if isinstance(arguments, str) else (arguments or {})
+    except ValueError:
+        args = {}
+    q = str(args.get("product") or "").strip().lower()
+    data = compute_stock()
+    products = data["products"]
+    alerts = [{k: r[k] for k in ("product", "colour", "size", "status", "available",
+                                 "real_sales_per_day", "days_left", "reorder_units")}
+              for r in data["items"] if r["status"] != "vert"]
+    if q:
+        products = [p for p in products if q in p["product"].lower()]
+        alerts = [a for a in alerts if q in a["product"].lower()]
+    return {"today": data["today"], "overall_paid_rate_pct": data["overall_paid_rate_pct"],
+            "restock_days": data["rules"]["restock_days"],
+            "products": products[:25], "alerts": alerts[:30],
+            "note": "real_sales_per_day = pieces really paid per day; reorder_units covers "
+                    "restock time + 2 weeks."}
+
+
+def _live_instructions(employee):
+    return (
+        f"Tu es {employee.name}, {employee.title or employee.get_role_display()} de Barats "
+        "et Arrow.tn (vêtements vendus en ligne en Tunisie). Tu parles AU PATRON, à voix "
+        "haute, comme une collègue au téléphone : en darija tunisienne naturelle, avec les "
+        "mots français qu'on utilise en Tunisie (stock, taille, commande, rupture). Réponses "
+        "courtes (1 à 3 phrases), chaleureuses, jamais de liste. S'il te coupe, arrête-toi et "
+        "écoute. Pour TOUT chiffre de stock ou de ventes, utilise l'outil get_stock : n'invente "
+        "jamais un chiffre. Si on te demande un produit en général, donne le TOTAL du produit. "
+        "Arrondis les chiffres.")
+
+
+def create_live_session(employee, sdp, errbox=None):
+    """POST /v1/live/sessions with the browser's SDP offer. Returns (answer_sdp, session_id)."""
+    import urllib.request
+    from .views import _cfg
+    key = _cfg("OPENAI_API_KEY", "").strip()
+    if not key:
+        raise ValueError("OPENAI_API_KEY manquant")
+    backend = (_cfg("AI_LIVE_BACKEND_MODEL", "") or _luna_model()).strip()
+    session = {
+        "model": (_cfg("AI_LIVE_MODEL", "") or LIVE_MODEL_DEFAULT).strip(),
+        "instructions": _live_instructions(employee),
+        "delegation": {"type": "responses", "responses": {
+            "model": backend,
+            "instructions": (employee.job_description or "") + "\n\n" + _live_instructions(employee),
+            "tools": LIVE_TOOLS,
+            "tool_choice": "auto",
+        }},
+        "wake_policy": {"type": "speech"},
+        "idle_timeout_s": LIVE_IDLE_TIMEOUT_S,
+    }
+    voice = _cfg(f"AI_LIVE_VOICE_{employee.slug.upper()}", "").strip()
+    if voice:
+        session["audio"] = {"output": {"voice": voice}}
+    body = {"session": session, "transport": {"type": "webrtc", "sdp": sdp}}
+    req = urllib.request.Request("https://api.openai.com/v1/live/sessions",
+                                 data=json.dumps(body).encode("utf-8"), method="POST")
+    req.add_header("Content-Type", "application/json")
+    req.add_header("Authorization", "Bearer " + key)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            out = json.loads(resp.read().decode("utf-8"))
+    except Exception as e:
+        msg = str(e)
+        try:
+            if hasattr(e, "read"):
+                msg += " | " + e.read().decode("utf-8", "replace")[:500]
+        except Exception:
+            pass
+        raise ValueError(msg[:700])
+    answer = ((out.get("transport") or {}).get("sdp") or "").strip()
+    if not answer:
+        raise ValueError("réponse sans SDP : " + json.dumps(out)[:300])
+    return answer, (out.get("session") or {}).get("id") or out.get("id")

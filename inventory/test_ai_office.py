@@ -595,3 +595,75 @@ class VoiceTests(TestCase):
         system = ai_office._chat_system(self.emp)
         self.assertIn("darija tunisienne parlée", system)
         self.assertNotIn("anglais simple", system)
+
+
+class LiveCallTests(TestCase):
+    """GPT-Live over WebRTC: the server swaps SDP and runs the stock tool."""
+
+    def setUp(self):
+        self.owner = User.objects.create_superuser("owner4", "o4@example.com", "pw")
+        prof = getattr(self.owner, "profile", None)
+        if prof is not None and prof.must_change_password:
+            prof.must_change_password = False
+            prof.save()
+        self.client.force_login(self.owner)
+
+    def test_session_created_with_tool_and_standby(self):
+        sent = {}
+
+        class _Resp:
+            def __enter__(s): return s
+            def __exit__(s, *a): return False
+            def read(s): return json.dumps({"session": {"id": "sess_1"},
+                                            "transport": {"type": "webrtc", "sdp": "v=0 answer"}}).encode()
+
+        def fake(req, timeout=None):
+            sent["url"] = req.full_url
+            sent["auth"] = req.get_header("Authorization")
+            sent["body"] = json.loads(req.data.decode("utf-8"))
+            return _Resp()
+
+        from . import views
+        with patch.object(views, "_cfg", side_effect=lambda k, d="": "sk-test" if k == "OPENAI_API_KEY" else d), \
+                patch("urllib.request.urlopen", fake):
+            r = self.client.post("/ai-office/api/employees/stock/live/",
+                                 json.dumps({"sdp": "v=0 offer"}), content_type="application/json")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json(), {"sdp": "v=0 answer", "session_id": "sess_1"})
+        self.assertEqual(sent["url"], "https://api.openai.com/v1/live/sessions")
+        self.assertEqual(sent["auth"], "Bearer sk-test")          # key only server-side
+        s = sent["body"]["session"]
+        self.assertEqual(s["model"], "gpt-live-1.1")
+        self.assertEqual(s["idle_timeout_s"], 30)
+        self.assertEqual(s["wake_policy"]["type"], "speech")
+        self.assertEqual(s["delegation"]["type"], "responses")
+        self.assertEqual(s["delegation"]["responses"]["tools"][0]["name"], "get_stock")
+        self.assertEqual(sent["body"]["transport"], {"type": "webrtc", "sdp": "v=0 offer"})
+
+    def test_bad_sdp_and_openai_error(self):
+        r = self.client.post("/ai-office/api/employees/stock/live/", json.dumps({"sdp": "x"}),
+                             content_type="application/json")
+        self.assertEqual(r.status_code, 400)
+        from . import views
+        with patch.object(views, "_cfg", side_effect=lambda k, d="": d):
+            r = self.client.post("/ai-office/api/employees/stock/live/", json.dumps({"sdp": "v=0"}),
+                                 content_type="application/json")
+        self.assertEqual(r.status_code, 502)
+        self.assertIn("OPENAI_API_KEY", r.json()["error"])
+
+    def test_stock_tool_filters_by_product(self):
+        fake = {"today": "2026-12-03", "overall_paid_rate_pct": 32, "rules": {"restock_days": 14},
+                "products": [{"product": "Gillet capuche nk", "real_sales_per_day": 10},
+                             {"product": "Veste Ferrari", "real_sales_per_day": 5}],
+                "items": [{"product": "Veste Ferrari", "colour": "BLACK", "size": "M", "status": "rupture",
+                           "available": 0, "real_sales_per_day": 1.7, "days_left": 0, "reorder_units": 51}]}
+        with patch.object(ai_office, "compute_stock", return_value=fake):
+            r = self.client.post("/ai-office/api/employees/stock/live-tool/",
+                                 json.dumps({"name": "get_stock", "arguments": '{"product": "gillet"}'}),
+                                 content_type="application/json")
+        out = r.json()["output"]
+        self.assertEqual([p["product"] for p in out["products"]], ["Gillet capuche nk"])
+        self.assertEqual(out["alerts"], [])
+        self.client.logout()
+        self.assertEqual(self.client.post("/ai-office/api/employees/stock/live-tool/", "{}",
+                                          content_type="application/json").status_code, 302)

@@ -102,6 +102,7 @@
     .chat-tools{display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:13px;color:var(--muted)}
     .chat-tools label{display:flex;gap:6px;align-items:center;cursor:pointer}
     .linkbtn{background:none;border:0;color:var(--blue);font:500 13px 'DM Sans';cursor:pointer}
+    .linkbtn.on{color:#fff;background:var(--red);border-radius:999px;padding:3px 10px;animation:pulse 1.6s infinite}
     .chat-log{display:flex;flex-direction:column;gap:8px;margin:12px 0;min-height:120px}
     .msg{max-width:88%;padding:10px 12px;border-radius:14px;font:14px/1.7 'DM Sans','Noto Kufi Arabic',sans-serif;white-space:pre-wrap;text-align:start}
     .msg.user{align-self:flex-start;background:var(--green-dim);border:1px solid rgba(61,186,138,.25)}
@@ -159,7 +160,7 @@
 
 <div id="voiceCap"></div>
 <button id="stopTalk">⏹ Stop</button>
-<div class="hint" id="hint">Cliquez sur un employé pour lui donner une tâche. Glissez pour tourner, molette pour zoomer. <span style="opacity:.5">· v15</span></div>
+<div class="hint" id="hint">Cliquez sur un employé pour lui donner une tâche. Glissez pour tourner, molette pour zoomer. <span style="opacity:.5">· v16</span></div>
 
 <aside id="panel" aria-hidden="true">
   <div class="p-head">
@@ -180,7 +181,8 @@
     <section data-pane="chat">
       <div class="chat-tools">
         <label><input type="checkbox" id="speakOn" checked> 🔊 Réponses à voix haute</label>
-        <button class="linkbtn" id="newChat">Nouvelle discussion</button>
+        <span><button class="linkbtn" id="liveCall" title="Conversation en direct, comme ChatGPT">📞 Appel live</button>
+        · <button class="linkbtn" id="newChat">Nouvelle discussion</button></span>
       </div>
       <div class="chat-log" id="chatLog"></div>
       <div class="chat-input">
@@ -612,7 +614,7 @@ function showTab(t) {
   document.querySelectorAll('.tabs button').forEach(x => x.classList.toggle('on', x.dataset.tab === t));
   document.querySelectorAll('[data-pane]').forEach(x => x.hidden = x.dataset.pane !== t);
 }
-$('pClose').onclick = () => { $('panel').classList.remove('open'); selected = null; stopVoice(); };
+$('pClose').onclick = () => { $('panel').classList.remove('open'); selected = null; stopVoice(); if (typeof endLive === 'function') endLive('Appel terminé.'); };
 
 function openPanel(slug) {
   const p = people.get(slug); if (!p) return;
@@ -1214,6 +1216,125 @@ function stopBargeIn() {
   if (vad.close) vad.close();
   vad = null;
 }
+
+
+/* ---------------------------------------------------------- live call
+   GPT-Live over WebRTC: full duplex (listens while it speaks, you can cut in).
+   Our server creates the session (API key stays there); the delegated backend
+   asks /live-tool/ for real stock figures. Hangs up after 2 min of silence
+   or 10 min, so the per-second billing never runs for nothing. */
+let live = null;
+const LIVE_SILENCE_MS = 120000, LIVE_MAX_MS = 600000;
+function liveStatus(msg, err) {
+  $('chatStatus').className = 'status-line' + (err ? ' err' : '');
+  $('chatStatus').textContent = msg;
+}
+function liveCaption() {
+  if (!live) return;
+  const who = people.get(live.slug);
+  caption(live.outText ? (who ? who.data.name + ' : ' : '') + live.outText.slice(-220) : '…',
+          live.inText ? 'Vous : ' + live.inText.slice(-160) : 'Parlez normalement, vous pouvez la couper.');
+}
+async function liveTool(item) {
+  let out;
+  try {
+    const r = await fetch(API + 'employees/' + live.slug + '/live-tool/', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrf },
+      body: JSON.stringify({ name: item.name, arguments: item.arguments }) });
+    out = (await r.json()).output;
+  } catch (e) { out = { error: 'stock indisponible' }; }
+  if (!live || live.dc.readyState !== 'open') return;
+  live.dc.send(JSON.stringify({ type: 'response.item.create', event_id: 'tool_' + item.call_id,
+    item: { type: 'function_call_output', call_id: item.call_id, output: JSON.stringify(out) } }));
+  live.dc.send(JSON.stringify({ type: 'response.create', event_id: 'continue_' + item.call_id }));
+}
+function onLiveEvent(e) {
+  if (!live || !e || !e.type) return;
+  const now = performance.now();
+  switch (e.type) {
+    case 'session.input_transcript.delta':
+      if (live.lastSide === 'out') live.inText = '';
+      live.lastSide = 'in'; live.inText += e.delta || ''; live.lastActivity = now; liveCaption(); break;
+    case 'session.output_transcript.delta':
+      if (live.lastSide === 'in') live.outText = '';
+      live.lastSide = 'out'; live.outText += e.delta || ''; live.lastActivity = now; live.lastOut = now; liveCaption(); break;
+    case 'response.event': {
+      const inner = e.event || {};
+      if (inner.type === 'response.output_item.done') {
+        const item = inner.item || inner;
+        if (item && (item.type === 'function_call' || item.call_id) && item.name) liveTool(item);
+      }
+      break;
+    }
+    case 'session.closed': case 'expired': endLive('Appel terminé.'); break;
+    default:
+      if (/error/.test(e.type)) liveStatus('Live : ' + ((e.error && e.error.message) || e.message || e.type), true);
+  }
+}
+function endLive(msg, err) {
+  if (!live) return;
+  const l = live; live = null;
+  clearInterval(l.timer);
+  try { if (l.dc.readyState === 'open') l.dc.send(JSON.stringify({ type: 'session.close' })); } catch (_) {}
+  setTimeout(() => {
+    try { l.pc.close(); } catch (_) {}
+    l.mic.getTracks().forEach(t => t.stop());
+    try { l.audio.srcObject = null; } catch (_) {}
+  }, 1500);
+  const p = people.get(l.slug); if (p) p.talking = false;
+  $('liveCall').textContent = '📞 Appel live'; $('liveCall').classList.remove('on');
+  caption('');
+  if (msg) liveStatus(msg, err);
+}
+async function startLive() {
+  if (!selected) return;
+  if (live) { endLive('Appel terminé.'); return; }
+  const slug = selected, p = people.get(slug);
+  if (voiceOn) $('voiceBtn').click();          // the old voice mode would fight for the mic
+  stopVoice();
+  if (!window.RTCPeerConnection || !navigator.mediaDevices) { liveStatus('Navigateur sans appel audio (WebRTC).', true); return; }
+  liveStatus('📞 Connexion…');
+  let mic;
+  try {
+    mic = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+  } catch (_) { liveStatus('Micro refusé : autorisez le micro pour ce site, puis réessayez.', true); return; }
+  const pc = new RTCPeerConnection();
+  const audio = new Audio(); audio.autoplay = true;
+  pc.ontrack = ev => { audio.srcObject = ev.streams[0]; audio.play().catch(() => {}); };
+  mic.getTracks().forEach(t => pc.addTrack(t, mic));
+  const dc = pc.createDataChannel('oai-events');
+  live = { pc, dc, mic, audio, slug, startedAt: performance.now(), lastActivity: performance.now(),
+           lastOut: 0, inText: '', outText: '', lastSide: '' };
+  dc.onmessage = ev => { try { onLiveEvent(JSON.parse(ev.data)); } catch (_) {} };
+  pc.onconnectionstatechange = () => {
+    if (live && live.pc === pc && ['failed', 'closed'].includes(pc.connectionState)) endLive('Appel coupé (réseau).', true);
+  };
+  try {
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    const r = await fetch(API + 'employees/' + slug + '/live/', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrf },
+      body: JSON.stringify({ sdp: offer.sdp }) });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || ('erreur ' + r.status));
+    if (!live || live.pc !== pc) return;          // hung up meanwhile
+    await pc.setRemoteDescription({ type: 'answer', sdp: d.sdp });
+  } catch (e) { endLive('Appel impossible : ' + e.message, true); return; }
+  if (p) goToMeeting(p);
+  $('liveCall').textContent = '⏹ Raccrocher'; $('liveCall').classList.add('on');
+  liveStatus('📞 En ligne avec ' + (p ? p.data.name : '') + '. Parlez normalement ; elle raccroche seule après 2 min sans parler.');
+  liveCaption();
+  live.timer = setInterval(() => {
+    if (!live) return;
+    const now = performance.now();
+    if (now - live.lastActivity > LIVE_SILENCE_MS) return endLive('Raccroché : 2 minutes sans parler.');
+    if (now - live.startedAt > LIVE_MAX_MS) return endLive('Raccroché : 10 minutes maximum par appel.');
+    const who = people.get(live.slug);
+    if (who) { who.talking = now - live.lastOut < 700; who.meetUntil = now + 60000; }
+  }, 300);
+}
+$('liveCall').onclick = startLive;
+window.addEventListener('beforeunload', () => endLive());
 
 $('saveJob').onclick = async () => {
   if (!selected) return;

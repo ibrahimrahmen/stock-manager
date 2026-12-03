@@ -216,3 +216,38 @@ def api_tts(request, slug):
     resp = HttpResponse(audio, content_type="audio/mpeg")
     resp["Cache-Control"] = "no-store"
     return resp
+
+
+@_owner_only
+@require_POST
+def api_live_session(request, slug):
+    """Browser SDP offer in, OpenAI SDP answer out (the API key stays here)."""
+    emp = get_object_or_404(AIEmployee, slug=slug, is_active=True)
+    try:
+        body = json.loads(request.body or b"{}")
+    except ValueError:
+        return JsonResponse({"error": "JSON invalide"}, status=400)
+    sdp = str(body.get("sdp") or "")
+    if not sdp.startswith("v="):
+        return JsonResponse({"error": "SDP manquant"}, status=400)
+    try:
+        answer, session_id = ai_office.create_live_session(emp, sdp)
+    except Exception as exc:
+        return JsonResponse({"error": "Appel impossible : " + str(exc)[:600]}, status=502)
+    return JsonResponse({"sdp": answer, "session_id": session_id})
+
+
+@_owner_only
+@require_POST
+def api_live_tool(request, slug):
+    """The live voice asked for a tool (e.g. get_stock): run it, return its output."""
+    get_object_or_404(AIEmployee, slug=slug, is_active=True)
+    try:
+        body = json.loads(request.body or b"{}")
+    except ValueError:
+        return JsonResponse({"error": "JSON invalide"}, status=400)
+    try:
+        out = ai_office.live_tool(str(body.get("name") or ""), body.get("arguments") or "{}")
+    except Exception as exc:
+        out = {"error": f"{type(exc).__name__}: {exc}"[:300]}
+    return JsonResponse({"output": out})
