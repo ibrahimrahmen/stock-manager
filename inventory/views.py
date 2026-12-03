@@ -3398,7 +3398,13 @@ def _exchange_agent(conv):
         out["reply"] = _exchange_reply(lang, "now" if _in_hours else "tomorrow")
         out["mode"] = "auto"
     elif st in _in_progress:
-        out["reply"] = _exchange_reply(lang, "tomorrow", in_progress=True)
+        # Order still "en cours" in OUR system — but the customer asking to
+        # exchange almost always ALREADY HAS the item (the status just lags). So
+        # do NOT claim « el colis mazel fi tri9 » (on the way) — that reads as if
+        # we don't know he received it. Owner's rule 2026-12-03: just tell him to
+        # call TOMORROW 10h–16h (the swap is processed once it flips to livré on
+        # our side — that reason stays internal, not in the message).
+        out["reply"] = _exchange_reply(lang, "tomorrow")
         out["mode"] = "auto"
     elif st in _sensitive:
         # a return/cancellation already under way -> let a human handle the swap
