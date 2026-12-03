@@ -19731,6 +19731,13 @@ def ads_offers_dashboard(request):
             "profit": rev - spend,
             "status": a.effective_status or "",
             "manual_orders": camp_manual.get(a.id, 0),
+            # Offer(s) this campaign is linked to (for the owner to verify the
+            # attribution). Each: name + page label ("@ Page" or "toutes pages").
+            "linked_offers": [
+                {"name": lk.offer.name if lk.offer else "?",
+                 "page": lk.sales_page.name if lk.sales_page_id else ""}
+                for lk in a.links.all()
+            ],
         })
     camp_rows.sort(key=lambda r: r["spend"], reverse=True)
     camp_total_spend = sum((r["spend"] for r in camp_rows), Decimal("0"))
