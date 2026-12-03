@@ -1272,7 +1272,12 @@ def create_live_session(employee, sdp, errbox=None):
         except Exception:
             pass
         raise ValueError(msg[:700])
-    answer = ((out.get("transport") or {}).get("sdp") or "").strip()
-    if not answer:
+    answer = (out.get("transport") or {}).get("sdp") or ""
+    if not answer.strip():
         raise ValueError("réponse sans SDP : " + json.dumps(out)[:300])
+    # Browsers only accept SDP with CRLF line endings AND a final CRLF: never
+    # strip it (that broke setRemoteDescription on the last a=ice-pwd line).
+    lines = answer.replace("\r\n", "\n").strip("\n").split("\n")
+    answer = chr(13) + chr(10)
+    answer = answer.join(lines) + answer
     return answer, (out.get("session") or {}).get("id") or out.get("id")

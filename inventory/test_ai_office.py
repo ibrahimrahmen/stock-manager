@@ -629,7 +629,8 @@ class LiveCallTests(TestCase):
             r = self.client.post("/ai-office/api/employees/stock/live/",
                                  json.dumps({"sdp": "v=0 offer"}), content_type="application/json")
         self.assertEqual(r.status_code, 200)
-        self.assertEqual(r.json(), {"sdp": "v=0 answer", "session_id": "sess_1"})
+        self.assertEqual(r.json(), {"sdp": "v=0 answer" + chr(13) + chr(10),   # final CRLF kept
+                                    "session_id": "sess_1"})
         self.assertEqual(sent["url"], "https://api.openai.com/v1/live/sessions")
         self.assertEqual(sent["auth"], "Bearer sk-test")          # key only server-side
         s = sent["body"]["session"]
