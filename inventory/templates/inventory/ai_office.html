@@ -159,7 +159,7 @@
 
 <div id="voiceCap"></div>
 <button id="stopTalk">⏹ Stop</button>
-<div class="hint" id="hint">Cliquez sur un employé pour lui donner une tâche. Glissez pour tourner, molette pour zoomer. <span style="opacity:.5">· v13</span></div>
+<div class="hint" id="hint">Cliquez sur un employé pour lui donner une tâche. Glissez pour tourner, molette pour zoomer. <span style="opacity:.5">· v14</span></div>
 
 <aside id="panel" aria-hidden="true">
   <div class="p-head">
@@ -908,18 +908,21 @@ function voiceFor(slug) {
 if (synth) { pickVoice(); synth.onvoiceschanged = pickVoice; }
 let voiceUnlocked = false;
 function unlockVoice() {   // iPhone only allows speech that starts from a tap
+  unlockAudio();
   if (!synth || voiceUnlocked) return;
   try { synth.speak(new SpeechSynthesisUtterance(' ')); voiceUnlocked = true; } catch (_) {}
 }
 let activeFinish = null;                 // ends the answer being spoken right now
 function stopVoice() {
   if (synth) synth.cancel();
+  try { if (typeof audioEl !== 'undefined') audioEl.pause(); } catch (_) {}
   for (const p of people.values()) p.talking = false;
   if (activeFinish) { const f = activeFinish; activeFinish = null; f(); }
 }
-/* Returns a Promise that resolves when the whole answer has been spoken
+/* Backup voice: the device's own (robotic) text-to-speech.
+   Returns a Promise that resolves when the whole answer has been spoken
    (or immediately when nothing will be spoken). */
-let speak = function (text, slug) {
+const speakDevice = function (text, slug) {
   if (!synth) return Promise.resolve();
   const hadSpeech = synth.speaking || synth.pending;
   if (hadSpeech) synth.cancel();
@@ -983,6 +986,63 @@ let speak = function (text, slug) {
     // Android: speaking right after cancel() / stopping the mic cancels the new
     // speech too. Give the phone a moment to release the audio first.
     setTimeout(go, 600);
+  });
+};
+
+/* Main voice: natural OpenAI voice made on the server (same key as luna),
+   played as an audio file, so it sounds the same on every phone and browser.
+   Falls back to the device voice if the server voice is unavailable. */
+const audioEl = new Audio();
+audioEl.preload = 'auto';
+const SILENT_WAV = 'data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQAAAAA=';
+let audioUnlocked = false;
+function unlockAudio() {      // phones only allow audio that starts from a tap
+  if (audioUnlocked) return;
+  audioUnlocked = true;
+  try { audioEl.src = SILENT_WAV; audioEl.play().catch(() => {}); } catch (_) {}
+}
+async function speakNatural(text, slug) {
+  const r = await fetch(API + 'employees/' + slug + '/tts/', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrf },
+    body: JSON.stringify({ text: String(text).replace(/[*_#>`•]+/g, ' ') }) });
+  if (!r.ok) {
+    let msg = 'voix ' + r.status;
+    try { msg = (await r.json()).error || msg; } catch (_) {}
+    throw new Error(msg);
+  }
+  const url = URL.createObjectURL(await r.blob());
+  const p = people.get(slug);
+  return new Promise(resolve => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      try { audioEl.pause(); } catch (_) {}
+      if (p) p.talking = false;
+      if (activeFinish === finish) activeFinish = null;
+      $('stopTalk').style.display = 'none';
+      URL.revokeObjectURL(url);
+      resolve();
+    };
+    activeFinish = finish;
+    $('stopTalk').style.display = 'block';
+    audioEl.onplaying = () => { if (p) p.talking = true; };
+    audioEl.onended = finish;
+    audioEl.onerror = finish;
+    audioEl.src = url;
+    audioEl.play().catch(() => {
+      $('chatStatus').className = 'status-line err';
+      $('chatStatus').textContent = 'Le navigateur a bloqué le son : touchez « 🔊 écouter ».';
+      finish();
+    });
+  });
+}
+let speak = function (text, slug) {
+  stopVoice();
+  return speakNatural(text, slug).catch(err => {
+    $('chatStatus').className = 'status-line';
+    $('chatStatus').textContent = 'Voix naturelle indisponible (' + err.message.slice(0, 120) + ') : voix de l\'appareil.';
+    return speakDevice(text, slug);
   });
 };
 

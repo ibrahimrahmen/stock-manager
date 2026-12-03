@@ -989,6 +989,26 @@ def _chat_system(employee):
              "puffer jacket ; « retours » -> returns). Les noms de marque (Nike, "
              "Ferrari, Barats, Arrow) restent tels quels.",
              f"Nous sommes le {timezone.localdate()}."]
+    if employee.role in LUNA_ROLES:
+        # luna employees are read by the natural OpenAI voice, which speaks
+        # Arabic well -> talk Tunisian like a colleague instead of English.
+        parts = [employee.job_description or "",
+                 "\n--- MODE DISCUSSION ---",
+                 "Le patron te parle directement, comme à un collègue. Tes réponses "
+                 "seront LUES À VOIX HAUTE par une voix naturelle.",
+                 "LANGUE : darija tunisienne parlée, en lettres arabes, comme un vrai "
+                 "message vocal entre collègues (برشة، شنوة، توة، باهي، يزي). Les mots "
+                 "qu'on dit en français en Tunisie restent en français (stock, taille, "
+                 "commande, rupture). Les noms de produits tels quels. Jamais de mots "
+                 "égyptiens.",
+                 "Comprends bien la darija du patron (la dictée vocale peut déformer "
+                 f"quelques mots : devine le sens). Quand il commence par ton nom (« {employee.name} … ») "
+                 "ou dit « إجا لهنا », il s'adresse à toi : ne parle pas de toi à la "
+                 "troisième personne. S'il te coupe ou change de sujet, suis-le.",
+                 "STYLE : naturel et chaleureux, phrases courtes, 1 à 4 phrases, jamais "
+                 "de liste, pas de symboles ni de markdown. 2 ou 3 chiffres maximum, "
+                 "arrondis. Si c'est utile, termine par une courte question.",
+                 f"Nous sommes le {timezone.localdate()}."]
     if last:
         parts += [
             f"Ton dernier rapport : « {last.title} » (du {last.period_from} au "
@@ -1034,3 +1054,62 @@ def chat(employee, conversation, text):
     conversation.messages = msgs
     conversation.save()
     return reply, ("; ".join(errbox) if not reply else "")
+
+
+# ---------------------------------------------------------------------------
+# Natural voice (OpenAI text-to-speech, same OPENAI_API_KEY as luna)
+# ---------------------------------------------------------------------------
+TTS_MAX_CHARS = 1500
+TTS_MODELS = ("gpt-4o-mini-tts", "tts-1")      # first one takes speaking instructions
+FEMALE_VOICE_NAMES = {"salma", "nour", "amira", "yasmine", "sarra", "mariem", "ines",
+                      "rania", "layla", "nada", "emna", "asma"}
+
+
+def tts_voice_for(employee):
+    from .views import _cfg
+    custom = _cfg(f"AI_OFFICE_VOICE_{employee.slug.upper()}", "").strip()
+    if custom:
+        return custom
+    return "coral" if employee.name.strip().lower() in FEMALE_VOICE_NAMES else "ash"
+
+
+def synthesize(employee, text, errbox=None):
+    """Return MP3 bytes of `text` spoken in the employee's voice, or None."""
+    import urllib.request
+    from .views import _cfg
+    key = _cfg("OPENAI_API_KEY", "").strip()
+    text = (text or "").strip()[:TTS_MAX_CHARS]
+    if not key or not text:
+        if errbox is not None:
+            errbox.append("OPENAI_API_KEY manquant" if not key else "texte vide")
+        return None
+    arabic = any("\u0600" <= ch <= "\u06ff" for ch in text)
+    instructions = ("Parle en dialecte tunisien (darija), naturel et chaleureux, comme une "
+                    "collègue au téléphone, rythme normal." if arabic else
+                    "Speak naturally and warmly, like a colleague on a phone call.")
+    configured = _cfg("AI_OFFICE_TTS_MODEL", "").strip()
+    models = ((configured,) if configured else ()) + TTS_MODELS
+    for model in models:
+        body = {"model": model, "voice": tts_voice_for(employee), "input": text,
+                "response_format": "mp3"}
+        if model != "tts-1":
+            body["instructions"] = instructions
+        req = urllib.request.Request("https://api.openai.com/v1/audio/speech",
+                                     data=json.dumps(body).encode("utf-8"), method="POST")
+        req.add_header("Content-Type", "application/json")
+        req.add_header("Authorization", "Bearer " + key)
+        try:
+            with urllib.request.urlopen(req, timeout=45) as resp:
+                audio = resp.read()
+            if audio:
+                return audio
+        except Exception as e:
+            msg = f"{model}: {e}"
+            try:
+                if hasattr(e, "read"):
+                    msg += " | " + e.read().decode("utf-8", "replace")[:200]
+            except Exception:
+                pass
+            if errbox is not None:
+                errbox.append(msg[:300])
+    return None

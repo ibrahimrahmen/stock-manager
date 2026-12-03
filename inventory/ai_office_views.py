@@ -197,3 +197,22 @@ def api_chat(request, slug):
     if err:
         data["error"] = "L'IA n'a pas pu répondre : " + err[:300]
     return JsonResponse(data, status=200 if reply else 502)
+
+
+@_owner_only
+@require_POST
+def api_tts(request, slug):
+    """Body {"text": "..."} -> audio/mpeg in the employee's natural voice."""
+    from django.http import HttpResponse
+    emp = get_object_or_404(AIEmployee, slug=slug)
+    try:
+        body = json.loads(request.body or b"{}")
+    except ValueError:
+        return JsonResponse({"error": "JSON invalide"}, status=400)
+    errbox = []
+    audio = ai_office.synthesize(emp, body.get("text", ""), errbox)
+    if not audio:
+        return JsonResponse({"error": "Voix indisponible : " + "; ".join(errbox)[:400]}, status=502)
+    resp = HttpResponse(audio, content_type="audio/mpeg")
+    resp["Cache-Control"] = "no-store"
+    return resp

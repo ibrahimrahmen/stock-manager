@@ -527,3 +527,64 @@ class StockAgentTests(TestCase):
             reply, err = ai_office.chat(emp, conv, "قداش بقى؟")
         self.assertEqual(reply, "We have 3 left.")
         self.assertIn("قداش بقى؟", og.call_args.args[0])
+
+
+class VoiceTests(TestCase):
+    """Natural voice via OpenAI text-to-speech (same key as luna)."""
+
+    def setUp(self):
+        self.owner = User.objects.create_superuser("owner3", "o3@example.com", "pw")
+        prof = getattr(self.owner, "profile", None)
+        if prof is not None and prof.must_change_password:
+            prof.must_change_password = False
+            prof.save()
+        self.client.force_login(self.owner)
+        self.emp = AIEmployee.objects.get(slug="stock")
+
+    def _fake_urlopen(self, calls, fail_first=False):
+        class _Resp:
+            def __enter__(s): return s
+            def __exit__(s, *a): return False
+            def read(s): return b"ID3fake-mp3"
+        def fake(req, timeout=None):
+            calls.append(json.loads(req.data.decode("utf-8")))
+            if fail_first and len(calls) == 1:
+                raise OSError("model not found")
+            return _Resp()
+        return fake
+
+    def test_tts_endpoint_returns_audio_in_salma_voice(self):
+        calls = []
+        from . import views
+        with patch.object(views, "_cfg", side_effect=lambda k, d="": "sk-test" if k == "OPENAI_API_KEY" else d), \
+                patch("urllib.request.urlopen", self._fake_urlopen(calls)):
+            r = self.client.post("/ai-office/api/employees/stock/tts/",
+                                 json.dumps({"text": "الفيلور الأسود L باش يوفى"}),
+                                 content_type="application/json")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r["Content-Type"], "audio/mpeg")
+        self.assertEqual(r.content, b"ID3fake-mp3")
+        self.assertEqual(calls[0]["voice"], "coral")            # Salma = female voice
+        self.assertIn("tunisien", calls[0]["instructions"])       # Arabic text -> darija
+
+    def test_tts_falls_back_to_second_model(self):
+        calls = []
+        from . import views
+        with patch.object(views, "_cfg", side_effect=lambda k, d="": "sk-test" if k == "OPENAI_API_KEY" else d), \
+                patch("urllib.request.urlopen", self._fake_urlopen(calls, fail_first=True)):
+            audio = ai_office.synthesize(self.emp, "hello")
+        self.assertEqual(audio, b"ID3fake-mp3")
+        self.assertEqual([c["model"] for c in calls], ["gpt-4o-mini-tts", "tts-1"])
+        self.assertNotIn("instructions", calls[1])
+
+    def test_tts_without_key_is_502(self):
+        from . import views
+        with patch.object(views, "_cfg", side_effect=lambda k, d="": d):
+            r = self.client.post("/ai-office/api/employees/stock/tts/", json.dumps({"text": "x"}),
+                                 content_type="application/json")
+        self.assertEqual(r.status_code, 502)
+
+    def test_salma_chat_prompt_is_darija(self):
+        system = ai_office._chat_system(self.emp)
+        self.assertIn("darija tunisienne parlée", system)
+        self.assertNotIn("anglais simple", system)

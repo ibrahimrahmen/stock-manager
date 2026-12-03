@@ -90,6 +90,7 @@ urlpatterns = [
     path("ai-office/api/employees/<slug:slug>/task/", ai_office_views.api_give_task, name="ai_office_give_task"),
     path("ai-office/api/employees/<slug:slug>/update/", ai_office_views.api_update_employee, name="ai_office_update_employee"),
     path("ai-office/api/employees/<slug:slug>/chat/", ai_office_views.api_chat, name="ai_office_chat"),
+    path("ai-office/api/employees/<slug:slug>/tts/", ai_office_views.api_tts, name="ai_office_tts"),
     path("cron/ai-office-daily/", ai_office_views.cron_ai_office_daily, name="cron_ai_office_daily"),
     path("api/expense/add/", views.api_expense_add, name="api_expense_add"),
     path("api/expense/bulk-import/", views.api_expense_bulk_import, name="api_expense_bulk_import"),
