@@ -2736,6 +2736,25 @@ def _delayed_price_autoreply(conv_id, page_id, sender_id, platform=""):
                 _is_price_ans = (_by in ("ad", "ad_text", "fingerprint", "text")
                                  or _vision_ok)
                 if _is_price_ans and _ans:
+                    # AVAILABILITY lead-in (owner's rule 2026-12-03): if the
+                    # customer ASKED « dispo ? / mawjoud ? / famma ? » and we have a
+                    # real product+price, answer his QUESTION first (« Aywa mawjoud
+                    # khouya 🤍 ») THEN the price — instead of a bare price that
+                    # ignores what he asked. Only on a real price answer (never on
+                    # ask_photo). Skipped if the reply already opens with a yes.
+                    try:
+                        _bt, _ = _customer_burst_text(_c)
+                        _btl = (_bt or "").lower()
+                        if (any(k in _btl for k in _AVAIL_QUESTION_KWS)
+                                and not _ans.lstrip().lower().startswith(
+                                    ("aywa", "oui", "اي", "نعم", "ايه"))):
+                            _l = _customer_lang(_c)
+                            _pfx = ("Oui c'est disponible 🤍 " if _l == "fr"
+                                    else "اي موجود خويا 🤍 " if _l == "ar"
+                                    else "Aywa mawjoud khouya 🤍 ")
+                            _ans = _pfx + _ans
+                    except Exception:
+                        pass
                     if _messenger_send_text(page_id, sender_id, _ans, platform):
                         mm = _c.messages or []
                         mm.append({"from": "page", "text": _ans, "ts": "",
