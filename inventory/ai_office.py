@@ -769,6 +769,8 @@ def compute_marketing(date_from, date_to, with_previous=True):
             "ad_est_profit": round(sum(r["est_profit"] for r in paid), 3),
             "ad_expected_profit": round(sum(r["expected_profit"] for r in paid), 3),
             "ad_expected_paid_orders": round(sum(r["expected_paid_orders"] for r in paid), 1),
+            "cost_per_paid_order": (round(tot_spend / sum(r["expected_paid_orders"] for r in paid), 3)
+                                    if sum(r["expected_paid_orders"] for r in paid) > 0 else None),
             "shop_paid_rate_pct": round(100 * shop_rate, 1) if shop_rate is not None else None,
             "campaigns": len(paid),
             "scale": sum(1 for r in paid if r["verdict"] == "scale"),
