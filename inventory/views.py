@@ -7283,8 +7283,11 @@ def _transcribe_voice_note(audio_url, timeout=20):
         return ""
     if not audio or len(audio) > 24 * 1024 * 1024:  # OpenAI caps at 25 MB
         return ""
+    # gpt-4o-transcribe = OpenAI's full (most accurate) speech-to-text, owner's
+    # choice 2026-12-03 for customer vocals. whisper-1 stays the auto-fallback
+    # (below) if the model isn't on the account. Override via OPENAI_TRANSCRIBE_MODEL.
     model = (_cfg("OPENAI_TRANSCRIBE_MODEL", "").strip()
-             or "gpt-4o-mini-transcribe")
+             or "gpt-4o-transcribe")
     import uuid as _uuid
     boundary = "----lunavoice" + _uuid.uuid4().hex
     # Meta serves IG/FB voice as mp4/aac; map a few by extension, default mp4.
