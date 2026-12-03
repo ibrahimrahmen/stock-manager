@@ -10910,9 +10910,12 @@ def _classify_intent_ai(conv):
         "= faq aussi (on calcule/conseille la taille).\n"
         "IMPORTANT PHOTO: si la dernière série du client est une PHOTO "
         "([photo]) — il photographie un produit ou envoie une capture — c'est "
-        "price (il demande le prix / la dispo de CE produit), SAUF si le texte "
-        "autour dit clairement autre chose (commande déjà en cours, question de "
-        "livraison, échange/retour, ou avis sur un article reçu).\n"
+        "price (il demande le prix / la dispo de CE produit). Même si on vient de "
+        "lui demander taille/adresse/numéro, une PHOTO d'un produit reste une "
+        "question de PRIX, PAS 'order' — ne réponds JAMAIS « envoie taille/adresse/"
+        "numéro » à une photo. Ne la classe autrement que price QUE si elle montre "
+        "clairement une LIVRAISON (capture de suivi), un ÉCHANGE/retour ou un "
+        "DÉFAUT, ou un AVIS sur un article déjà reçu.\n"
         "greeting = juste un bonjour et rien d'autre\n"
         "react = le client REMERCIE ou CLÔT la discussion, SANS nouvelle question "
         "— « ok / merci / 3aychek / عيشك / يعيشك / شكرا / wadha7/واضح/compris/"
@@ -11059,17 +11062,22 @@ def _classify_intent(conv):
     # and auto-sends at >=90%. This covers a BARE photo AND a photo WITH a
     # price-ish question ("Ba9dch balhi" + photo) the keyword router might miss, so
     # it never lands on the generic brain that just asks for "a clearer photo".
-    # We only leave a photo to another agent when the AI clearly reads it as an
-    # order / delivery / exchange / feedback (a photo can carry one of those for a
-    # different reason); faq / other / product / greeting / availability + a photo
-    # all belong with the price + Vision agent.
+    # We only leave a photo to another agent when the AI clearly reads it as a
+    # delivery / exchange / feedback case (a delivery screenshot, a defect/return
+    # photo, or an opinion on a received item). We deliberately DON'T defer on
+    # 'order': a fresh welcome asks for « taille, adresse, noumrou », so luna often
+    # misreads a customer's PRODUCT photo as "he's completing his order" and the
+    # bot answers « send us your details » instead of pricing the photo (owner
+    # flagged this 2026-12-03, Jaouali conv 95796). A bare product photo is a PRICE
+    # inquiry — price it; everything else (faq / other / product / greeting /
+    # availability / order + a photo) belongs with the price + Vision agent.
     if last_photo:
         _ai_ph = None
         try:
             _ai_ph = _ai_intent_from_cache(conv)
         except Exception:
             _ai_ph = None
-        if (not _ai_ph) or _ai_ph[0] not in ("order", "delivery", "exchange",
+        if (not _ai_ph) or _ai_ph[0] not in ("delivery", "exchange",
                                              "feedback"):
             return ("price", "🏷️ prix")
     # OPEN-BEFORE-PAYING ("n7l l colis 9bl ma n5alles ?") -> the FAQ reassurance,
