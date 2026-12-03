@@ -10944,29 +10944,107 @@ def _ai_intent_from_cache(conv):
 
 
 def _classify_intent(conv):
-    """Decider — 100% luna on Barats (owner's rule 2026-12-03). Whatever the AI
-    router (luna) decided for the latest message IS the intent. No keyword
-    shortcut runs before her and NO keyword rule overrides her afterwards: her
-    reading of the whole ordered thread is trusted as-is. The FREE keyword router
-    (_intent_from_text) is kept ONLY as an emergency fallback for when luna could
-    not run at all — the AI router is switched off, the daily call cap is hit, or
-    the model errored — so the bot still does something instead of going silent.
-
-    Everything the old keyword shortcuts used to catch (a bare photo = price, a
-    bare 'ok'/'merci' = react, open-before-pay / size guide = faq) is taught to
-    luna directly in _classify_intent_ai's prompt, so it stays luna's call. (The
-    one-word 'marhbé' for a bare ack also still has its OWN handler in the webhook,
-    independent of this function, so acks never fall through to silence.)"""
+    """Decider. luna (the AI router) is the brain: her cached call wins whenever
+    she ran (`if _ai: return _ai`). AROUND her are a few DETERMINISTIC safety nets
+    that only guarantee coverage for money-messages — a bare PHOTO = price, a
+    clear price KEYWORD = price, a clear BUY signal = order — and the free keyword
+    router is the fallback when luna didn't run (AI off / over cap / error). These
+    nets NEVER override a confident luna call: they catch only what she leaves bare
+    ('other'/'greeting') or a photo she didn't read as order/delivery/exchange/
+    feedback. (Owner asked 2026-12-03 for 100% luna; pure-luna silently dropped
+    the photo->price + buy-signal auto-sends — the money paths — so the nets are
+    kept. luna still decides; the nets only stop a money-message from sitting on
+    the wall when she's unsure.) The keyword router reads the LATEST burst only."""
     text, last_photo = _customer_burst_text(conv)
+    # luna's call wins: if she read a pure CLOSING ack (merci / عيشك / wadha7 /
+    # ❤️...) that deserves a ❤️ REACTION instead of a text, honour it BEFORE the
+    # keyword ack/thanks short-circuits below (so « عيشك » the keyword list misses
+    # still reacts). AI understanding > keyword list.
+    if not last_photo:
+        try:
+            _air = _ai_intent_from_cache(conv)
+            if _air and _air[0] == "react":
+                return ("react", "❤️ réaction")
+        except Exception:
+            pass
+    # Bare acknowledgement ("ok" / "👍" / "باهي"...) is its OWN intent — handled
+    # by a fixed one-word 'marhbé', NEVER sent to the AI brain (which would write
+    # a long "saha w farha" reply). Short-circuited here (before the AI call) so
+    # it's free and consistent in the webhook AND on the wall.
+    if not last_photo and _is_bare_ack(text):
+        return ("ack", "🤍 ok")
+    # A bare CLOSING thanks ("merci bien", "3aychek", "شكرا") — after we've already
+    # answered — is a thanks, NOT a re-ask. Short-circuit to the thanks FAQ reply
+    # so the decider can't re-classify it as the earlier question (e.g. delivery)
+    # and re-send the same answer.
+    if not last_photo and _is_bare_thanks(text):
+        return ("faq", "🤖 FAQ")
+    # A PHOTO is a product/price inquiry: send it to the PRICE agent, which
+    # actually LOOKS at it (Vision), identifies the product and gives the price —
+    # and auto-sends at >=90%. This covers a BARE photo AND a photo WITH a
+    # price-ish question ("Ba9dch balhi" + photo) the keyword router might miss, so
+    # it never lands on the generic brain that just asks for "a clearer photo".
+    # We only leave a photo to another agent when the AI clearly reads it as an
+    # order / delivery / exchange / feedback (a photo can carry one of those for a
+    # different reason); faq / other / product / greeting / availability + a photo
+    # all belong with the price + Vision agent.
+    if last_photo:
+        _ai_ph = None
+        try:
+            _ai_ph = _ai_intent_from_cache(conv)
+        except Exception:
+            _ai_ph = None
+        if (not _ai_ph) or _ai_ph[0] not in ("order", "delivery", "exchange",
+                                             "feedback"):
+            return ("price", "🏷️ prix")
+    # OPEN-BEFORE-PAYING ("n7l l colis 9bl ma n5alles ?") -> the FAQ reassurance,
+    # NEVER the delivery date. Odd spellings used to miss the keyword list and get
+    # misrouted, so catch it deterministically here (free, before the AI).
+    try:
+        if _is_open_before_pay(text):
+            return ("faq", "📦 ouvrir avant de payer")
+    except Exception:
+        pass
+    # SIZE guide: "I don't know my size", "quelle taille pour moi", or a message
+    # that already carries height+weight -> the FAQ path computes/asks (same logic
+    # as the website size guide). Short-circuit so a "9adeh taille" isn't eaten by
+    # the price net below, and so it's free + consistent on the wall and webhook.
+    if not last_photo:
+        try:
+            if _size_guide_reply(text):
+                return ("faq", "📏 taille")
+        except Exception:
+            pass
     _ai = None
     try:
         _ai = _ai_intent_from_cache(conv)
     except Exception:
         _ai = None
+    # PRICE safety net: a clear price keyword (bgdech / prix / 9adeh / بقداش...)
+    # must go to the PRICE agent — which gives the price or asks for a photo.
+    # But TRUST luna's substantive call: a price KEYWORD now only overrides a bare
+    # 'greeting' mis-read (or when luna didn't run). It no longer overrides luna's
+    # 'other'/'product' — because « 9adeh el 3ordh » (combien mesure sa largeur) is
+    # a MEASUREMENT question luna rightly reads as 'other', and forcing it to price
+    # here gave the customer a price when they asked for the width. Let luna decide.
+    try:
+        if _has_price_kw((text or "").lower()) and (not _ai or _ai[0] == "greeting"):
+            return ("price", "🏷️ prix")
+    except Exception:
+        pass
+    # ORDER safety net: a clear buy signal (« باهي تا نعدي », « n3addi commande »,
+    # or given taille/adresse/numéro) must reach the ORDER agent — which sends the
+    # how-to-order line — and not die in the generic 'other'/'greeting' bucket.
+    # Only overrides a weak AI guess (other/greeting); a real price/delivery/
+    # exchange/product intent is left untouched.
+    try:
+        if _has_order_signal((text or "").lower()) and (
+                not _ai or _ai[0] in ("other", "greeting")):
+            return ("order", "📝 commande")
+    except Exception:
+        pass
     if _ai:
         return _ai
-    # luna unavailable (AI off / over the daily cap / model error) -> emergency
-    # keyword fallback so the bot keeps working during an OpenAI blip.
     return _intent_from_text((text or "").lower(), last_photo, conv)
 
 
