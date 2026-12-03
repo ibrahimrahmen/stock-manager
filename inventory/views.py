@@ -3158,26 +3158,14 @@ def _delivery_retour_reply(lang):
             "nab3thoulek 🙏")
 
 
-def _delivery_agent(conv):
-    """DELIVERY agent. Decides whether a delivery question is PRE-ORDER ('if I
-    order now, when?') or TRACKING an order the customer already placed, then
-    answers accordingly. Finds the order by phone (from the chat) + page (or the
-    order already linked to this/a past conversation of the same sender).
-
-      - no order / NON_CONFIRMÉE -> the delivery-window promise        (AUTO-send)
-      - CONFIRMÉE / EN COURS      -> a status reply                     (PROPOSE)
-      - any other status (au magasin, livrée, injoignable, retour,
-        retourné, annulée, …)     -> stay SILENT, a human handles it
-
-    Returns {reply, mode: 'auto'|'propose'|'silent', status, order_id, livreur}.
-    Never raises.
-    """
+def _find_order_for_conv(conv):
+    """Find the Order behind a conversation, or None. Three ways, in order:
+      1) an order linked directly to THIS conversation (pending_order),
+      2) by the customer's phone (scanned from the whole chat) — preferring an
+         ACTIVE order on the SAME sales page, then any order,
+      3) a returning sender whose PAST conversation already carries an order.
+    Shared by the delivery and exchange agents. Never raises."""
     from .models import Order, Customer, MessengerConversation as _MC
-    lang = _customer_lang(conv)
-    promise = _delivery_promise_tn(lang=lang) or ""
-    out = {"reply": promise, "mode": "auto", "status": "none",
-           "order_id": None, "livreur": ""}
-
     order = None
     # 1) order linked directly to THIS conversation
     try:
@@ -3225,6 +3213,137 @@ def _delivery_agent(conv):
                 order = _past.pending_order
         except Exception:
             order = None
+    return order
+
+
+# --- Exchange / return agent --------------------------------------------------
+# Barats' exchange line (also the WhatsApp number). Open 10:00–16:00 Africa/Tunis.
+_EXCHANGE_NUMBER = "26200219"
+_EXCHANGE_OPEN_HOUR, _EXCHANGE_CLOSE_HOUR = 10, 16
+
+
+def _exchange_within_hours(now=None):
+    """True if it's inside the exchange call window (10h–16h, Africa/Tunis)."""
+    import datetime as _dt
+    if now is None:
+        try:
+            import zoneinfo as _zi
+            now = _dt.datetime.now(_zi.ZoneInfo("Africa/Tunis"))
+        except Exception:
+            now = _dt.datetime.now()
+    return _EXCHANGE_OPEN_HOUR <= now.hour < _EXCHANGE_CLOSE_HOUR
+
+
+def _exchange_reply(lang, when, in_progress=False):
+    """Build the exchange instruction. `when` is 'now' | 'tomorrow' | 'generic'.
+    All three tell the customer to CALL our line (10h–16h); they differ only on
+    WHEN. `in_progress` adds a short « once your parcel arrives » note."""
+    num = _EXCHANGE_NUMBER
+    if when == "now":
+        if lang == "fr":
+            return ("Pour l'échange, appelle-nous maintenant au %s (entre 10h et "
+                    "16h) et on te fait l'échange 🤍" % num)
+        if lang == "ar":
+            return ("باش تبدّل، كلّمنا توّا على %s (من 10 للـ16) ونعملولك "
+                    "التبديل 🤍" % num)
+        return ("Bech tbaddel, 3ayetelna taw 3al %s (mel 10 lel 16h) "
+                "w na3mloulek l'échange 🤍" % num)
+    if when == "tomorrow":
+        if in_progress:
+            if lang == "fr":
+                return ("Ton colis est encore en route 🤍 une fois reçu, "
+                        "appelle-nous demain entre 10h et 16h au %s pour "
+                        "l'échange" % num)
+            if lang == "ar":
+                return ("الكولي مازال في الطريق 🤍 كي يوصلك، كلّمنا غدوة من 10 "
+                        "للـ16 على %s باش نبدلولك" % num)
+            return ("El colis mazel fi tri9 🤍 ki yousel, 3ayetelna ghodwa mel "
+                    "10 lel 16h 3al %s w na3mloulek l'échange" % num)
+        if lang == "fr":
+            return ("Pour l'échange, appelle-nous demain entre 10h et 16h au %s "
+                    "et on s'en occupe 🤍" % num)
+        if lang == "ar":
+            return ("باش تبدّل، كلّمنا غدوة من 10 للـ16 على %s ونعملولك "
+                    "التبديل 🤍" % num)
+        return ("Bech tbaddel, 3ayetelna ghodwa mel 10 lel 16h 3al %s "
+                "w na3mloulek l'échange 🤍" % num)
+    # generic: we don't know the order state -> just the line + window
+    if lang == "fr":
+        return ("Pour l'échange, appelle-nous au %s entre 10h et 16h et on te "
+                "fait l'échange 🤍" % num)
+    if lang == "ar":
+        return ("باش تبدّل، كلّمنا على %s من 10 للـ16 ونعملولك التبديل 🤍" % num)
+    return ("Bech tbaddel, 3ayetelna 3al %s mel 10 lel 16h w na3mloulek "
+            "l'échange 🤍" % num)
+
+
+def _exchange_agent(conv):
+    """EXCHANGE / return request. We always point the customer to our exchange
+    line (26200219, open 10h–16h Africa/Tunis). WHEN to call depends on their
+    order, read from our system:
+      - DELIVERED / PAID (settled)  -> call NOW if we're inside 10h–16h,
+                                       otherwise call TOMORROW in that window.
+      - still IN PROGRESS (not confirmed / confirmée / en cours / au magasin /
+        injoignable / à rappeler) -> call TOMORROW (the swap is arranged once
+        the parcel is settled).
+      - RETURN / CANCELLED already in motion -> PROPOSE on the wall (a human
+        handles a sensitive case, doesn't auto-text).
+      - NO order found -> the generic line (call us 10h–16h); AUTO (safe).
+    Returns {reply, mode: 'auto'|'propose', status, order_id}. Never raises."""
+    from .models import Order
+    lang = _customer_lang(conv)
+    _in_hours = _exchange_within_hours()
+    try:
+        order = _find_order_for_conv(conv)
+    except Exception:
+        order = None
+    st = getattr(order, "status", None) if order else None
+    out = {"reply": "", "mode": "auto", "status": st or "none",
+           "order_id": (getattr(order, "id", None) if order else None)}
+
+    _settled = {Order.LIVREE, Order.PAYEE}
+    _in_progress = {Order.NON_CONFIRMEE, Order.CONFIRMEE, Order.EN_COURS,
+                    Order.AU_MAGASIN, Order.INJOIGNABLE, Order.RAPPELER}
+    _sensitive = {Order.RETURNING, Order.RETURNED, Order.ANNULEE}
+
+    if st in _settled:
+        out["reply"] = _exchange_reply(lang, "now" if _in_hours else "tomorrow")
+        out["mode"] = "auto"
+    elif st in _in_progress:
+        out["reply"] = _exchange_reply(lang, "tomorrow", in_progress=True)
+        out["mode"] = "auto"
+    elif st in _sensitive:
+        # a return/cancellation already under way -> let a human handle the swap
+        out["reply"] = _exchange_reply(lang, "generic")
+        out["mode"] = "propose"
+    else:
+        # no order found / unknown -> safe neutral line, still auto
+        out["reply"] = _exchange_reply(lang, "generic")
+        out["mode"] = "auto"
+    return out
+
+
+def _delivery_agent(conv):
+    """DELIVERY agent. Decides whether a delivery question is PRE-ORDER ('if I
+    order now, when?') or TRACKING an order the customer already placed, then
+    answers accordingly. Finds the order by phone (from the chat) + page (or the
+    order already linked to this/a past conversation of the same sender).
+
+      - no order / NON_CONFIRMÉE -> the delivery-window promise        (AUTO-send)
+      - CONFIRMÉE / EN COURS      -> a status reply                     (PROPOSE)
+      - any other status (au magasin, livrée, injoignable, retour,
+        retourné, annulée, …)     -> stay SILENT, a human handles it
+
+    Returns {reply, mode: 'auto'|'propose'|'silent', status, order_id, livreur}.
+    Never raises.
+    """
+    from .models import Order
+    lang = _customer_lang(conv)
+    promise = _delivery_promise_tn(lang=lang) or ""
+    out = {"reply": promise, "mode": "auto", "status": "none",
+           "order_id": None, "livreur": ""}
+
+    order = _find_order_for_conv(conv)
 
     if order is None:
         return out  # PRE-ORDER: the window promise, auto
@@ -12316,6 +12435,10 @@ def api_debug_conv(request):
         data["delivery_agent"] = _delivery_agent(c)
     except Exception as _de:
         data["delivery_agent"] = {"error": str(_de)[:200]}
+    try:
+        data["exchange_agent"] = _exchange_agent(c)
+    except Exception as _xe:
+        data["exchange_agent"] = {"error": str(_xe)[:200]}
     try:
         _spx = MESSENGER_PAGE_TO_SALESPAGE.get(
             str(getattr(c, "page_id", "") or ""), MESSENGER_DEFAULT_SALESPAGE)
@@ -27438,6 +27561,22 @@ def api_messenger_webhook(request):
                                 _da = {"mode": "auto",
                                        "reply": _delivery_promise_tn(lang=_lang) or ""}
                             _ans = _da.get("reply") or "" if _da.get("mode") == "auto" else ""
+                        elif _dint == "exchange":
+                            # EXCHANGE / return agent (Barats — the number 26200219
+                            # is Barats'): tell the customer to CALL our line (open
+                            # 10h–16h). WHEN depends on their order, read live:
+                            # delivered/paid -> NOW if we're inside 10h–16h else
+                            # TOMORROW; still in progress -> TOMORROW; a return/
+                            # cancel already under way -> PROPOSE (human handles).
+                            if _price_only_on:
+                                try:
+                                    _xa = _exchange_agent(conv)
+                                except Exception:
+                                    _xa = {"mode": "auto",
+                                           "reply": _exchange_reply(_lang, "generic")}
+                                _ans = (_xa.get("reply") or "") if _xa.get("mode") == "auto" else ""
+                                if _xa.get("mode") == "propose":
+                                    _faq_fired = True  # sensitive -> wall, stay silent
                         elif _dint == "order":
                             # Buying signal ("بش نعدي كومند" / gave size+address):
                             # send the fixed how-to-order line (size, address,
