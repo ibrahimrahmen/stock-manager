@@ -6780,6 +6780,27 @@ def _last_user_mid_if_replied(conv):
     return (msgs[_idx].get("mid") or "") if _replied else None
 
 
+def _last_user_is_thanks(conv):
+    """True if the customer's LAST real message is a warm THANKS word
+    (« 3aychek », « merci », « يعيشك »…). Owner's rule: the FIRST warm word gets
+    a warm TEXT reply (marhbé / rabi ykhalik), and only a REPEAT one gets a ❤️
+    reaction — so a thanks is reacted to ONLY when we've already acked."""
+    msgs = conv.messages or []
+    for i in range(len(msgs) - 1, -1, -1):
+        m = msgs[i]
+        if m.get("from") != "user":
+            continue
+        _t = (m.get("text") or "").strip()
+        if not _t and [u for u in (m.get("images") or []) if u and u != "local"]:
+            return False  # a photo is not a thanks
+        if _t:
+            try:
+                return bool(_is_bare_thanks(_t))
+            except Exception:
+                return False
+    return False
+
+
 def _log_send_failure(page_id, platform, reason):
     """Best-effort, throttled log of a failed Meta send so silent failures
     (e.g. an expired Instagram token) become visible instead of ghosting the
@@ -27492,8 +27513,22 @@ def api_messenger_webhook(request):
                         try:
                             if not has_phone_now:
                                 if _dint == "react":
-                                    # luna decided: react ❤️ (trust her reading).
-                                    _react_mid = _last_user_mid_if_replied(conv)
+                                    # Owner's rule: the FIRST warm/thanks word gets a
+                                    # warm TEXT (marhbé / rabi ykhalik), NOT a
+                                    # reaction — we only REACT when it's a REPEAT
+                                    # (we've already sent a warm ack). So on a THANKS
+                                    # defer to the ack-gated _closing_react_mid, and
+                                    # if it says "not yet", send the warm thanks line
+                                    # instead of reacting. A non-thanks closing
+                                    # (emoji / « wadha7 »/understood) still reacts on
+                                    # luna's read.
+                                    if _last_user_is_thanks(conv):
+                                        _react_mid = _closing_react_mid(conv)
+                                        if not _react_mid:
+                                            _ans = (_faq_answer(text, None)
+                                                    or "3aychek, raby ykhalik 🤍")
+                                    else:
+                                        _react_mid = _last_user_mid_if_replied(conv)
                                 else:
                                     # keyword fallback (AI off / over cap).
                                     _react_mid = _closing_react_mid(conv)
