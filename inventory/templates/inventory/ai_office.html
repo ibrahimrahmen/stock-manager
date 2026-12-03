@@ -159,7 +159,7 @@
 
 <div id="voiceCap"></div>
 <button id="stopTalk">⏹ Stop</button>
-<div class="hint" id="hint">Cliquez sur un employé pour lui donner une tâche. Glissez pour tourner, molette pour zoomer. <span style="opacity:.5">· v12</span></div>
+<div class="hint" id="hint">Cliquez sur un employé pour lui donner une tâche. Glissez pour tourner, molette pour zoomer. <span style="opacity:.5">· v13</span></div>
 
 <aside id="panel" aria-hidden="true">
   <div class="p-head">
@@ -711,12 +711,13 @@ function renderPagesByDay(pb) {
 /* Salma (stock, luna): per product x colour x size, worst first. */
 function renderStock(t, d, quiet) {
   const c = d.counts || {};
-  const urgent = d.items.filter(r => r.status !== 'vert');
+  const urgent = d.items.filter(r => r.status !== 'vert' && r.important !== false);
+  const minor = d.items.filter(r => r.status !== 'vert' && r.important === false);
   const lbl = { rupture: 'Rupture', rouge: 'Urgent', orange: 'Bientôt', vert: 'OK' };
   const row = r => `<div class="stk">
       <span class="tag2 ${r.status}">${lbl[r.status]}</span>
       <span class="nm">${esc(r.product)} · ${esc(r.colour)} · ${esc(r.size)}</span>
-      <b>${r.days_left == null ? '—' : Math.round(r.days_left) + ' j'}</b>
+      <b>${r.status === 'rupture' ? '0 j' : r.days_left == null ? '—' : Math.round(r.days_left) + ' j'}</b>
       <span class="mt">${r.on_shelf} en stock${r.coming_back ? ` (+${r.coming_back} en retour)` : ''} · ${r.waiting_orders_units} en commandes pas encore expédiées
         · vend vraiment ~${r.real_sales_per_day}/jour (payé ${r.paid_rate_pct}%${r.paid_rate_basis === 'global' ? ' moyen' : ''})
         ${r.runs_out_on ? ` · rupture vers le ${esc(r.runs_out_on)}` : ''}${r.reorder_units ? ` · <b>refaire ~${r.reorder_units}</b>` : ''}</span>
@@ -733,6 +734,7 @@ function renderStock(t, d, quiet) {
     ${t.error ? `<div class="note" style="color:var(--amber)">${esc(t.error)}</div>` : ''}
     <div class="section-title">À surveiller (${urgent.length})</div>
     ${urgent.map(row).join('') || '<div class="note">Rien d\'urgent 🎉</div>'}
+    ${minor.length ? `<details class="day"><summary><span>Petites ventes en alerte (${minor.length}) : moins d'environ 1 vente payée par semaine</span></summary>${minor.map(row).join('')}</details>` : ''}
     ${d.units_without_colour_or_size ? `<div class="note">${d.units_without_colour_or_size} pièce(s) commandées sans couleur ou taille : pas comptées.</div>` : ''}
     <div class="note">Réassort ${d.rules.restock_days} j. Rouge = sera en rupture avant qu'un réassort lancé aujourd'hui arrive. Les chiffres sont calculés par le logiciel ; Salma (luna) les explique.</div>`;
 }

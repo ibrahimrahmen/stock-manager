@@ -280,6 +280,8 @@ STOCK_LEAD_DAYS = 14        # time to restock (owner: ~2 weeks)
 STOCK_COVER_DAYS = 14       # a reorder should also cover 2 weeks after it arrives
 STOCK_RATE_WINDOW = 30      # days of finished orders used to measure the paid rate
 STOCK_MIN_FINISHED = 10     # below this, a product uses the overall paid rate
+STOCK_MIN_SPEED = 0.15      # paid units/day; slower sizes are "petites ventes"
+SIZE_LETTERS = {"1": "S", "2": "M", "3": "L", "4": "XL", "5": "XXL", "6": "XXXL"}
 PAID = ("payee", "livree")
 FAILED = ("returned", "returning", "annulee", "pas_serieux", "supprime_navex")
 NOT_SHIPPED_ALIVE = ("non_confirmee", "confirmee", "rappeler_plus_tard", "injoignable")
@@ -390,7 +392,7 @@ def compute_stock(date_from=None, date_to=None, today=None):
         speed = ordered_per_day * rate
         reserved = pending.get(key, 0) * rate
         available = shelf.get(key, 0) - reserved
-        days_left = (available / speed) if speed > 0 else None
+        days_left = (max(0.0, available) / speed) if speed > 0 else None
         if available <= 0:
             status = "rupture"
         elif days_left is not None and days_left < STOCK_LEAD_DAYS:
@@ -403,8 +405,10 @@ def compute_stock(date_from=None, date_to=None, today=None):
         reorder = max(0, math.ceil(need)) if status != "vert" else 0
         items.append({
             "product": root.name, "code": root.code,
-            "colour": variant.color_label or variant.color_name, "size": key[2],
+            "colour": variant.color_label or variant.color_name,
+            "size": SIZE_LETTERS.get(key[2], key[2]),
             "status": status,
+            "important": speed >= STOCK_MIN_SPEED,
             "on_shelf": shelf.get(key, 0), "coming_back": coming_back.get(key, 0),
             "waiting_orders_units": pending.get(key, 0),
             "reserved_expected": round(reserved, 1),
@@ -418,8 +422,10 @@ def compute_stock(date_from=None, date_to=None, today=None):
             "reorder_units": reorder,
         })
     order_rank = {"rupture": 0, "rouge": 1, "orange": 2, "vert": 3}
-    items.sort(key=lambda r: (order_rank[r["status"]],
-                              r["days_left"] if r["days_left"] is not None else 1e9))
+    # Worst status first; inside a status the BIG sellers first (a size that
+    # sold once in 2 weeks matters less than one selling 2 a day).
+    items.sort(key=lambda r: (not r["important"], order_rank[r["status"]],
+                              -r["real_sales_per_day"]))
     counts = {k: sum(1 for r in items if r["status"] == k) for k in order_rank}
     return {
         "today": today.isoformat(),
@@ -440,7 +446,10 @@ def models_Q_family(root_ids):
 
 
 def _stock_prompt(task, data):
-    urgent = [r for r in data["items"] if r["status"] != "vert"]
+    urgent = [{k: r[k] for k in ("product", "colour", "size", "status", "available",
+                                  "real_sales_per_day", "days_left", "reorder_units")}
+              for r in data["items"] if r["status"] != "vert" and r["important"]][:25]
+    minor = sum(1 for r in data["items"] if r["status"] != "vert" and not r["important"])
     parts = [
         "Voici l'état du stock calculé par le logiciel, par produit x couleur x taille, "
         "pour ce qui se vend en ce moment. Ce sont les seuls chiffres que tu peux citer.",
@@ -451,15 +460,21 @@ def _stock_prompt(task, data):
         "à produire/commander pour couvrir le délai de réassort (2 semaines) + 2 semaines.",
         "status : rupture = plus rien de disponible ; rouge = sera en rupture AVANT qu'un "
         "réassort lancé aujourd'hui arrive (urgent) ; orange = à lancer cette semaine ; vert = ok.",
-        "CHIFFRES (JSON) :",
-        json.dumps({**data, "items": urgent[:60],
-                    "green_items_count": data["counts"].get("vert", 0)}, ensure_ascii=False),
+        "CHIFFRES (JSON) — seulement les articles qui se vendent vraiment, déjà triés "
+        "du plus vendu au moins vendu :",
+        json.dumps({"today": data["today"], "overall_paid_rate_pct": data["overall_paid_rate_pct"],
+                    "items": urgent, "petites_ventes_en_alerte": minor,
+                    "articles_ok": data["counts"].get("vert", 0)}, ensure_ascii=False),
     ]
     parts += _common_prompt_tail(task)
-    parts.append("Écris un message court (max ~150 mots), comme un message WhatsApp au patron : "
-                 "d'abord les ruptures et les rouges (produit, couleur, taille, jours restants, "
-                 "combien en refaire), puis les oranges en une ligne, puis « le reste est ok ». "
-                 "Regroupe les tailles d'un même produit/couleur sur une ligne.")
+    parts.append(
+        "Écris un message court comme un WhatsApp au patron, 8 lignes maximum : "
+        "une ligne par produit + couleur, avec ses tailles regroupées. Exemple de forme : "
+        "« Veste Ferrari noire : M et XXL déjà en rupture, XL reste 2 jours. Refaire ~50 M, ~22 XXL. » "
+        "Utilise le NOM COMPLET du produit (jamais un code), les tailles en lettres (S, M, L, XL), "
+        "jamais de chiffres négatifs (dis « déjà en rupture »), arrondis les jours. Commence par "
+        "les plus vendus. Termine par une ligne : combien de petites ventes en alerte et "
+        "« le reste est ok ».")
     return "\n\n".join(parts)
 
 

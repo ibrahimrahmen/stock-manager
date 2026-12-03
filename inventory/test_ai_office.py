@@ -484,7 +484,7 @@ class StockAgentTests(TestCase):
         self.order(self.grey, "M", "en_cours", 2)
 
         d = ai_office.compute_stock(today=self.today)
-        rows = {(r["colour"], r["size"]): r for r in d["items"]}
+        rows = {(r["colour"], r["size"]): r for r in d["items"]}  # sizes as letters
         bl = rows[("Noir", "L")]
         self.assertEqual(bl["paid_rate_pct"], 60)
         self.assertEqual(bl["paid_rate_basis"], "produit")
@@ -495,6 +495,8 @@ class StockAgentTests(TestCase):
         # last 7 days: 12 ordered -> 12/7/day x 60 % ~ 1.03/day -> ~2.9 days left
         self.assertAlmostEqual(bl["real_sales_per_day"], 1.03, places=2)
         self.assertEqual(bl["status"], "rouge")
+        self.assertEqual(bl["size"], "L")
+        self.assertTrue(bl["important"])
         self.assertGreater(bl["reorder_units"], 20)
         self.assertEqual(rows[("Gris", "M")]["status"], "vert")
         self.assertEqual(d["items"][0]["colour"], "Noir")       # worst first
