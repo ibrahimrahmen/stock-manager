@@ -620,17 +620,41 @@ def _order_is_complete(conv):
 _FR_DAYS = ["lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche"]
 
 
+def _is_meta_system_user_text(text):
+    """True for a Meta-injected BANNER that lands on the thread as a 'user'
+    message but is NOT the customer's own words — the comment-to-DM / story
+    notices Facebook adds ('Facebook a créé cette discussion, car X a commenté
+    votre publication… Voir le comment'). It is heavily French, so counting it
+    as the customer's text made _customer_lang answer « Prix svp » in FRENCH
+    instead of Tunisian. Excluded from language + intent reading (still shown on
+    the wall for staff context). Matched FR + EN, accent-tolerant."""
+    low = (text or "").lower()
+    if not low.strip():
+        return False
+    return any(s in low for s in (
+        "cree cette discussion", "créé cette discussion",
+        "a créé cette conversation", "a cree cette conversation",
+        "commenté votre publication", "commente votre publication",
+        "commented on your", "started this chat", "created this chat",
+        "created this conversation", "ne verra pas ceci tant que",
+        "won't see this until", "wont see this until",
+        "avant que cette discussion ne disparaisse",
+        "voir le comment", "voir le commentaire", "view comment"))
+
+
 def _customer_lang(conv):
     """The language to answer this customer in, from their own messages:
       - 'fr' : clearly French (so a francophone isn't given arabizi)
       - 'ar' : mostly ARABIC SCRIPT (so someone who doesn't read arabizi gets
                proper Arabic)
       - 'tn' : Tunisian arabizi (Latin script) — the default
-    Reads the whole thread."""
+    Reads the whole thread, but SKIPS Meta's own comment/story banners (they are
+    French and would wrongly flip the reply language)."""
     import re as _re
     low = " ".join((m.get("text") or "")
                    for m in (getattr(conv, "messages", None) or [])
-                   if m.get("from") == "user").lower()
+                   if m.get("from") == "user"
+                   and not _is_meta_system_user_text(m.get("text") or "")).lower()
     if not low.strip():
         return "tn"
     if "français" in low or "francais" in low:   # explicit request wins
@@ -782,6 +806,10 @@ def _customer_burst_text(conv):
     for m in reversed(_src):
         frm = m.get("from", "")
         if frm == "user":
+            # Meta's comment/story banner isn't the customer's words -> skip it
+            # (don't let it start/extend the burst or flip intent to French).
+            if _is_meta_system_user_text(m.get("text") or ""):
+                continue
             seen_user = True
             if [u for u in (m.get("images") or []) if u and u != "local"]:
                 had_photo = True
