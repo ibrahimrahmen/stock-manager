@@ -302,9 +302,13 @@ select{background:var(--surface2);color:var(--text);border:0.5px solid var(--bor
 
   <!-- ===== LIER LES CAMPAGNES — offre + page (secours d'attribution) ===== -->
   {% if link_rows %}
-  <div class="section-title">🔗 Lier les campagnes à une offre + page</div>
+  <div class="section-title" style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
+    <span>🔗 Lier les campagnes à une offre + page</span>
+    <button class="btn" style="background:var(--green);" onclick="autolinkByName(this)">🤖 Auto-lier par nom</button>
+  </div>
   <div class="muted" style="margin-bottom:12px;">
     Chaque campagne (hors Barats.tn) peut être liée à une ou plusieurs paires <b>offre + page</b> — utilisez « + Offre » pour en ajouter, car une même offre peut tourner sur plusieurs pages.
+    <b>« 🤖 Auto-lier par nom »</b> lit l'offre dans le nom de campagne (« Page | <i>Offre</i> ») et lie automatiquement celles qu'il reconnaît avec certitude ; les autres restent à lier à la main.
     Ce lien sert <b>uniquement de secours</b> : si une commande n'a aucune pub captée (elle irait dans « Organique »), elle est créditée à la campagne liée à son offre <b>sur sa page</b>. Les commandes déjà captées ne sont jamais touchées.
   </div>
   {% for r in link_rows %}
@@ -360,6 +364,34 @@ function rmPair(btn) {
   const row = btn.closest('.pair');
   if (wrap.querySelectorAll('.pair').length > 1) row.remove();
   else { row.querySelectorAll('select').forEach(s => s.value = 'none'); }
+}
+
+// Batch: read the offer from each campaign name ("Page | Offre") and auto-link
+// the confident matches. Shows a summary of what it linked vs left to do.
+async function autolinkByName(btn) {
+  const old = btn.textContent;
+  btn.disabled = true; btn.textContent = '⏳ Analyse…';
+  try {
+    const res = await fetch('/api/ads/autolink-by-name/', {
+      method: 'POST', headers: {'X-CSRFToken': csrf()},
+    });
+    const d = await res.json();
+    if (d.status === 'ok') {
+      let msg = '✅ ' + d.linked_count + ' campagne(s) liée(s) automatiquement.\n'
+              + '❓ ' + d.ambiguous_count + ' à lier à la main';
+      if (d.no_name) msg += '\nℹ️ ' + d.no_name + ' sans « | Offre » dans le nom';
+      if (d.ambiguous_count) {
+        msg += '\n\nÀ lier à la main :\n' + d.ambiguous.slice(0, 15)
+          .map(a => '• ' + a.campaign + (a.guess ? '  → ? ' + a.guess : '')).join('\n');
+      }
+      alert(msg);
+      location.reload();
+    } else {
+      alert(d.message || 'Erreur.'); btn.disabled = false; btn.textContent = old;
+    }
+  } catch (e) {
+    alert('Erreur réseau.'); btn.disabled = false; btn.textContent = old;
+  }
 }
 
 async function setAttr(adId, attribution) {

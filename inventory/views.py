@@ -110,15 +110,28 @@ WEBSITE_DOMAIN_TO_SALESPAGE_NAME = {
 }
 
 
-def _campaign_box(campaign_name):
-    """The owner names campaigns "<Page> | <Offre>" (e.g.
-    "Next Gen | Gillet capuche nk Sherpa"). The part BEFORE the first '|' is the
-    page/box the campaign belongs to. Returns that prefix, or the whole name if
-    there is no '|', or "—" when empty."""
+def _campaign_box(campaign_name, known_pages=None):
+    """Box = the page/brand a campaign belongs to. The owner names campaigns
+    "<Page> | <Offre>" (e.g. "Next Gen | Gillet capuche nk Sherpa"), so the part
+    BEFORE the first '|' (or the whole name) is the brand — but it often carries
+    noise ("Barats.tn First Ad copie"). So:
+      1. normalise case + spacing, THEN
+      2. if it starts with a KNOWN page name, collapse to that page's canonical
+         spelling (so "Barats.tn", "Barats.tn First Ad copie" → one Barats.tn box);
+      3. else fall back to the normalised prefix, first-letter-capitalised, so
+         "Handsome Collection" and "Handsome collection" land in ONE box.
+    `known_pages` is an iterable of (canonical_name, lowercased_name), ideally
+    sorted longest-first so the most specific page wins."""
+    import re as _re
     s = (campaign_name or "").strip()
-    if "|" in s:
-        return s.split("|", 1)[0].strip() or "—"
-    return s or "—"
+    prefix = (s.split("|", 1)[0] if "|" in s else s).strip()
+    norm = _re.sub(r"\s+", " ", prefix).strip().lower()
+    if not norm:
+        return "—"
+    for canon, lname in (known_pages or []):
+        if lname and (norm == lname or norm.startswith(lname + " ")):
+            return canon
+    return " ".join((w[:1].upper() + w[1:]) for w in norm.split())
 
 
 def _campaign_offer_name(campaign_name):
@@ -889,6 +902,59 @@ def _match_offer_by_text(text, offers_data):
         return None, False
     conf = ("pasur" not in out and "pas sur" not in out and "pas sûr" not in out)
     return offers[idx - 1].get("name"), conf
+
+
+def _norm_match_tokens(s):
+    """Lowercase, strip accents/punctuation, split into comparison tokens.
+    Drops articles that don't help tell two products apart."""
+    import unicodedata as _ud, re as _re
+    s = _ud.normalize("NFKD", (s or "").lower())
+    s = "".join(c for c in s if not _ud.combining(c))
+    s = _re.sub(r"[^a-z0-9]+", " ", s)
+    _STOP = {"de", "le", "la", "les", "du", "des", "pour", "et", "the", "a", "l"}
+    return [t for t in s.split() if len(t) >= 2 and t not in _STOP]
+
+
+def _fuzzy_offer_match(text, offers):
+    """Match a campaign's offer-name (the part after '|') to a catalogue Offer by
+    WORD OVERLAP — free, no AI. `offers` is an iterable of Offer objects. Returns
+    (offer_or_None, score_0_1, confident_bool). Confident means a clear single
+    best match (so we never auto-link a wrong offer)."""
+    q = set(_norm_match_tokens(text))
+    if not q:
+        return None, 0.0, False
+    scored = []
+    for o in offers:
+        oset = set(_norm_match_tokens(o.name))
+        if not oset:
+            continue
+        matched = 0
+        for ot in oset:
+            for qt in q:
+                # equal, or one is a prefix of the other (bombers/bomber,
+                # velour/velours) for tokens long enough to be meaningful.
+                if ot == qt or (len(ot) >= 4 and len(qt) >= 4
+                                and (ot.startswith(qt) or qt.startswith(ot))):
+                    matched += 1
+                    break
+        if matched:
+            scored.append((matched / len(oset), matched, o))
+    if not scored:
+        return None, 0.0, False
+    scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    best_score, best_matched, best = scored[0]
+    second = scored[1][0] if len(scored) > 1 else 0.0
+    confident = (best_score >= 0.6 and best_matched >= 2
+                 and (best_score - second) >= 0.2)
+    # A whole-name substring match is a strong signal on its own — but only for
+    # multi-word offer names, so a single generic word ("Veste") can't swallow
+    # every campaign that happens to contain it.
+    best_toks = _norm_match_tokens(best.name)
+    nq = " ".join(sorted(q))
+    nb = " ".join(sorted(best_toks))
+    if nb and len(best_toks) >= 2 and (nb in nq or nq in nb):
+        confident = True
+    return best, best_score, confident
 
 
 def _recent_customer_photos(conv, limit=4):
@@ -19681,9 +19747,15 @@ def ads_offers_dashboard(request):
     # box "Next Gen"). Campaigns are grouped by that prefix, NOT by the captured
     # page, so a campaign lands in its intended box even if its orders came in
     # through a different FB page. Box totals = sum of its campaigns. ---
+    # Known page names (canonical, lowercased), longest first so the most
+    # specific page wins when one name is a prefix of another (Arrow < Arrow.tn).
+    _known_pages = sorted(
+        (((p.name or "").strip(), (p.name or "").strip().lower()) for p in pages),
+        key=lambda t: len(t[1]), reverse=True,
+    )
     _pbd = {}
     for r in camp_rows:
-        box = _campaign_box(r["ad"].campaign_name)
+        box = _campaign_box(r["ad"].campaign_name, _known_pages)
         blk = _pbd.get(box)
         if blk is None:
             blk = _pbd[box] = {
@@ -19847,6 +19919,57 @@ def api_ad_link_offer(request, pk):
     return JsonResponse({
         "status": "ok", "ad_id": ad.id, "attribution": ad.attribution,
         "pairs": [{"offer_id": o, "page_id": p} for o, p in cleaned],
+    })
+
+
+@csrf_exempt
+@require_POST
+@login_required(login_url="/login/")
+def api_ads_autolink(request):
+    """Auto-link campaigns to offers by their NAME. The owner names campaigns
+    "<Page> | <Offre>"; we take the offer part and word-match it to the
+    catalogue (free, no AI). Only CONFIDENT single matches are linked, with the
+    page set to the ad's auto-detected page when known; everything uncertain is
+    left for manual linking and reported so the owner can finish it by hand.
+    Never overwrites an existing link (manual or earlier auto)."""
+    if not _orders_role_check(request):
+        return JsonResponse({"status": "error", "message": "Accès refusé."}, status=403)
+    from .models import Ad, Offer, AdOfferLink
+    offers = list(Offer.objects.filter(is_active=True))
+    linked, ambiguous, no_name = [], [], 0
+    ads = (Ad.objects.filter(archived=False)
+           .exclude(attribution=Ad.ATTR_BARATS)
+           .prefetch_related("links")
+           .select_related("auto_sales_page"))
+    for ad in ads:
+        if ad.links.all():
+            continue  # keep existing links (manual or previously auto)
+        oname = _campaign_offer_name(ad.campaign_name)
+        if not oname:
+            no_name += 1
+            continue
+        offer, score, confident = _fuzzy_offer_match(oname, offers)
+        if offer and confident:
+            page = ad.auto_sales_page
+            AdOfferLink.objects.get_or_create(ad=ad, offer=offer, sales_page=page)
+            if ad.attribution != Ad.ATTR_OFFER or ad.offer_id != offer.id:
+                ad.attribution = Ad.ATTR_OFFER
+                ad.offer_id = offer.id  # keep legacy FK in sync
+                ad.save(update_fields=["attribution", "offer", "updated_at"])
+            linked.append({
+                "campaign": ad.campaign_name, "offer": offer.name,
+                "page": page.name if page else None, "score": round(score, 2),
+            })
+        else:
+            ambiguous.append({
+                "campaign": ad.campaign_name, "parsed": oname,
+                "guess": offer.name if offer else None, "score": round(score, 2),
+            })
+    ambiguous.sort(key=lambda a: a["score"], reverse=True)
+    return JsonResponse({
+        "status": "ok",
+        "linked_count": len(linked), "ambiguous_count": len(ambiguous),
+        "no_name": no_name, "linked": linked, "ambiguous": ambiguous,
     })
 
 
