@@ -1305,7 +1305,11 @@ def create_live_session(employee, sdp, errbox=None):
     # Tunisian example turns anchor the dialect; if this API version refuses
     # the `input` format, the call still starts without them.
     try:
-        out = post({**session, "input": TUNISIAN_EXAMPLE_TURNS})
+        # GPT-Live wants each message's content as a list of typed parts.
+        turns = [{"role": t["role"], "content": [{
+                    "type": "input_text" if t["role"] == "user" else "output_text",
+                    "text": t["content"]}]} for t in TUNISIAN_EXAMPLE_TURNS]
+        out = post({**session, "input": turns})
     except ValueError as first:
         if errbox is not None:
             errbox.append("sans exemples: " + str(first)[:200])

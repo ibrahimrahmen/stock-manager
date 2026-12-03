@@ -634,7 +634,10 @@ class LiveCallTests(TestCase):
         self.assertTrue(r.json()["dialect_examples"])
         self.assertIn("شنوة", sent["body"]["session"]["instructions"])        # Tunisian words
         self.assertIn("الحين", sent["body"]["session"]["instructions"])       # khaliji banned
-        self.assertEqual(sent["body"]["session"]["input"][0]["role"], "user")
+        first = sent["body"]["session"]["input"][0]
+        self.assertEqual(first["role"], "user")
+        self.assertEqual(first["content"][0]["type"], "input_text")
+        self.assertEqual(sent["body"]["session"]["input"][1]["content"][0]["type"], "output_text")
         self.assertEqual(sent["url"], "https://api.openai.com/v1/live/sessions")
         self.assertEqual(sent["auth"], "Bearer sk-test")          # key only server-side
         s = sent["body"]["session"]
