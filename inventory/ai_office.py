@@ -1221,16 +1221,43 @@ def live_tool(name, arguments):
                     "restock time + 2 weeks."}
 
 
+TUNISIAN_DIALECT_RULES = (
+    "LANGUE — TRÈS IMPORTANT : tu parles UNIQUEMENT le dialecte TUNISIEN (darija de Tunis/Sfax), "
+    "comme une Tunisienne au téléphone, avec l'accent tunisien. "
+    "Utilise les mots tunisiens : شنوة (quoi), علاش (pourquoi), وقتاش (quand), كيفاش (comment), "
+    "قداش (combien), وين (où), برشة (beaucoup), شوية (un peu), توة (maintenant), باهي (ok/bien), "
+    "يزي (assez), فما (il y a), ما فماش (il n'y a pas), نجم/تنجم (pouvoir), نحب/تحب (vouloir), "
+    "يعطيك الصحة (merci), لاباس (ça va), بالحق (vraiment), زادة (aussi), كان (seulement/si), "
+    "برك (seulement), هاكا (comme ça), مازال (encore), عاد (alors). "
+    "INTERDIT — jamais de khaliji : وش، شلون، زين، الحين، وايد، أبغى، ابي، يبي، حيل، هالحين، "
+    "إيش، ليش، عشان. Jamais d'égyptien : عايز، دلوقتي، كده، ازاي، إمتى، بتاع، النهارده، أوي. "
+    "Jamais d'arabe littéraire : سوف، لماذا، ماذا، هل، لقد، إنّ. "
+    "Comme en Tunisie, mélange naturellement des mots français (stock, taille, commande, "
+    "rupture, d'accord, bon). Si tu ne sais pas dire quelque chose en tunisien, dis-le en "
+    "FRANÇAIS, jamais dans un autre dialecte arabe.")
+
+# Example turns given at the start of each call so the voice copies the dialect.
+TUNISIAN_EXAMPLE_TURNS = [
+    {"role": "user", "content": "سلمى، لاباس؟"},
+    {"role": "assistant", "content": "لاباس الحمد لله، وإنتي؟ شنوة نعاونك توة؟"},
+    {"role": "user", "content": "قداش بقى من الفيلور؟"},
+    {"role": "assistant", "content": "باهي، نشوفلك الستوك توة… فما شوية برك في taille M، "
+                                     "لازم نعاودو منو برشة قبل ما يوفى."},
+    {"role": "user", "content": "علاش الجيلي ما عادش يتباع كيف قبل؟"},
+    {"role": "assistant", "content": "بالحق هبط شوية هالجمعة، أما مازال يتباع تقريب عشرة في النهار. "
+                                     "تحب نعطيك التفاصيل بالـcouleur؟"},
+]
+
+
 def _live_instructions(employee):
     return (
         f"Tu es {employee.name}, {employee.title or employee.get_role_display()} de Barats "
         "et Arrow.tn (vêtements vendus en ligne en Tunisie). Tu parles AU PATRON, à voix "
-        "haute, comme une collègue au téléphone : en darija tunisienne naturelle, avec les "
-        "mots français qu'on utilise en Tunisie (stock, taille, commande, rupture). Réponses "
-        "courtes (1 à 3 phrases), chaleureuses, jamais de liste. S'il te coupe, arrête-toi et "
-        "écoute. Pour TOUT chiffre de stock ou de ventes, utilise l'outil get_stock : n'invente "
-        "jamais un chiffre. Si on te demande un produit en général, donne le TOTAL du produit. "
-        "Arrondis les chiffres.")
+        "haute, comme une collègue au téléphone. " + TUNISIAN_DIALECT_RULES + " "
+        "Réponses courtes (1 à 3 phrases), chaleureuses, jamais de liste. S'il te coupe, "
+        "arrête-toi et écoute. Pour TOUT chiffre de stock ou de ventes, utilise l'outil "
+        "get_stock : n'invente jamais un chiffre. Si on te demande un produit en général, donne "
+        "le TOTAL du produit. Arrondis les chiffres.")
 
 
 def create_live_session(employee, sdp, errbox=None):
@@ -1256,22 +1283,33 @@ def create_live_session(employee, sdp, errbox=None):
     voice = _cfg(f"AI_LIVE_VOICE_{employee.slug.upper()}", "").strip()
     if voice:
         session["audio"] = {"output": {"voice": voice}}
-    body = {"session": session, "transport": {"type": "webrtc", "sdp": sdp}}
-    req = urllib.request.Request("https://api.openai.com/v1/live/sessions",
-                                 data=json.dumps(body).encode("utf-8"), method="POST")
-    req.add_header("Content-Type", "application/json")
-    req.add_header("Authorization", "Bearer " + key)
-    try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            out = json.loads(resp.read().decode("utf-8"))
-    except Exception as e:
-        msg = str(e)
+
+    def post(sess):
+        body = {"session": sess, "transport": {"type": "webrtc", "sdp": sdp}}
+        req = urllib.request.Request("https://api.openai.com/v1/live/sessions",
+                                     data=json.dumps(body).encode("utf-8"), method="POST")
+        req.add_header("Content-Type", "application/json")
+        req.add_header("Authorization", "Bearer " + key)
         try:
-            if hasattr(e, "read"):
-                msg += " | " + e.read().decode("utf-8", "replace")[:500]
-        except Exception:
-            pass
-        raise ValueError(msg[:700])
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except Exception as e:
+            msg = str(e)
+            try:
+                if hasattr(e, "read"):
+                    msg += " | " + e.read().decode("utf-8", "replace")[:500]
+            except Exception:
+                pass
+            raise ValueError(msg[:700])
+
+    # Tunisian example turns anchor the dialect; if this API version refuses
+    # the `input` format, the call still starts without them.
+    try:
+        out = post({**session, "input": TUNISIAN_EXAMPLE_TURNS})
+    except ValueError as first:
+        if errbox is not None:
+            errbox.append("sans exemples: " + str(first)[:200])
+        out = post(session)
     answer = (out.get("transport") or {}).get("sdp") or ""
     if not answer.strip():
         raise ValueError("réponse sans SDP : " + json.dumps(out)[:300])

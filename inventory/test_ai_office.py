@@ -629,8 +629,12 @@ class LiveCallTests(TestCase):
             r = self.client.post("/ai-office/api/employees/stock/live/",
                                  json.dumps({"sdp": "v=0 offer"}), content_type="application/json")
         self.assertEqual(r.status_code, 200)
-        self.assertEqual(r.json(), {"sdp": "v=0 answer" + chr(13) + chr(10),   # final CRLF kept
-                                    "session_id": "sess_1"})
+        self.assertEqual(r.json()["sdp"], "v=0 answer" + chr(13) + chr(10))   # final CRLF kept
+        self.assertEqual(r.json()["session_id"], "sess_1")
+        self.assertTrue(r.json()["dialect_examples"])
+        self.assertIn("شنوة", sent["body"]["session"]["instructions"])        # Tunisian words
+        self.assertIn("الحين", sent["body"]["session"]["instructions"])       # khaliji banned
+        self.assertEqual(sent["body"]["session"]["input"][0]["role"], "user")
         self.assertEqual(sent["url"], "https://api.openai.com/v1/live/sessions")
         self.assertEqual(sent["auth"], "Bearer sk-test")          # key only server-side
         s = sent["body"]["session"]
@@ -668,3 +672,30 @@ class LiveCallTests(TestCase):
         self.client.logout()
         self.assertEqual(self.client.post("/ai-office/api/employees/stock/live-tool/", "{}",
                                           content_type="application/json").status_code, 302)
+
+
+class LiveDialectFallbackTests(TestCase):
+    def test_retries_without_examples_if_refused(self):
+        bodies = []
+
+        class _Resp:
+            def __enter__(s): return s
+            def __exit__(s, *a): return False
+            def read(s): return json.dumps({"session": {"id": "s2"}, "transport": {"sdp": "v=0 a"}}).encode()
+
+        def fake(req, timeout=None):
+            body = json.loads(req.data.decode("utf-8"))
+            bodies.append(body)
+            if "input" in body["session"]:
+                raise ValueError("400 unknown field input")
+            return _Resp()
+
+        from . import views
+        emp = AIEmployee.objects.get(slug="stock")
+        notes = []
+        with patch.object(views, "_cfg", side_effect=lambda k, d="": "sk" if k == "OPENAI_API_KEY" else d),                 patch("urllib.request.urlopen", fake):
+            answer, sid = ai_office.create_live_session(emp, "v=0 offer", errbox=notes)
+        self.assertEqual(sid, "s2")
+        self.assertEqual(len(bodies), 2)
+        self.assertNotIn("input", bodies[1]["session"])
+        self.assertTrue(notes)

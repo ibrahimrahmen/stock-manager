@@ -230,11 +230,14 @@ def api_live_session(request, slug):
     sdp = str(body.get("sdp") or "")
     if not sdp.startswith("v="):
         return JsonResponse({"error": "SDP manquant"}, status=400)
+    notes = []
     try:
-        answer, session_id = ai_office.create_live_session(emp, sdp)
+        answer, session_id = ai_office.create_live_session(emp, sdp, errbox=notes)
     except Exception as exc:
         return JsonResponse({"error": "Appel impossible : " + str(exc)[:600]}, status=502)
-    return JsonResponse({"sdp": answer, "session_id": session_id})
+    # dialect_examples: whether OpenAI accepted the Tunisian example turns.
+    return JsonResponse({"sdp": answer, "session_id": session_id,
+                         "dialect_examples": not notes, "notes": notes[:2]})
 
 
 @_owner_only
