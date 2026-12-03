@@ -2794,10 +2794,28 @@ def _delayed_brain_autoreply(conv_id, page_id, sender_id, platform=""):
                 " ".join((_m.get("text") or "").split())
                 for _m in msgs[:_lu + 1]
                 if _m.get("from") == "page" and (_m.get("text") or "").strip())
+            # OUT-OF-ORDER guard (same as the price worker): Meta delivers its OWN
+            # auto-notes ("X a répondu à votre message de bienvenue", "Bonjour X !
+            # Dites-nous comment…") and late echoes as from="page" AFTER the
+            # customer's question in storage order, though their real ts is EARLIER.
+            # Without this they were counted as "already answered" and the brain
+            # stayed SILENT on a real FAQ/open-before-pay question (owner flagged it
+            # 2026-12-03, Khalil conv 95785). A page msg whose real ts is earlier
+            # than the customer's last message was sent BEFORE it -> not a reply.
+            _clt = (_parse_msg_ts(msgs[_lu].get("ts"))
+                    if 0 <= _lu < len(msgs) else None)
+
+            def _not_ooo(_m):
+                if _clt is None:
+                    return True
+                _pe = _parse_msg_ts(_m.get("ts"))
+                return not (_pe is not None and _pe < _clt - 2)
+
             _answered = any(
                 _m.get("from") == "page" and (_m.get("text") or "").strip()
                 and _thread_msg_flag(_m) != "system"
                 and " ".join((_m.get("text") or "").split()) not in _prior_page
+                and _not_ooo(_m)
                 for _m in msgs[_lu + 1:])
             if _answered:
                 return
@@ -2810,9 +2828,30 @@ def _delayed_brain_autoreply(conv_id, page_id, sender_id, platform=""):
                 _br = _ai_fallback_brain(_c, page=_pg)
             except Exception:
                 _br = {}
-            if not _br or _br.get("needs_human") or _br.get("wants_order"):
+            # DELIBERATE HOLDS stay held — a human must handle these: a complaint/
+            # refund/confused message (needs_human) or an order in progress
+            # (wants_order, owned by the order agent + confirmation worker).
+            if _br and (_br.get("needs_human") or _br.get("wants_order")):
                 return
-            _ans = (_br.get("reply") or "").strip()
+            _ans = ((_br or {}).get("reply") or "").strip()
+            # NEVER GO SILENT ON A ROUTED FAQ: luna runs on a 10s background worker
+            # with a 25s timeout and NO retry — one luna hiccup used to mean the
+            # customer got NOTHING until a human noticed (owner: "again no auto
+            # send", Khalil conv 95785: luna returns a clean answer now, so it was a
+            # transient timeout at send time). So when the brain errored / timed out
+            # / came back empty, FALL BACK to the reliable canned FAQ answer. (This
+            # fires ONLY on a known FAQ — _faq_answer returns "" otherwise, so a
+            # non-FAQ message still stays silent for a human, as before.)
+            if not _ans:
+                try:
+                    _ct = ""
+                    for _m in reversed(msgs):
+                        if _m.get("from") == "user" and (_m.get("text") or "").strip():
+                            _ct = _m["text"]
+                            break
+                    _ans = (_faq_answer(_ct, None) or "").strip()
+                except Exception:
+                    _ans = ""
             if not _ans:
                 return
             # SAFETY NET: the brain must NEVER collect order details (that's the
@@ -10837,13 +10876,24 @@ def _classify_intent_ai(conv):
         "« nkammel el commande », « نكمّل الكومند », « نشري / nchri » = order. "
         "ATTENTION: « n3addi » SEUL après un prix veut dire « je veux commander » "
         "(order), SAUF si la vraie question est QUAND ça arrive (alors delivery).\n"
-        "exchange = DEMANDE explicite d'échange / de retour / de remboursement "
-        "(« n7eb nbaddel », « retour », « je veux échanger », « rodou el flous »).\n"
-        "feedback = le client donne son AVIS sur le produit reçu (positif ET/OU "
-        "négatif : qualité, taille trop grande/petite, couleur) SANS demander "
-        "d'échange/retour. Ex: « qualité top », « raw3a », « 5ayba », « l baydha "
-        "kbira ama l ka7la mizyana ». Un simple commentaire/avis = feedback, PAS "
-        "exchange. Ne propose un échange QUE si le client le DEMANDE vraiment.\n"
+        "exchange = le client veut ÉCHANGER / RETOURNER / se faire REMBOURSER, "
+        "OU — TRÈS IMPORTANT — il SIGNALE UN DÉFAUT / un PROBLÈME sur l'article "
+        "REÇU, MÊME sans dire le mot « échange ». Un défaut doit être résolu, ce "
+        "n'est pas un simple avis. Défauts = couture/col/manche DE TRAVERS ou "
+        "inégal (« el ra9ba chira atwell min chira », « mdewech »), DÉCHIRÉ "
+        "(« m9atta3 », « 9taa »), TACHE (« ta5a », « wسخ »), fermeture/zip CASSÉ "
+        "(« sosta kharba »), MAUVAIS article ou MAUVAISE taille LIVRÉE, taille qui "
+        "ne VA PAS et il en veut une autre, ou une plainte forte du type « fih "
+        "mochkla », « 3ib », « hakka ma39oulch », « khayeb barcha w n7eb "
+        "nbaddlou ». Dans le DOUTE entre un vrai défaut et un simple avis, choisis "
+        "exchange (un humain tranchera) — ne renvoie JAMAIS un défaut en feedback.\n"
+        "feedback = le client donne juste un AVIS / une impression sur le produit "
+        "reçu, SANS défaut à régler et SANS vouloir de remplacement : un éloge "
+        "(« qualité top », « raw3a », « 3jebni »), ou une petite réserve de GOÛT "
+        "du type « 3ejbetni AMA… » (je l'aime bien MAIS une petite remarque), "
+        "« l baydha kbira ama l ka7la mizyana ». C'est un commentaire, pas une "
+        "réclamation. Dès qu'il y a un VRAI défaut OU qu'il veut remplacer "
+        "l'article → c'est exchange, PAS feedback.\n"
         "faq = question fixe: qualité, où êtes-vous, PHOTOS RÉELLES / vraies "
         "photos / voir le produit réel, vérifier/ouvrir le colis avant de payer, "
         "merci. IMPORTANT: si on demande des photos réelles OU de voir l'article "
