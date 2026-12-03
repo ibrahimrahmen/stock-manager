@@ -10383,12 +10383,107 @@ def _feedback_reply_tn(lang="tn"):
             "nchallah n7assnou fih 5ir el marra el jeya 🙏")
 
 
+# --- Size-code translation --------------------------------------------------
+# The stock stores clothes sizes as numeric codes "1".."6". They mean the adult
+# letter sizes below (owner's rule 2026-12-03). We only carry ADULT sizes — no
+# kids sizes — so a request for a young child's size is answered honestly.
+_SIZE_CODE_TO_LETTER = {"1": "S", "2": "M", "3": "L", "4": "XL",
+                        "5": "XXL", "6": "XXXL"}
+_SIZE_LETTER_ORDER = ["XS", "S", "M", "L", "XL", "XXL", "XXXL"]
+
+
+def _norm_size_token(s):
+    """Normalise a stored/asked size to a canonical adult letter (S..XXXL) when
+    it is a clothes size; otherwise return it upper-cased (shoe sizes 40..44,
+    'UNIQUE'...). Folds the catalogue codes 1..6 into S..XXXL and 2XL/3XL."""
+    s = (s or "").strip().upper()
+    s = s.replace("2XL", "XXL").replace("3XL", "XXXL")
+    return _SIZE_CODE_TO_LETTER.get(s, s)
+
+
+def _offer_size_stock(offer):
+    """{canonical_size: units_in_stock} summed across the offer's products
+    (whole SKU family, every colour). Numeric codes 1..6 fold into S..XXXL.
+    Only IN_STOCK + RETURNED units count (same as ProductVariant.stock_by_size).
+    Never raises — returns {} on any error."""
+    out = {}
+    try:
+        for op in offer.products.all():
+            for prod in op.product.family_products():
+                for var in prod.variants.all():
+                    for sz, n in (var.stock_by_size or {}).items():
+                        k = _norm_size_token(sz)
+                        out[k] = out.get(k, 0) + (n or 0)
+    except Exception:
+        pass
+    return out
+
+
+def _fmt_sizes_in_stock(stock):
+    """Ordered list of the sizes that have at least one unit, letters first."""
+    present = [s for s in _SIZE_LETTER_ORDER if stock.get(s, 0) > 0]
+    extra = sorted(s for s, n in stock.items()
+                   if s not in _SIZE_LETTER_ORDER and (n or 0) > 0)
+    return present + extra
+
+
+def _kids_age_in_text(low):
+    """If the customer is asking for a CHILD / an age, return the age in years
+    (int), or 0 when it's clearly a kid but no number is given, or None when it
+    is not a kids question at all. Used to answer honestly that we carry adult
+    sizes only (owner's rule 2026-12-03: kids below S = we don't have it; a
+    15–16 yo might fit our smallest, S)."""
+    import re as _r
+    m = _r.search(r"(\d{1,2})\s*(?:ans?|snin|sna|yo|y/?o|years?|سنة|سنين|عام)\b",
+                  low)
+    kid_word = any(k in low for k in (
+        "enfant", "enfants", "kid", "kids", "petit", "garcon", "garçon",
+        "fillette", "طفل", "صغير", "ولد", "بنت", "bébé", "bebe", "baby",
+        "sghir", "tfol", "wlid"))
+    if m:
+        try:
+            return int(m.group(1))
+        except Exception:
+            return 0 if kid_word else None
+    return 0 if kid_word else None
+
+
+def _kids_reply(age, lang):
+    """Honest one-line answer for a kids/age size question. age: int years
+    (0 = kid, age unknown). 15–16 yo -> our smallest S might fit; younger -> we
+    carry adult sizes only, so we don't have it (+ the S note as an alternative).
+    """
+    if age and age >= 15:
+        if lang == "fr":
+            return ("Notre plus petite taille c'est le S 🤍 pour 15–16 ans ça "
+                    "peut aller, mais en dessous on n'a pas plus petit.")
+        if lang == "ar":
+            return ("أصغر قياس عندنا هو S 🤍 يصلح لعمر 15–16 سنة، أما أصغر من "
+                    "هكا مالقيناش.")
+        return ("El taille el asghar 3andna heya S 🤍 ki ykoun el 3omr 15–16 "
+                "snin najem yjih, ama asghar men hakka manajmouch.")
+    if lang == "fr":
+        return ("On a seulement les tailles adultes (S à XXL) 🤍 on n'a pas de "
+                "tailles enfant ; à partir de ~15–16 ans le S peut aller.")
+    if lang == "ar":
+        return ("عندنا كان القياسات متاع الكبار (S حتى XXL) 🤍 قياسات الصغار "
+                "مالناش ؛ من 15–16 سنة تقريباً القياس S ينجم يصلح.")
+    return ("3andna ken les tailles mte3 el kbar (S lel XXL) 🤍 m9asét el "
+            "sghar mamandhomch ; men 15–16 snin ta9riban el S najem yjih.")
+
+
 def _availability_reply(conv, page=None):
-    """Answer an AVAILABILITY / size question from KNOWN facts (not live per-size
-    stock): the sizes the shop carries (clothes S..XXL, sneakers 40..44), or
-    confirm a size the customer says they wear. Returns '' for anything these
-    facts can't answer (a bare "is it available?", a specific colour-stock
-    question) so the caller falls back to the price agent / brain."""
+    """AVAILABILITY / size agent. Answers a size question WITHOUT quoting a price
+    (the old branch sent the price to every size question — the Mamat bug). In
+    order:
+      1) a KIDS / age question -> honest adult-only line (we don't do kids).
+      2) "I wear / I take size X" -> confirm that size (+ free-exchange note).
+      3) a SPECIFIC size, when we confidently resolved which offer -> the REAL
+         per-size stock: confirm it's there, or say it's out and list what's
+         left (honest + alternative, owner's rule 2026-12-03).
+      4) a generic "which sizes?" -> the range we carry (S..XXL / shoes 40..44).
+    Returns '' for anything these facts can't answer so the caller falls back to
+    the price agent / brain. Never raises."""
     import re as _r
     try:
         text, _ph = _customer_burst_text(conv)
@@ -10397,19 +10492,77 @@ def _availability_reply(conv, page=None):
     low = (text or "").lower()
     if not low:
         return ""
+    try:
+        lang = _customer_lang(conv)
+    except Exception:
+        lang = "tn"
     _shoe = any(k in low for k in _SIZE_SHOE_CUES)
-    # "I wear / I take size X" -> confirm that size (+ free-exchange reassurance).
+
+    # 1) KIDS / age question -> we carry adult sizes only. Answer honestly.
+    _age = _kids_age_in_text(low)
+    if _age is not None and _age <= 16 and not _shoe:
+        return _kids_reply(_age, lang)
+
+    # 2) "I wear / I take size X" -> confirm that size (+ free-exchange note).
     _wear = _r.search(
         r"(?:nelbes|nalbes|nilbes|nelbs|porte|wear|je prends|ekhou|n5ou|"
         r"نلبس|ناخو|لابس)\s*(?:du|de|taille|un|le)?\s*"
         r"(xs|s|m|l|xl|xxl|xxxl|2xl|3xl)\b", low)
     if _wear:
-        s = _wear.group(1).upper().replace("2XL", "XXL").replace("3XL", "XXXL")
+        s = _norm_size_token(_wear.group(1))
         return ("Mela ekhou taille %s 🤍 w ken majetech mrigla nbadloulek el "
                 "taille, mafama 7atta mochkol." % s)
+
+    # TRUE size words only. Availability cues ("dispo", "fama"...) must NOT be
+    # here: a bare « c'est disponible ? » with no size has to fall through to ''
+    # so the caller sends the PRICE (the product IS available) — not the size
+    # range. Only an actual SIZE question gets a size answer.
     _size_word = any(k in low for k in (
         "taille", "tailles", "9yes", "9yas", "9is", "mkia", "mkya", "size",
         "pointure", "تاي", "طاي", "قياس", "مقاس", "تايات", "تاية"))
+
+    # 3) a SPECIFIC clothes size asked -> answer from REAL stock, but only when
+    #    we confidently know which offer (else we'd quote the wrong product).
+    _asked = ""
+    m2 = _r.search(r"\b(xxxl|xxl|3xl|2xl|xl|xs)\b", low)
+    if m2:
+        _asked = _norm_size_token(m2.group(1))
+    elif _size_word:
+        # a bare single letter (s/m/l) only counts next to a size cue
+        m1 = _r.search(r"\b(s|m|l)\b", low)
+        if m1:
+            _asked = _norm_size_token(m1.group(1))
+    if _asked and not _shoe:
+        try:
+            offer, confident, _note = _resolve_ad_line_offer(conv, page, [], [])
+        except Exception:
+            offer, confident = None, False
+        if offer is not None and confident:
+            stock = _offer_size_stock(offer)
+            if stock:  # we actually track sizes for this product
+                if stock.get(_asked, 0) > 0:
+                    if lang == "fr":
+                        return ("Oui la taille %s est dispo 🤍 dis-nous la "
+                                "couleur et on complète la commande." % _asked)
+                    if lang == "ar":
+                        return ("إي القياس %s متوفّر 🤍 قوللنا اللون وين نكمّلو "
+                                "الكومند." % _asked)
+                    return ("Ey taille %s mawjouda 🤍 9ollna el couleur eli "
+                            "t7eb w nkamlou el commande." % _asked)
+                left = _fmt_sizes_in_stock(stock)
+                if left:
+                    lst = ", ".join(left)
+                    if lang == "fr":
+                        return ("La taille %s est épuisée 🤍 il nous reste : %s "
+                                "— dis-nous laquelle te va." % (_asked, lst))
+                    if lang == "ar":
+                        return ("القياس %s خلص 🤍 باقي عندنا : %s — قوللنا "
+                                "أنهو يصلحلك." % (_asked, lst))
+                    return ("Taille %s khelset 🤍 b9a 3andna : %s — 9ollna "
+                            "anhou yjik w nkamlou." % (_asked, lst))
+        # not confident / no size data -> fall through to the generic range.
+
+    # 4) a generic "which sizes?" -> the range we carry.
     if _size_word:
         if _shoe:
             return ("El pointures mte3na men 40 lel 44 🤍 9ollna pointure mte3ek "
@@ -12462,6 +12615,20 @@ def api_debug_conv(request):
         data["exchange_agent"] = _exchange_agent(c)
     except Exception as _xe:
         data["exchange_agent"] = {"error": str(_xe)[:200]}
+    try:
+        from .models import SalesPage as _SP
+        _pg = None
+        try:
+            _spn = MESSENGER_PAGE_TO_SALESPAGE.get(
+                str(getattr(c, "page_id", "") or ""), MESSENGER_DEFAULT_SALESPAGE)
+            _pg = (_SP.objects.filter(pk=_spn).first()
+                   if str(_spn).isdigit()
+                   else _SP.objects.filter(name__iexact=str(_spn)).first())
+        except Exception:
+            _pg = None
+        data["availability_agent"] = {"reply": _availability_reply(c, _pg) or ""}
+    except Exception as _ae:
+        data["availability_agent"] = {"error": str(_ae)[:200]}
     try:
         _spx = MESSENGER_PAGE_TO_SALESPAGE.get(
             str(getattr(c, "page_id", "") or ""), MESSENGER_DEFAULT_SALESPAGE)
@@ -27662,21 +27829,35 @@ def api_messenger_webhook(request):
                             else:
                                 _ans = _order_agent_line(conv) or ""
                         elif _dint == "availability":
-                            # AVAILABILITY. « c'est disponible ? » from a product ad
-                            # = the product IS available → auto-send its PRICE (from
-                            # the ad / photo), exactly like a price question. The
-                            # price worker resolves + auto-sends a confident result,
-                            # and ONLY falls back to « envoie une photo » when it
-                            # can't (e.g. a pure "which sizes?" with no product). It
-                            # self-dedupes, so firing it here never double-texts.
-                            _faq_fired = True
-                            if _price_only_on:
-                                _delayed_price_autoreply(
-                                    conv.id, page_id, sender_id, platform)
+                            # AVAILABILITY agent. FIRST answer a real SIZE / kids
+                            # question WITHOUT a price (the old branch sent the
+                            # PRICE to every « quelles tailles ? » — the Mamat
+                            # bug): _availability_reply gives the sizes we carry
+                            # (S..XXL), confirms/denies a specific size from REAL
+                            # stock when the offer is known, and answers a kids/
+                            # age question honestly (we're adult-only). Only a
+                            # bare « c'est disponible ? » with NO size returns ''
+                            # -> then the product IS available, so fall back to
+                            # the PRICE worker exactly like before (it self-
+                            # dedupes, so firing it here never double-texts).
+                            _avail = ""
+                            try:
+                                _avail = _availability_reply(conv, _sp_here) or ""
+                            except Exception:
+                                _avail = ""
+                            if _avail:
+                                # a size/kids answer -> send it (deduped by the
+                                # normal _ans path); do NOT also quote a price.
+                                _ans = _avail
                             else:
-                                _delayed_brain_autoreply(
-                                    conv.id, page_id, sender_id, platform)
-                            _ans = ""
+                                _faq_fired = True
+                                if _price_only_on:
+                                    _delayed_price_autoreply(
+                                        conv.id, page_id, sender_id, platform)
+                                else:
+                                    _delayed_brain_autoreply(
+                                        conv.id, page_id, sender_id, platform)
+                                _ans = ""
                         elif _price_only_on and (
                                 _dint == "price" or _price_q):
                             # PRICE AGENT (Barats only). Trigger on the decider's

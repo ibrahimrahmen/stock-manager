@@ -25,6 +25,11 @@
   .cv{background:var(--card);border:0.5px solid var(--border);border-radius:14px;
     display:flex;flex-direction:column;height:380px;overflow:hidden;}
   .cv.wait{border-color:var(--red);box-shadow:0 0 0 1px var(--red) inset;}
+  /* When the full analysis / AI reply is open, let THIS card grow so nothing is
+     clipped under the 380px cap (the grid handles a taller card); keep the
+     message list capped + scrollable so the card stays tidy. */
+  .cv.exp{height:auto;}
+  .cv.exp .cvm{flex:0 0 auto;max-height:170px;}
   .cvh{padding:9px 12px;border-bottom:0.5px solid var(--border);display:flex;align-items:center;gap:6px;flex-wrap:wrap;}
   .cvh .nm{font-weight:600;font-size:14px;max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
   .dot{width:8px;height:8px;border-radius:50%;background:var(--red);flex:0 0 8px;}
@@ -265,7 +270,7 @@ wall.addEventListener('click', async (e)=>{
   try{
     const r=await fetch('/api/price-agent-on-conv/'+id+'/',{credentials:'include'});
     const j=await r.json();
-    if(j.status==='ok'){ analyzed[id]=j.trace; delete analyzing[id]; btn.outerHTML=analysisHtml(j.trace, id); }
+    if(j.status==='ok'){ analyzed[id]=j.trace; delete analyzing[id]; const _cv=btn.closest('.cv'); btn.outerHTML=analysisHtml(j.trace, id); if(_cv) _cv.classList.add('exp'); }
     else { delete analyzing[id]; btn.textContent='❌ '+(j.message||'erreur'); btn.disabled=false; }
   }catch(err){ delete analyzing[id]; btn.textContent='❌ erreur réseau'; btn.disabled=false; }
 });
@@ -292,7 +297,7 @@ wall.addEventListener('click', async (e)=>{
   try{
     const r=await fetch('/api/ai-fallback-on-conv/'+id+'/',{credentials:'include'});
     const j=await r.json();
-    if(j.status==='ok'){ j.ai._id=id; aiAnswers[id]=j.ai; btn.outerHTML=aiHtml(j.ai); }
+    if(j.status==='ok'){ j.ai._id=id; aiAnswers[id]=j.ai; const _cv=btn.closest('.cv'); btn.outerHTML=aiHtml(j.ai); if(_cv) _cv.classList.add('exp'); }
     else { btn.textContent='❌ '+(j.message||'erreur'); btn.disabled=false; }
   }catch(err){ btn.textContent='❌ erreur réseau'; btn.disabled=false; }
 });
@@ -464,7 +469,8 @@ function card(r){
   const pb=r.platform==='instagram'?'<span class="badge b-ig">IG</span>':'<span class="badge b-ms">Msg</span>';
   const ib=r.intent_label?('<span class="ib i-'+esc(r.intent)+'">'+esc(r.intent_label)+'</span>'):'';
   const d=r.waiting?'<span class="dot"></span>':'';
-  return '<div class="cv'+(r.waiting?' wait':'')+'" data-id="'+r.id+'">'
+  const _exp=(analyzed[r.id]||aiAnswers[r.id])?' exp':'';
+  return '<div class="cv'+(r.waiting?' wait':'')+_exp+'" data-id="'+r.id+'">'
     +'<div class="cvh">'+d+'<span class="nm">'+esc(r.name)+'</span>'+pb+ib+'<span class="mins">'+ago(r.mins_ago)+'</span></div>'
     +(r.ad?('<div class="ad">📣 '+esc(r.ad)+'</div>'):'')
     +'<div class="cvm" data-id="'+r.id+'">'+bubbles(r.msgs)+'</div>'
