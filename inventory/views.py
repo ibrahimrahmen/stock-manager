@@ -27407,7 +27407,21 @@ def api_messenger_webhook(request):
                                     pass
                                 _ans = "🤍"
                         elif _dint == "faq":
+                            # Fixed FAQ answer first (free, instant, exact — open
+                            # parcel, delivery timing, size-swap…). When NO canned
+                            # line fits the question, don't just propose on the
+                            # wall — let LUNA's brain answer and AUTO-SEND it, the
+                            # SAME safe path availability already uses. luna's own
+                            # needs_human flag is the gate: a clear factual answer
+                            # (e.g. « new, not friperie ») goes out on its own,
+                            # while an uncertain or risky one sets needs_human and
+                            # stays on the wall for a human. So we never have to
+                            # hand-add a keyword line for every possible question.
                             _ans = _faq_answer(text, None) or ""
+                            if (not _ans) and _price_only_on:
+                                _faq_fired = True
+                                _delayed_brain_autoreply(
+                                    conv.id, page_id, sender_id, platform)
                         elif _dint == "feedback":
                             # The customer is giving an OPINION on the product (not
                             # asking to exchange) -> thank + graciously acknowledge.
