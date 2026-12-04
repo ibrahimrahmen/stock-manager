@@ -795,6 +795,42 @@ def _order_agent_line(conv):
     return "Bech nkamlou el commande 🤍 ab3athelna %s 🤍" % " w ".join(_labels)
 
 
+def _localize_canned_reply(reply, lang):
+    """Translate the fixed arabizi/Latin bot lines — the price line
+    « X 119 Dt + 7 dt livraison », « Bech t3adi commande ab3athelna taille,
+    adresse w noumrou », « Marhbé » — into the customer's language. A customer
+    who writes in ARABIC SCRIPT can't read arabizi: rayen7050863 asked « قدش صوم »
+    twice, got « 119 Dt + 7 dt livraison » twice, and answered « احكي عربي »
+    (2026-12-04). 'tn' (arabizi) is returned unchanged; text that isn't one of
+    the fixed lines is left as-is."""
+    import re as _re
+    if not reply or lang not in ("ar", "fr"):
+        return reply
+    r = reply
+    _num = r"(\d+(?:[.,]\d+)?)"
+    if lang == "ar":
+        r = _re.sub(_num + r"[ \t]*Dt[ \t]*\+[ \t]*" + _num + r"[ \t]*dt[ \t]+livraison",
+                    r"\1 د، والتوصيل \2 د", r, flags=_re.I)
+        r = _re.sub(r"\+\s*" + _num + r"\s*dt\s+livraison", r"+ التوصيل \1 د",
+                    r, flags=_re.I)
+        r = _re.sub(_num + r"\s*Dt\b", r"\1 د", r, flags=_re.I)
+        r = _re.sub(r"Bech\s+t3adi\s+commande\s+ab3athelna\s+taille,\s*adresse\s+w\s+"
+                    r"noumrou", "باش تعدّي الكوموند ابعثلنا القياس، العنوان ونمرة "
+                    "التليفون", r, flags=_re.I)
+        r = _re.sub(r"^\s*Marhb[ée]\b", "مرحبا بيك", r, flags=_re.I)
+    else:  # fr
+        r = _re.sub(_num + r"[ \t]*Dt[ \t]*\+[ \t]*" + _num + r"[ \t]*dt[ \t]+livraison",
+                    r"\1 DT + \2 DT de livraison", r, flags=_re.I)
+        r = _re.sub(r"\+\s*" + _num + r"\s*dt\s+livraison", r"+ \1 DT de livraison",
+                    r, flags=_re.I)
+        r = _re.sub(_num + r"\s*Dt\b", r"\1 DT", r)
+        r = _re.sub(r"Bech\s+t3adi\s+commande\s+ab3athelna\s+taille,\s*adresse\s+w\s+"
+                    r"noumrou", "Pour commander, envoyez-nous la taille, l'adresse "
+                    "et votre numéro", r, flags=_re.I)
+        r = _re.sub(r"^\s*Marhb[ée]\b", "Avec plaisir", r, flags=_re.I)
+    return r
+
+
 def _warm_reply(conv, reply):
     """Greet back when the CUSTOMER greeted. A « Salm 🥰 » + « Prix » should get
     « Salem 🤍 … 119 Dt … », not a cold bare price. Only prepends a warm greeting
@@ -1040,6 +1076,28 @@ def _multi_product_prices(conv, page, photos):
 
 def _price_agent_trace(conv, page, allow_vision=True, allow_photo_tiers=True,
                        allow_ad_fetch=True, force_price=False):
+    """The price agent (see _price_agent_trace_raw), with its customer-facing
+    reply — and each look-alike option's reply — translated into the customer's
+    language (Arabic script / French) instead of always arabizi."""
+    trace = _price_agent_trace_raw(conv, page, allow_vision=allow_vision,
+                                   allow_photo_tiers=allow_photo_tiers,
+                                   allow_ad_fetch=allow_ad_fetch,
+                                   force_price=force_price)
+    try:
+        lang = _customer_lang(conv)
+        if lang in ("ar", "fr") and isinstance(trace, dict):
+            if trace.get("reply"):
+                trace["reply"] = _localize_canned_reply(trace["reply"], lang)
+            for _o in (trace.get("price_options") or []):
+                if isinstance(_o, dict) and _o.get("reply"):
+                    _o["reply"] = _localize_canned_reply(_o["reply"], lang)
+    except Exception:
+        pass
+    return trace
+
+
+def _price_agent_trace_raw(conv, page, allow_vision=True, allow_photo_tiers=True,
+                           allow_ad_fetch=True, force_price=False):
     """PRICE AGENT (private test). Runs the 3-tier price cascade and returns a
     step-by-step trace. Sends NOTHING. Tier 1 = ad link (free), Tier 2 = photo
     fingerprint (free, local dHash), Tier 3 = photo AI analysis (Vision, paid);
@@ -2956,7 +3014,7 @@ def _delayed_delivery_autoreply(conv_id, page_id, sender_id, platform=""):
     threading.Thread(target=_worker, daemon=True).start()
 
 
-def _delayed_brain_autoreply(conv_id, page_id, sender_id, platform=""):
+def _delayed_brain_autoreply(conv_id, page_id, sender_id, platform="", free=False):
     """Compute the LUNA brain reply AFTER the delay and auto-send it — used for
     AVAILABILITY / size questions, which the owner wants luna to answer naturally
     (it knows our sizes S..XXL / 40..44), not a canned line. Runs in the
@@ -3018,9 +3076,14 @@ def _delayed_brain_autoreply(conv_id, page_id, sender_id, platform=""):
                 return
             _pg = _SP.objects.filter(pk=sp_id).first()
             try:
-                _br = _ai_fallback_brain(_c, page=_pg)
+                _br = _ai_fallback_brain(_c, page=_pg, free=free)
             except Exception:
                 _br = {}
+            # « luna libre »: no answer from luna (error / timeout / empty) means
+            # she's not sure -> leave it on the wall. Don't fall back to a canned
+            # FAQ line for a message that wasn't an FAQ.
+            if free and not ((_br or {}).get("reply") or "").strip():
+                return
             # DELIBERATE HOLDS stay held — a human must handle these: a complaint/
             # refund/confused message (needs_human) or an order in progress
             # (wants_order, owned by the order agent + confirmation worker).
@@ -11650,7 +11713,26 @@ def conversations_live_page(request):
     return resp
 
 
-def _ai_fallback_brain(conv, page=None, model=None):
+_BRAIN_FREE_RULES = (
+    " MODE « LUNA LIBRE » (ce message n'entre dans AUCUNE catégorie connue — "
+    "ni prix, ni livraison, ni FAQ, ni commande, ni échange) : tu réponds "
+    "toi-même UNIQUEMENT si (1) tu as BIEN COMPRIS ce que le client veut, ET (2) tu "
+    "es SÛR de ta réponse. Dans TOUS les autres cas mets needs_human=true — mais "
+    "écris quand même dans reply la réponse que tu proposerais, pour l'équipe : "
+    "message ambigu ou incompréhensible, tu hésites entre deux sens, la réponse "
+    "dépend d'une info que tu n'as PAS (stock d'une couleur ou d'un modèle précis, "
+    "état d'une commande, un produit qu'on ne voit pas dans la conversation), une "
+    "demande personnelle ou délicate, ou un sujet sans rapport avec la boutique. "
+    "Dans le doute → needs_human=true. "
+    "Tu PEUX reprendre un prix ou une info que NOUS avons DÉJÀ écrit plus haut "
+    "dans la conversation (ce n'est pas inventer). Si le client demande de parler "
+    "une autre langue ou dit qu'il n'a pas compris (« احكي عربي », « en français "
+    "svp », « ma fhemtch », « ما فهمتش »), réponds DANS la langue demandée en "
+    "redisant clairement notre dernier message utile (ex: le prix déjà donné)."
+)
+
+
+def _ai_fallback_brain(conv, page=None, model=None, free=False):
     """SMART FALLBACK — the one genuinely 'AI' responder. Meant to run ONLY on
     messages the free keyword decider could not classify (other / exchange /
     product). It reads the recent conversation and returns:
@@ -11767,6 +11849,10 @@ def _ai_fallback_brain(conv, page=None, model=None):
         'que veut le client, 1 ligne en français>", "reply": "<réponse courte '
         'dans la langue du client, ou \"\" si wants_order=true>"}'
     )
+    if free:
+        # « luna libre » (owner 2026-12-04): an uncategorised message — answer
+        # freely, but hand it to the team when not sure / didn't understand.
+        system += _BRAIN_FREE_RULES
     # Give luna the LIVE delivery delay (computed from the clock + the Navex
     # Sunday-skip schedule) as an AUTHORIZED phrase, so it can answer a « wa9tech
     # tousel ? » itself with the RIGHT days instead of dodging — without ever
@@ -11849,8 +11935,10 @@ def api_ai_fallback_on_conv(request, pk):
         model = None
     else:
         model = request.GET.get("model")  # explicit model id
+    # ?free=1 -> test the « luna libre » mode (what an uncategorised message gets).
+    _free = (request.GET.get("free") or "").strip().lower() in ("1", "true", "oui")
     try:
-        res = _ai_fallback_brain(conv, page, model=model)
+        res = _ai_fallback_brain(conv, page, model=model, free=_free)
         return JsonResponse({"status": "ok", "ai": res or {}})
     except Exception as e:
         return JsonResponse({"status": "error", "message": str(e)[:200]}, status=500)
@@ -27918,19 +28006,36 @@ def api_messenger_webhook(request):
                 from django.utils import timezone as _tzc
                 from datetime import timedelta as _tdc
                 cutoff = _tzc.now() - _tdc(hours=48)
-                conv = (MessengerConversation.objects
-                        .filter(sender_id=sender_id, page_id=page_id,
-                                updated_at__gte=cutoff)
-                        .order_by("-id").first())
+                _conv_qs = (MessengerConversation.objects
+                            .filter(sender_id=sender_id, page_id=page_id,
+                                    updated_at__gte=cutoff)
+                            .order_by("-id"))
+                conv = _conv_qs.first()
                 if conv is None:
                     if is_echo:
                         # An outgoing message with no existing conversation to
                         # attach to — nothing to record against, skip it.
                         continue
-                    conv = MessengerConversation.objects.create(
-                        sender_id=sender_id, page_id=page_id,
-                        platform=platform,
-                    )
+                    # An ad click sends TWO events at the same instant (the ad
+                    # referral + the message). Two gunicorn workers each found no
+                    # conversation and each CREATED one -> the customer had two
+                    # conversations, each sent its own price reply (rayen7050863,
+                    # convs 96517/96518, 2026-12-04). Only the worker that wins
+                    # this shared-cache claim creates it; the other waits for it.
+                    from django.core.cache import cache as _ccv
+                    import time as _tcv
+                    _ck = "conv_create:%s:%s" % (page_id, sender_id)
+                    if not _ccv.add(_ck, 1, 15):
+                        for _w in range(24):          # up to ~6s
+                            _tcv.sleep(0.25)
+                            conv = _conv_qs.first()
+                            if conv is not None:
+                                break
+                    if conv is None:
+                        conv = MessengerConversation.objects.create(
+                            sender_id=sender_id, page_id=page_id,
+                            platform=platform,
+                        )
                 # Fetch the customer's profile name from Meta once, if we don't
                 # have it yet — so orders get filled with the client's real name
                 # even when they only sent a phone number. (Not for echoes.)
@@ -28796,7 +28901,27 @@ def api_messenger_webhook(request):
                             except Exception:
                                 pass
                             _ans = ""  # handled by the delayed resolver, not inline
+                        elif _price_only_on and _dint == "other":
+                            # « LUNA LIBRE » (owner 2026-12-04): a message that fits
+                            # no category used to sit on the wall unanswered (e.g.
+                            # « احكي عربي »). luna now answers it herself — but ONLY
+                            # when she understood it and is sure; otherwise she
+                            # leaves it on the wall for the team (needs_human). Same
+                            # background worker + safety nets as the FAQ brain.
+                            try:
+                                _faq_fired = True
+                                _delayed_brain_autoreply(
+                                    conv.id, page_id, sender_id, platform,
+                                    free=True)
+                            except Exception:
+                                pass
+                            _ans = ""
                         if _ans:
+                            try:
+                                # fixed arabizi lines -> the customer's language
+                                _ans = _localize_canned_reply(_ans, _lang)
+                            except Exception:
+                                pass
                             try:
                                 _ans = _warm_reply(conv, _ans)  # greet back if greeted
                             except Exception:
@@ -28839,6 +28964,11 @@ def api_messenger_webhook(request):
                         for m in (conv.messages or [])[-4:])
                     if not _acked:
                         _amsg = "Marhbé 🤍"
+                        try:
+                            _amsg = _localize_canned_reply(
+                                _amsg, _customer_lang(conv))
+                        except Exception:
+                            pass
                         _faq_fired = True
                         _mm = conv.messages or []
                         _mm.append({"from": "page", "text": _amsg, "ts": "",
