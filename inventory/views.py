@@ -19016,7 +19016,7 @@ def _meta_fetch_spend_by_campaign(start_date, end_date):
         acct = account_id if account_id.startswith("act_") else f"act_{account_id}"
         url = (
             f"https://graph.facebook.com/v18.0/{acct}/insights"
-            f"?level=campaign&fields=campaign_id,campaign_name,spend"
+            f"?level=campaign&fields=campaign_id,campaign_name,spend,actions"
             f"&time_range={{'since':'{start_date}','until':'{end_date}'}}"
             f"&limit=500&access_token={acc_token}"
         )
@@ -19035,16 +19035,39 @@ def _meta_fetch_spend_by_campaign(start_date, end_date):
             except (ValueError, TypeError):
                 orig = 0.0
             tnd = orig * rate
+            purch = _purchases_from_meta_actions(entry.get("actions"))
             if cid in result:
                 result[cid]["spend"] += tnd
                 result[cid]["spend_original"] += orig
+                result[cid]["purchases"] += purch
                 result[cid]["name"] = name
             else:
                 result[cid] = {
                     "name": name, "spend": tnd, "spend_original": orig,
-                    "currency": cur, "account_id": bare,
+                    "purchases": purch, "currency": cur, "account_id": bare,
                 }
     return result
+
+
+def _purchases_from_meta_actions(actions):
+    """Extract the PURCHASE count from a Meta insights `actions` list. Meta
+    reports several overlapping purchase action types (omni_purchase,
+    offsite_conversion.fb_pixel_purchase, onsite_web_purchase, purchase) that
+    double-count the same sale, so we take the MAX rather than the sum."""
+    if not actions:
+        return 0
+    _PURCHASE_TYPES = {
+        "purchase", "omni_purchase", "onsite_web_purchase",
+        "offsite_conversion.fb_pixel_purchase",
+    }
+    best = 0
+    for a in actions:
+        if a.get("action_type") in _PURCHASE_TYPES:
+            try:
+                best = max(best, int(float(a.get("value", "0"))))
+            except (ValueError, TypeError):
+                pass
+    return best
 
 
 def _meta_fetch_campaign_status():
@@ -19113,6 +19136,7 @@ def _sync_ads_from_meta(start_date, end_date):
         ad.campaign_name = name  # refresh display name (handles renames)
         ad.spend = Decimal(str(round(spend, 2)))
         ad.spend_original = Decimal(str(round(info.get("spend_original", 0.0), 2)))
+        ad.meta_purchases = int(info.get("purchases", 0) or 0)
         ad.currency = info.get("currency", "") or ad.currency
         ad.account_id = info.get("account_id", "") or ad.account_id
         ad.last_synced_at = now
@@ -19126,8 +19150,9 @@ def _sync_ads_from_meta(start_date, end_date):
     synced_ids = [cid for cid in spend_map.keys()]
     (Ad.objects
      .exclude(campaign_id__in=synced_ids)
-     .exclude(spend=Decimal("0"))
-     .update(spend=Decimal("0"), spend_original=Decimal("0"), last_synced_at=now))
+     .exclude(spend=Decimal("0"), meta_purchases=0)
+     .update(spend=Decimal("0"), spend_original=Decimal("0"),
+             meta_purchases=0, last_synced_at=now))
 
     # Refresh effective_status for ALL known ads (not just those with spend
     # today), so cancelled/paused campaigns get flagged even when idle.
@@ -19392,6 +19417,12 @@ def ads_offers_dashboard(request):
     # and all, since that ad's campaign brought the customer.
     offer_page_to_ad = {}   # (offer_id, page_id) -> ad  (page-specific links)
     offer_nopage_to_ad = {} # offer_id -> ad           (links with no page set)
+    # ALL ads per key (not just the first), so uncaptured orders for an offer+page
+    # served by SEVERAL campaigns can be SPLIT between them (by Meta purchases)
+    # instead of dumped on one. offer_page_to_ad keeps "first ad" for the legacy
+    # real-margin path below; the *_ads maps drive the split fallback.
+    offer_page_to_ads = defaultdict(list)   # (offer_id, page_id) -> [ad, ...]
+    offer_nopage_to_ads = defaultdict(list) # offer_id -> [ad, ...]
     ad_real_margin = {a.id: Decimal("0") for a in ads}  # net revenue attributed
     ad_own_offers = {a.id: set() for a in ads}          # offer ids the ad is linked to
     ad_extras = {a.id: defaultdict(int) for a in ads}   # extra offer name -> qty
@@ -19401,8 +19432,10 @@ def ads_offers_dashboard(request):
         for lk in a.links.all():
             if lk.sales_page_id:
                 offer_page_to_ad.setdefault((lk.offer_id, lk.sales_page_id), a)
+                offer_page_to_ads[(lk.offer_id, lk.sales_page_id)].append(a)
             else:
                 offer_nopage_to_ad.setdefault(lk.offer_id, a)
+                offer_nopage_to_ads[lk.offer_id].append(a)
             ad_own_offers[a.id].add(lk.offer_id)
 
     # Qualifying orders created in the range, with their offer lines + page.
@@ -19455,6 +19488,11 @@ def ads_offers_dashboard(request):
     camp_rev = defaultdict(lambda: Decimal("0"))       # ad_id -> net revenue
     camp_page_count = defaultdict(int)                 # (ad_id, page_id) -> count
     camp_manual = defaultdict(int)                     # ad_id -> orders credited by a MANUAL Offre->campagne override (capture was empty)
+    # Uncaptured orders that match a manual Offre+Page link are pooled here, then
+    # SPLIT after the loop across the campaigns sharing that link, weighted by
+    # each campaign's Meta purchases (so two campaigns selling the same product
+    # don't dump every website order onto one). Key: (offer_id, page_id|None).
+    fallback_bucket = defaultdict(lambda: {"n": 0, "rev": Decimal("0")})
     page_ad_orders = defaultdict(int)                  # page_id -> ad-driven orders
     page_ad_rev = defaultdict(lambda: Decimal("0"))
     page_org_orders = defaultdict(int)                 # page_id -> organic orders
@@ -19488,36 +19526,38 @@ def ads_offers_dashboard(request):
             if _cv.matched_ad_id and _cv.matched_ad_id in ad_ids_visible:
                 _cap_ad_id = _cv.matched_ad_id
                 break
-        # MANUAL OVERRIDE fallback: if no ad reference was captured on the
-        # conversation (would otherwise leak to "Organique"), credit the order
-        # to a campaign the owner manually linked to one of the order's offers
-        # on the cost dashboard. Reuses the offer->ad maps built above. Only
-        # fires when capture is empty, so it never double-counts a captured
-        # order; at most one campaign is credited per order.
-        _manual = False
-        if _cap_ad_id is None:
-            for _oo in o.order_offers.all():
-                if not _oo.offer_id:
-                    continue
-                _a = (offer_page_to_ad.get((_oo.offer_id, page_id))
-                      or offer_nopage_to_ad.get(_oo.offer_id))
-                if _a is not None and _a.id in ad_ids_visible:
-                    _cap_ad_id = _a.id
-                    _manual = True
-                    break
         if _cap_ad_id is not None:
+            # Captured directly from the conversation's ad reference.
             camp_orders[_cap_ad_id] += 1
             camp_rev[_cap_ad_id] += order_net
             camp_page_count[(_cap_ad_id, page_id)] += 1
             page_ad_orders[page_id] += 1
             page_ad_rev[page_id] += order_net
-            if _manual:
-                camp_manual[_cap_ad_id] += 1
         else:
-            organic_orders += 1
-            organic_rev += order_net
-            page_org_orders[page_id] += 1
-            page_org_rev[page_id] += order_net
+            # MANUAL OVERRIDE fallback: no ad ref captured (website purchases have
+            # no DM). If one of the order's offers has a manual link, POOL this
+            # order by that (offer, page) key — it is split across the sharing
+            # campaigns after the loop (by Meta purchases). Page-specific link
+            # wins over a page-less one. Otherwise it is organic.
+            _key = None
+            for _oo in o.order_offers.all():
+                if not _oo.offer_id:
+                    continue
+                if (_oo.offer_id, page_id) in offer_page_to_ads:
+                    _key = (_oo.offer_id, page_id)
+                    break
+                if _oo.offer_id in offer_nopage_to_ads:
+                    _key = (_oo.offer_id, None)
+                    break
+            if _key is not None:
+                _fb = fallback_bucket[_key]
+                _fb["n"] += 1
+                _fb["rev"] += order_net
+            else:
+                organic_orders += 1
+                organic_rev += order_net
+                page_org_orders[page_id] += 1
+                page_org_rev[page_id] += order_net
         attributed_ad = None
         for oo in o.order_offers.all():
             if not oo.offer_id:
@@ -19555,6 +19595,39 @@ def ads_offers_dashboard(request):
             if is_barats:
                 barats_qty += qty
                 barats_rev += rev
+
+    # --- Split the pooled uncaptured orders across the campaigns sharing each
+    # (offer, page) link, weighted by Meta PURCHASES (owner's rule: website
+    # orders have no DM to capture, so divide them by how many purchases Meta
+    # attributes to each campaign). Order counts use largest-remainder
+    # apportionment; revenue follows the counts; credited as manual (📌). If no
+    # campaign in the group has any Meta purchase, split evenly. ---
+    for (offer_id, pg), fb in fallback_bucket.items():
+        cand = (offer_page_to_ads.get((offer_id, pg), []) if pg is not None
+                else offer_nopage_to_ads.get(offer_id, []))
+        cand = [a for a in cand if a.id in ad_ids_visible]
+        n = fb["n"]
+        rev = fb["rev"]
+        if not cand:
+            organic_orders += n
+            organic_rev += rev
+            continue
+        weights = [max(int(getattr(a, "meta_purchases", 0) or 0), 0) for a in cand]
+        if sum(weights) <= 0:
+            weights = [1] * len(cand)
+        total_w = sum(weights)
+        raw = [n * w / total_w for w in weights]
+        counts = [int(x) for x in raw]
+        rem = n - sum(counts)
+        for i in sorted(range(len(cand)),
+                        key=lambda i: raw[i] - counts[i], reverse=True)[:rem]:
+            counts[i] += 1
+        for a, c in zip(cand, counts):
+            if c <= 0:
+                continue
+            camp_orders[a.id] += c
+            camp_rev[a.id] += (rev * Decimal(c) / Decimal(n)) if n else Decimal("0")
+            camp_manual[a.id] += c
 
     total_spend = Decimal("0")
 

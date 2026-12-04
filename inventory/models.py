@@ -1323,6 +1323,10 @@ class Ad(models.Model):
                   "et exclue de l'attribution (l'historique passe reste).")
     effective_status = models.CharField(max_length=32, blank=True, default="",
         help_text="Statut Meta de la campagne (ACTIVE, PAUSED, DELETED...), rafraichi a chaque sync.")
+    meta_purchases = models.IntegerField(default=0,
+        help_text="Achats attribués à cette campagne par Meta (pixel) sur la "
+                  "période synchronisée. Sert à répartir les commandes site "
+                  "entre campagnes qui vendent la même offre.")
     # Legacy single offer (kept for back-compat); use `links` / `offers` instead.
     offer = models.ForeignKey(Offer, on_delete=models.SET_NULL, null=True, blank=True,
         related_name="ads",
