@@ -7693,6 +7693,291 @@ def _build_category_carousel(text, sales_page_id=None, limit=10):
     return cards or None
 
 
+# --- « 3andkomch modelet okhrin ? » — smart OFFER carousel (owner 2026-12-04) ---
+# The customer asks for other models, or for a category. The carousel must be
+# RELEVANT: someone who came from the Bombers TNF ad (a veste) and asks for
+# « other models » sees other VESTES; someone asking « 3andkomch des pull » sees
+# PULLS of the CURRENT season (winter pulls in winter, summer pulls in summer).
+# Built on OFFERS (category + season + photo + per-page price + pages).
+
+_OFFER_CAT_WORDS = {
+    "pull": ("pull", "mrewel", "mriwel", "maryoul", "tricot", "sweater",
+             "بول", "مريول", "مراول", "تريكو"),
+    "veste": ("veste", "vest", "jacket", "manteau", "bomber", "blouson",
+              "doudoune", "parka", "jakit", "جاكيت", "فاستة", "فيستة", "فاست",
+              "منطو", "بومبر"),
+    "hoodie": ("hoodie", "sweat", "هودي"),
+    "pantalon": ("pantalon", "serwel", "sarwel", "srewel", "sroula", "jean",
+                 "jogging", "cargo", "سروال", "سراول", "جين"),
+    "ensemble": ("ensemble", "tenue", "complet", "survet", "survêtement",
+                 "tracksuit", "انسومبل", "طقم"),
+    "espadrille": ("espadrille", "basket", "sneaker", "sabat", "chaussure",
+                   "صباط", "سبادري"),
+    "claquette": ("claquette", "chlek", "شلاكة", "شلايك"),
+}
+_BROWSE_OTHER_KWS = (
+    "okhrin", "okhra", "okhor", "o5rin", "o5ra", "o5or", "ukhra", "autre",
+    "other", "modelet", "modèles", "modeles", "models", "collection",
+    "chnowa 3andkom", "chnia 3andkom", "chnowa famma", "chnia famma",
+    "chnowa mawjoud", "اخرين", "أخرين", "آخرين", "اخرى", "أخرى", "موديلات",
+    "شنوة عندكم", "شنية عندكم", "شنوا عندكم", "شنوة فما", "شنية فما",
+)
+_BROWSE_MODEL_WORDS = ("model", "modèle", "modele", "موديل", "nmoudej", "نموذج",
+                       "chkel", "شكل", "collection")
+_BROWSE_COLOUR_WORDS = ("loun", "lawn", "elwen", "couleur", "color", "colour",
+                        "لون", "ألوان", "الوان")
+_SEASON_SUMMER_WORDS = ("sif", "sayf", "seyf", "été", "ete ", "summer", "صيف",
+                        "الصيف", "sayfi", "صيفي")
+_SEASON_WINTER_WORDS = ("chte", "chta", "chita", "hiver", "winter", "شتاء",
+                        "الشتاء", "شتا", "chetwi", "شتوي")
+_CAT_LABEL = {
+    "pull": ("pulls", "البول", "pulls"), "veste": ("vestes", "الفاستات", "vestes"),
+    "hoodie": ("hoodies", "الهوديات", "hoodies"),
+    "pantalon": ("pantalonet", "السراول", "pantalons"),
+    "ensemble": ("ensemblet", "الأنسومبلات", "ensembles"),
+    "espadrille": ("espadrillet", "الصبابط", "espadrilles"),
+    "claquette": ("claquettet", "الشلايك", "claquettes"),
+}
+
+
+def _current_season():
+    """Tunisia: winter Oct→Mar, summer Apr→Sep."""
+    return "winter" if _tunis_today().month in (10, 11, 12, 1, 2, 3) else "summer"
+
+
+def _text_category(low):
+    """The offer category the customer names, or None. Latin words must start a
+    word (so 'vest' doesn't fire inside another word); Arabic is substring."""
+    import re as _re
+    for cat, words in _OFFER_CAT_WORDS.items():
+        for w in words:
+            if _re.match(r"[a-zà-ÿ]", w):
+                if _re.search(r"(?<![a-zà-ÿ0-9])" + _re.escape(w), low):
+                    return cat
+            elif w in low:
+                return cat
+    return None
+
+
+def _conv_context_offer(conv):
+    """The offer the customer is ABOUT: photo identification, the ad's explicit
+    link, the ad / shared post (name or caption), else the campaign's product
+    name. None if unknown. Never raises."""
+    from .models import Offer
+    try:
+        _idf = (getattr(conv, "identified_offer", "") or "").strip()
+        if _idf:
+            o = Offer.objects.filter(name__iexact=_idf, is_active=True).first()
+            if o:
+                return o
+    except Exception:
+        pass
+    for _fn in (_linked_offer_for_conv, _ad_offer_for_conv):
+        try:
+            o = _fn(conv)
+            if o is not None:
+                return o
+        except Exception:
+            pass
+    try:
+        bits = [((getattr(conv, "source_campaign_name", "") or "")
+                 or (getattr(conv, "source_campaign", "") or ""))]
+        for m in (getattr(conv, "messages", None) or []):
+            if m.get("kind") in ("shared_post_caption", "ad_referral",
+                                 "shared_reel"):
+                bits.append(m.get("text") or "")
+        txt = " ".join(b for b in bits if b).strip()
+        if txt:
+            pname = _campaign_offer_name(txt) or txt
+            best, _sc, conf = _fuzzy_offer_match(
+                pname[:400], list(Offer.objects.filter(is_active=True)))
+            if best is not None and conf:
+                return best
+    except Exception:
+        pass
+    return None
+
+
+def _browse_request(conv):
+    """Is the customer asking to SEE other models / a category? Returns
+    {category, season, exclude_id, context, mode: 'other'|'category'} or None.
+      - « 3andkomch modelet okhrin » -> the category of the product he came for
+      - « 3andkomch des pull »       -> that category
+      - a size / colour question, or a question about HIS product -> None
+    Season: explicit word wins; else the context product's season when browsing
+    its own category; else the current season."""
+    import re as _re
+    texts = _recent_client_texts(conv)
+    low = " ".join(texts).lower()
+    if not low.strip():
+        return None
+    cat = _text_category(low)
+    other = any(k in low for k in _BROWSE_OTHER_KWS)
+    if not cat and not other:
+        return None
+    # Another COLOUR / a SIZE of his product is not « other models ».
+    if (any(k in low for k in _BROWSE_COLOUR_WORDS)
+            and not any(k in low for k in _BROWSE_MODEL_WORDS)):
+        return None
+    if (_re.search(r"(?<![a-z])(taille|tail|size|9yes|9iyes|tali)(?![a-z])", low)
+            or _re.search(r"(?<![a-z0-9])(s|m|l|xl|xxl|xxxl|2xl|3xl)(?![a-z0-9])", low)
+            or "مقاس" in low or "قياس" in low):
+        if not other:
+            return None
+    ctx = _conv_context_offer(conv)
+    ctx_cat = (getattr(ctx, "category", "") or "") if ctx else ""
+    if cat and cat == ctx_cat and not other:
+        return None  # talking about the product he came for
+    mode ="category" if (cat and cat != ctx_cat) else "other"
+    category = cat or ctx_cat or None
+    if any(w in low for w in _SEASON_SUMMER_WORDS):
+        season = "summer"
+    elif any(w in low for w in _SEASON_WINTER_WORDS):
+        season = "winter"
+    elif category and category == ctx_cat and getattr(ctx, "season", ""):
+        season = ctx.season
+    else:
+        season = _current_season()
+    return {"category": category, "season": season, "mode": mode,
+            "exclude_id": getattr(ctx, "id", None) if ctx else None,
+            "context": getattr(ctx, "name", "") if ctx else ""}
+
+
+def _offer_carousel_cards(category, season, sales_page_id=None, exclude_id=None,
+                          limit=10):
+    """Carousel cards from ACTIVE OFFERS of this page: same category (if given),
+    this season (or no season set), not hidden from the shop, with a photo and
+    a price. Price = the page's own price. Manual shop order first, newest next."""
+    from .models import Offer, SalesPage
+    from django.db.models import Q
+    qs = Offer.objects.filter(is_active=True, shop_hidden=False)
+    if category:
+        qs = qs.filter(category=category)
+    if season:
+        qs = qs.filter(Q(season=season) | Q(season=""))
+    page = None
+    if sales_page_id:
+        qs = qs.filter(sales_pages__id=sales_page_id)
+        page = SalesPage.objects.filter(pk=sales_page_id).first()
+    if exclude_id:
+        qs = qs.exclude(pk=exclude_id)
+    offers = list(qs.distinct().prefetch_related("products__product__variants"))
+    offers.sort(key=lambda o: (o.sort_order is None, o.sort_order or 0,
+                               -(o.created_at.timestamp() if o.created_at else 0)))
+    base = os.environ.get("PUBLIC_BASE_URL", "https://app.barats.tn").rstrip("/")
+    cards = []
+    for o in offers:
+        try:
+            price = o.price_for_page(page) if page else o.bundle_price
+        except Exception:
+            price = o.bundle_price
+        if not price or price <= 0:
+            continue
+        img = ""
+        try:
+            if o.image:
+                img = base + o.image.url
+        except Exception:
+            img = ""
+        if not img:
+            try:
+                for op in o.products.all():
+                    v = next((v for v in op.product.variants.all() if v.image), None)
+                    if v:
+                        img = base + v.image.url
+                        break
+            except Exception:
+                img = ""
+        if not img:
+            continue
+        try:
+            _p = _fmt_price_dt(price)
+        except Exception:
+            _p = str(int(price))
+        cards.append({"title": o.name, "subtitle": "%s DT" % _p,
+                      "image_url": img, "offer_id": o.id})
+        if len(cards) >= limit:
+            break
+    return cards
+
+
+def _browse_carousel_for_conv(conv):
+    """(cards, intro_text, request_dict) for a browse request, or ([], '', None)."""
+    req = _browse_request(conv)
+    if not req:
+        return [], "", None
+    sp = MESSENGER_PAGE_TO_SALESPAGE.get(str(getattr(conv, "page_id", "") or ""),
+                                         MESSENGER_DEFAULT_SALESPAGE)
+    cards = _offer_carousel_cards(req["category"], req["season"], sp,
+                                  req["exclude_id"])
+    if not cards:
+        return [], "", req
+    lang = _customer_lang(conv)
+    if req["mode"] == "category" and req["category"] in _CAT_LABEL:
+        tn, ar, fr = _CAT_LABEL[req["category"]]
+        intro = {"fr": "Oui on a des %s 🤍 dis-nous lequel te plaît." % fr,
+                 "ar": "اي عندنا %s 🤍 قلّنا أما وحدة عجبتك." % ar}.get(
+            lang, "Ey 3andna %s 🤍 9oulna ama wa7da t3ajbek." % tn)
+    else:
+        intro = {"fr": "Voici d'autres modèles 🤍 dis-nous lequel te plaît.",
+                 "ar": "هاذوما موديلات أخرين عندنا 🤍 قلّنا أما وحدة عجبتك."}.get(
+            lang, "Hethom modelet okhrin 3andna 🤍 9oulna ama wa7da t3ajbek.")
+    return cards, intro, req
+
+
+def _delayed_browse_autoreply(conv_id, page_id, sender_id, platform=""):
+    """Send the browse answer (intro line + offer carousel) after the normal
+    reply delay (so a late ad referral is in), unless someone already answered.
+    Once per customer message."""
+    import threading
+    import time as _t
+
+    def _worker():
+        try:
+            from django.core.cache import cache as _cc
+            from .models import MessengerConversation as _MC
+            _t.sleep(MESSENGER_AUTOREPLY_DELAY)
+            _c = _MC.objects.filter(pk=conv_id).first()
+            if not _c:
+                return
+            msgs = _c.messages or []
+            _lu = max((i for i, m in enumerate(msgs)
+                       if m.get("from") == "user" and (m.get("text") or "").strip()),
+                      default=-1)
+            if _lu < 0:
+                return
+            if any(m.get("from") == "page" and ((m.get("text") or "").strip()
+                                                or m.get("carousel"))
+                   and _thread_msg_flag(m) != "system"
+                   for m in msgs[_lu + 1:]):
+                return  # someone already answered
+            if not _cc.add("browse_reply:%s:%s" % (conv_id, msgs[_lu].get("mid") or _lu),
+                           1, 3600):
+                return
+            cards, intro, _req = _browse_carousel_for_conv(_c)
+            if not cards:
+                return  # nothing to show -> stays on the wall for the team
+            sent_intro = _messenger_send_text(page_id, sender_id, intro, platform)
+            sent_cards = _messenger_send_carousel(page_id, sender_id, cards, platform)
+            if sent_intro or sent_cards:
+                _c.refresh_from_db(fields=["messages"])
+                mm = _c.messages or []
+                if sent_intro:
+                    mm.append({"from": "page", "text": intro, "ts": "", "mid": "",
+                               "faq": intro})
+                if sent_cards:
+                    mm.append({"from": "page",
+                               "text": "[carrousel : %s]" % ", ".join(
+                                   c["title"] for c in cards),
+                               "ts": "", "mid": "", "carousel": True})
+                _c.messages = mm
+                _c.save(update_fields=["messages", "updated_at"])
+        except Exception:
+            pass
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
 def _claude_web_search(prompt, max_tokens=1024):
     """Call Claude WITH the web_search tool enabled. Returns the final text or
     None. Used to resolve which governorate a Tunisian locality belongs to when
@@ -13137,18 +13422,26 @@ def api_conversations_live(request):
         carousel = []
         # Browse cards only — never on an order-in-progress (so "warini wahda
         # taille M" during an order doesn't pop a carousel over the order status).
-        if waiting and intk in ("product", "availability", "other", "greeting"):
-            _ctc = ""
-            for _mm in reversed(c.messages or []):
-                if _mm.get("from") == "user" and (_mm.get("text") or "").strip():
-                    _ctc = _mm["text"]
-                    break
+        if waiting and intk in ("product", "availability", "other", "greeting",
+                                "price"):
+            # Smart offer carousel first (ad context + category + season); the old
+            # word-based product carousel only as a fallback.
             try:
-                _spc = MESSENGER_PAGE_TO_SALESPAGE.get(
-                    str(c.page_id or ""), MESSENGER_DEFAULT_SALESPAGE)
-                carousel = _build_category_carousel(_ctc, _spc) or []
+                carousel = _browse_carousel_for_conv(c)[0] or []
             except Exception:
                 carousel = []
+            if not carousel and intk != "price":
+                _ctc = ""
+                for _mm in reversed(c.messages or []):
+                    if _mm.get("from") == "user" and (_mm.get("text") or "").strip():
+                        _ctc = _mm["text"]
+                        break
+                try:
+                    _spc = MESSENGER_PAGE_TO_SALESPAGE.get(
+                        str(c.page_id or ""), MESSENGER_DEFAULT_SALESPAGE)
+                    carousel = _build_category_carousel(_ctc, _spc) or []
+                except Exception:
+                    carousel = []
         try:
             # A SHARED REEL/POST points at a specific product and its price lives
             # in the caption — the auto-reply already resolves & sends it. So let
@@ -13502,10 +13795,16 @@ def api_send_carousel(request, pk):
             break
     _spc = MESSENGER_PAGE_TO_SALESPAGE.get(str(conv.page_id or ""),
                                            MESSENGER_DEFAULT_SALESPAGE)
+    # Same choice as the wall preview: smart offer carousel, else the old one.
     try:
-        cards = _build_category_carousel(_ct, _spc) or []
+        cards = _browse_carousel_for_conv(conv)[0] or []
     except Exception:
         cards = []
+    if not cards:
+        try:
+            cards = _build_category_carousel(_ct, _spc) or []
+        except Exception:
+            cards = []
     if not cards:
         return JsonResponse({"status": "error",
                              "message": "Aucun produit à afficher."}, status=400)
@@ -13647,6 +13946,13 @@ def api_debug_conv(request):
         data["delivery_agent"] = _delivery_agent(c, date_check="ai")
     except Exception as _de:
         data["delivery_agent"] = {"error": str(_de)[:200]}
+    # Browse carousel test (sends nothing): what « other models » would show.
+    try:
+        _bc, _bi, _br = _browse_carousel_for_conv(c)
+        data["browse"] = {"request": _br, "intro": _bi,
+                          "cards": [x["title"] + " — " + x["subtitle"] for x in _bc]}
+    except Exception as _be:
+        data["browse"] = {"error": str(_be)[:200]}
     # Post-order follow-up test (sends nothing, writes nothing): what luna would
     # put in the « 🤖 luna · demande » note after the customer's latest message.
     if request.GET.get("demand") == "1":
@@ -29055,7 +29361,22 @@ def api_messenger_webhook(request):
                                                 or "3aychek, raby ykhalik 🤍")
                         except Exception:
                             _react_mid = None
-                        if _react_mid:
+                        # « 3andkomch modelet okhrin / des pull ? » -> OFFER
+                        # CAROUSEL of the right category + season (Barats). Checked
+                        # FIRST: « 3andkom » would otherwise send it to the price
+                        # agent, which quotes the ad product instead.
+                        _browse = None
+                        if _price_only_on and (text or "").strip():
+                            try:
+                                _browse = _browse_request(conv)
+                            except Exception:
+                                _browse = None
+                        if _browse:
+                            _faq_fired = True
+                            _delayed_browse_autoreply(conv.id, page_id, sender_id,
+                                                      platform)
+                            _ans = ""
+                        elif _react_mid:
                             # luna decided to react ❤️. Capture the result — do NOT
                             # assume it worked. On Instagram a react can be rejected
                             # (window / non-reactable message / transient) even
