@@ -7862,6 +7862,18 @@ def _offer_carousel_cards(category, season, sales_page_id=None, exclude_id=None,
     if exclude_id:
         qs = qs.exclude(pk=exclude_id)
     offers = list(qs.distinct().prefetch_related("products__product__variants"))
+    # Products still in Testing / Production stay INVISIBLE (owner's rule) even
+    # when an offer with the same name exists to take their orders.
+    try:
+        from .models import ProductTest
+        _tn = {" ".join((n or "").lower().split())
+               for n in ProductTest.objects.filter(
+                   status__in=(ProductTest.TESTING, ProductTest.PRODUCTION)
+               ).values_list("name", flat=True)}
+        offers = [o for o in offers
+                  if " ".join((o.name or "").lower().split()) not in _tn]
+    except Exception:
+        pass
     offers.sort(key=lambda o: (o.sort_order is None, o.sort_order or 0,
                                -(o.created_at.timestamp() if o.created_at else 0)))
     base = os.environ.get("PUBLIC_BASE_URL", "https://app.barats.tn").rstrip("/")
@@ -7966,16 +7978,133 @@ def _delayed_browse_autoreply(conv_id, page_id, sender_id, platform=""):
                     mm.append({"from": "page", "text": intro, "ts": "", "mid": "",
                                "faq": intro})
                 if sent_cards:
+                    # Keep the cards' offers IN ORDER so a reply like
+                    # « 3ejbetni teltha » (the 3rd) can be resolved.
                     mm.append({"from": "page",
                                "text": "[carrousel : %s]" % ", ".join(
                                    c["title"] for c in cards),
-                               "ts": "", "mid": "", "carousel": True})
+                               "ts": "", "mid": "", "carousel": True,
+                               "offers": [c.get("offer_id") for c in cards]})
                 _c.messages = mm
                 _c.save(update_fields=["messages", "updated_at"])
         except Exception:
             pass
 
     threading.Thread(target=_worker, daemon=True).start()
+
+
+# Which card the customer picks after a carousel: « 3ejbetni teltha » = the 3rd.
+_PICK_ORDINALS = [
+    (1, ("lowla", "louwla", "loula", "lewla", "el awla", "awla", "première",
+         "premiere", "premier", "first", "1ère", "1ere", "الأولى", "الاولى",
+         "اللولة", "اللولى", "لولة")),
+    (2, ("thenya", "theniya", "thanya", "tanya", "tenya", "deuxième", "deuxieme",
+         "second", "2ème", "2eme", "الثانية", "التانية", "الثانيه", "الثّانية")),
+    (3, ("teltha", "tlatha", "thaltha", "talta", "tletha", "troisième",
+         "troisieme", "third", "3ème", "3eme", "الثالثة", "التالثة", "التالتة",
+         "الثالثه")),
+    (4, ("rab3a", "raba3", "rabe3", "quatrième", "quatrieme", "fourth", "4ème",
+         "4eme", "الرابعة", "الرابعه")),
+    (5, ("khamsa", "khemsa", "cinquième", "cinquieme", "fifth", "5ème", "5eme",
+         "الخامسة")),
+    (6, ("setta", "sedsa", "sixième", "sixieme", "6ème", "6eme", "السادسة")),
+    (-1, ("e5ra", "ekhra", "lekhra", "el ekhira", "lekhrania", "dernière",
+          "derniere", "last", "الأخيرة", "الاخيرة", "اللخرة")),
+]
+_PICK_GENERIC = {"veste", "vest", "pull", "ensemble", "double", "face", "hoodie",
+                 "pantalon", "jean", "noir", "blanc", "modele", "model", "hedhi",
+                 "hethi", "3ejbetni", "ajbetni", "nheb", "n7eb", "ekhou", "nekhou",
+                 "bombers", "bomber"}
+
+
+def _carousel_pick(conv):
+    """If the customer's latest messages answer the carousel we just sent
+    (« 3ejbetni teltha », « el ferrari », « الأولى »), return the chosen Offer;
+    else None. Only when the carousel is our LAST message before his reply."""
+    import re as _re
+    from .models import Offer
+    msgs = getattr(conv, "messages", None) or []
+    texts, car = [], None
+    for m in reversed(msgs):
+        if m.get("from") == "system" or _thread_msg_flag(m) == "system":
+            continue
+        if m.get("from") == "user":
+            if (m.get("text") or "").strip():
+                texts.append(m["text"])
+            continue
+        if m.get("from") == "page":
+            if m.get("carousel"):
+                car = m
+            break  # first page message going back: must be the carousel
+    if car is None or not texts:
+        return None
+    ids = [i for i in (car.get("offers") or []) if i]
+    if not ids:
+        return None
+    offers = {o.id: o for o in Offer.objects.filter(id__in=ids)}
+    ordered = [offers[i] for i in ids if i in offers]
+    if not ordered:
+        return None
+    low = " ".join(reversed(texts)).lower()
+    # 1) ordinal word / number
+    for pos, words in _PICK_ORDINALS:
+        for w in words:
+            if _re.match(r"[a-zà-ÿ0-9]", w):
+                hit = _re.search(r"(?<![a-zà-ÿ0-9])" + _re.escape(w) + r"(?![a-zà-ÿ])", low)
+            else:
+                hit = w in low
+            if hit:
+                idx = len(ordered) - 1 if pos == -1 else pos - 1
+                return ordered[idx] if 0 <= idx < len(ordered) else None
+    m = _re.search(r"(?:^|\s|#|n°|num(?:ero|éro)?\s*|el\s+|رقم\s*)([1-9]|10)(?!\d)", low)
+    if m and len(low.split()) <= 5:
+        idx = int(m.group(1)) - 1
+        if 0 <= idx < len(ordered):
+            return ordered[idx]
+    # 2) a distinctive word of one card's name (« el ferrari », « el cuir »)
+    toks = [t for t in _norm_match_tokens(low) if len(t) >= 4 and t not in _PICK_GENERIC]
+    hits = set()
+    for t in toks:
+        for o in ordered:
+            if any(ot == t or (len(ot) >= 4 and (ot.startswith(t) or t.startswith(ot)))
+                   for ot in _norm_match_tokens(o.name)
+                   if ot not in _PICK_GENERIC):
+                hits.add(o.id)
+    if len(hits) == 1:
+        return offers.get(hits.pop())
+    return None
+
+
+def _carousel_pick_reply(conv, offer):
+    """« <Offre> 119 Dt + 7 dt livraison 🤍 » + only the order details still
+    missing — in the customer's language. A product still in Testing/Production
+    gets the honest pre-order line instead of a price promise."""
+    lang = _customer_lang(conv)
+    sp = MESSENGER_PAGE_TO_SALESPAGE.get(str(getattr(conv, "page_id", "") or ""),
+                                         MESSENGER_DEFAULT_SALESPAGE)
+    try:
+        from .models import SalesPage, ProductTest
+        page = SalesPage.objects.filter(pk=sp).first()
+        price = offer.price_for_page(page) if page else offer.bundle_price
+    except Exception:
+        price = offer.bundle_price
+    line = "%s %s Dt + %s dt livraison" % (offer.name, _fmt_price_dt(price),
+                                          _LIVRAISON_FEE_DT)
+    try:
+        pt = ProductTest.objects.filter(
+            status__in=(ProductTest.TESTING, ProductTest.PRODUCTION),
+            name__iexact=(offer.name or "").strip()).first()
+    except Exception:
+        pt = None
+    if pt is not None:
+        return _localize_canned_reply(line, lang) + " 🤍\n" + _preorder_reply(lang, pt)
+    tail = ""
+    try:
+        tail = _order_agent_line(conv) or ""
+    except Exception:
+        tail = ""
+    out = _localize_canned_reply(line + " 🤍", lang)
+    return out + ("\n" + tail if tail else "")
 
 
 def _claude_web_search(prompt, max_tokens=1024):
@@ -13817,8 +13946,11 @@ def api_send_carousel(request, pk):
         return JsonResponse({"status": "error", "message": "Échec d'envoi (Meta)."}, status=502)
     try:
         mm = conv.messages or []
-        mm.append({"from": "page", "text": "[carrousel : %d produits]" % len(cards),
-                   "ts": "", "mid": "", "carousel": True, "manual": True})
+        mm.append({"from": "page",
+                   "text": "[carrousel : %s]" % ", ".join(c.get("title", "")
+                                                          for c in cards),
+                   "ts": "", "mid": "", "carousel": True, "manual": True,
+                   "offers": [c.get("offer_id") for c in cards]})
         conv.messages = mm
         conv.save(update_fields=["messages", "updated_at"])
     except Exception:
@@ -29365,13 +29497,36 @@ def api_messenger_webhook(request):
                         # CAROUSEL of the right category + season (Barats). Checked
                         # FIRST: « 3andkom » would otherwise send it to the price
                         # agent, which quotes the ad product instead.
-                        _browse = None
+                        # The customer PICKS a card from the carousel we sent
+                        # (« 3ejbetni teltha », « el ferrari ») -> that offer's
+                        # price + the order line, and remember it as the product
+                        # he's talking about (Rami Elkamel got the old bot's
+                        # ensemble-velour reply instead, 2026-12-04).
+                        _pick = None
                         if _price_only_on and (text or "").strip():
+                            try:
+                                _pick = _carousel_pick(conv)
+                            except Exception:
+                                _pick = None
+                        _browse = None
+                        if _price_only_on and (text or "").strip() and not _pick:
                             try:
                                 _browse = _browse_request(conv)
                             except Exception:
                                 _browse = None
-                        if _browse:
+                        if _pick:
+                            try:
+                                conv.identified_offer = (_pick.name or "")[:120]
+                                conv.save(update_fields=["identified_offer",
+                                                         "updated_at"])
+                            except Exception:
+                                pass
+                            try:
+                                _ans = _carousel_pick_reply(conv, _pick) or ""
+                            except Exception:
+                                _ans = ""
+                            _faq_fired = True
+                        elif _browse:
                             _faq_fired = True
                             _delayed_browse_autoreply(conv.id, page_id, sender_id,
                                                       platform)
