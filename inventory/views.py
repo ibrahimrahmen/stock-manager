@@ -2753,6 +2753,53 @@ def _delayed_autoreply(conv_id, page_id, sender_id, text, platform=""):
     threading.Thread(target=_worker, daemon=True).start()
 
 
+def _latest_client_index(msgs, need_text=False):
+    """Raw index of the customer's NEWEST message — chosen by TIMESTAMP, not by
+    position. The Graph history poll can append MONTHS-old messages AFTER
+    today's (Adnen SeLmi 2026-12-04: June/July messages stored after his new
+    photo), so « the last user message in the list » was an old one and every
+    background reply thought it was already answered and stayed silent."""
+    best_i, best_t, last_raw = -1, None, -1
+    for i, m in enumerate(msgs or []):
+        if m.get("from") != "user":
+            continue
+        has = (m.get("text") or "").strip() or (
+            not need_text and [u for u in (m.get("images") or [])
+                               if u and u != "local"])
+        if not has:
+            continue
+        last_raw = i
+        t = _parse_msg_ts(m.get("ts"))
+        if t is not None and (best_t is None or t >= best_t):
+            best_t, best_i = t, i
+    return best_i if best_i >= 0 else last_raw
+
+
+def _answered_after(msgs, li, exclude_texts=None):
+    """True when a real page reply (not a Meta system note) came AFTER the
+    customer message at raw index `li`: by timestamp when both have one, else by
+    position (our own sends are stored with no timestamp, right after).
+    `exclude_texts`: normalised page texts to ignore (late echoes of replies
+    that were already sent BEFORE this message)."""
+    if li is None or li < 0 or li >= len(msgs or []):
+        return False
+    ut = _parse_msg_ts(msgs[li].get("ts"))
+    for j, m in enumerate(msgs):
+        if m.get("from") != "page" or _thread_msg_flag(m) == "system":
+            continue
+        if not ((m.get("text") or "").strip() or m.get("carousel")):
+            continue
+        if exclude_texts and " ".join((m.get("text") or "").split()) in exclude_texts:
+            continue
+        pt = _parse_msg_ts(m.get("ts"))
+        if pt is not None and ut is not None:
+            if pt >= ut - 2:
+                return True
+        elif j > li:
+            return True
+    return False
+
+
 def _delayed_price_autoreply(conv_id, page_id, sender_id, platform=""):
     """Resolve the price AND send it AFTER the delay — not at message time.
 
@@ -2789,16 +2836,9 @@ def _delayed_price_autoreply(conv_id, page_id, sender_id, platform=""):
                 if not _c:
                     return
                 msgs = _c.messages or []
-                # Index of the customer's LAST real (text/photo) message.
-                _lu = -1
-                for _i in range(len(msgs) - 1, -1, -1):
-                    _m = msgs[_i]
-                    if _m.get("from") == "user" and (
-                            (_m.get("text") or "").strip()
-                            or [u for u in (_m.get("images") or [])
-                                if u and u != "local"]):
-                        _lu = _i
-                        break
+                # Index of the customer's NEWEST real (text/photo) message — by
+                # TIMESTAMP (old history can be stored after it).
+                _lu = _latest_client_index(msgs)
                 # Already answered after it (human echo OR our own)? -> stop.
                 # BUT skip META'S OWN automated notes ("X a répondu à votre message
                 # de bienvenue", "Bonjour X ! Dites-nous comment...") — they arrive
@@ -2815,27 +2855,10 @@ def _delayed_price_autoreply(conv_id, page_id, sender_id, platform=""):
                     " ".join((_m.get("text") or "").split())
                     for _m in msgs[:_lu + 1]
                     if _m.get("from") == "page" and (_m.get("text") or "").strip())
-                # OUT-OF-ORDER ECHO guard: a page reply (esp. a human agent's) whose
-                # real ts is EARLIER than the customer's last message was sent
-                # BEFORE it — Meta re-delivered it late. It is not a reply to this
-                # message, so it must not count as "answered" (ts=''/unparseable =
-                # our own real-time send → still counts).
-                _clt = (_parse_msg_ts(msgs[_lu].get("ts"))
-                        if 0 <= _lu < len(msgs) else None)
-
-                def _not_ooo(_m):
-                    if _clt is None:
-                        return True
-                    _pe = _parse_msg_ts(_m.get("ts"))
-                    return not (_pe is not None and _pe < _clt - 2)
-
-                _answered = any(
-                    _m.get("from") == "page" and (_m.get("text") or "").strip()
-                    and _thread_msg_flag(_m) != "system"
-                    and " ".join((_m.get("text") or "").split()) not in _prior_page
-                    and _not_ooo(_m)
-                    for _m in msgs[_lu + 1:])
-                if _answered:
+                # Answered = a real reply AFTER that message: by timestamp (an
+                # out-of-order echo of an older reply has an older ts -> ignored),
+                # or, for our own no-timestamp sends, by position.
+                if _answered_after(msgs, _lu, _prior_page):
                     return
                 sp_id = MESSENGER_PAGE_TO_SALESPAGE.get(
                     str(_c.page_id or ""), MESSENGER_DEFAULT_SALESPAGE)
@@ -2960,31 +2983,14 @@ def _delayed_delivery_autoreply(conv_id, page_id, sender_id, platform=""):
             if not _c:
                 return
             msgs = _c.messages or []
-            _lu = -1
-            for _i in range(len(msgs) - 1, -1, -1):
-                _m = msgs[_i]
-                if _m.get("from") == "user" and (_m.get("text") or "").strip():
-                    _lu = _i
-                    break
+            _lu = _latest_client_index(msgs, need_text=True)  # newest, by date
             if _lu < 0:
                 return
             _prior_page = set(
                 " ".join((_m.get("text") or "").split())
                 for _m in msgs[:_lu + 1]
                 if _m.get("from") == "page" and (_m.get("text") or "").strip())
-            _clt = _parse_msg_ts(msgs[_lu].get("ts"))
-
-            def _not_ooo(_m):
-                if _clt is None:
-                    return True
-                _pe = _parse_msg_ts(_m.get("ts"))
-                return not (_pe is not None and _pe < _clt - 2)
-
-            if any(_m.get("from") == "page" and (_m.get("text") or "").strip()
-                   and _thread_msg_flag(_m) != "system"
-                   and " ".join((_m.get("text") or "").split()) not in _prior_page
-                   and _not_ooo(_m)
-                   for _m in msgs[_lu + 1:]):
+            if _answered_after(msgs, _lu, _prior_page):
                 return  # already answered
             # One send per customer message, even when several bubbles each
             # spawned a worker (or Meta delivered the event to several workers).
@@ -3032,43 +3038,15 @@ def _delayed_brain_autoreply(conv_id, page_id, sender_id, platform="", free=Fals
             if not _c:
                 return
             msgs = _c.messages or []
-            _lu = -1
-            for _i in range(len(msgs) - 1, -1, -1):
-                _m = msgs[_i]
-                if _m.get("from") == "user" and (
-                        (_m.get("text") or "").strip()
-                        or [u for u in (_m.get("images") or [])
-                            if u and u != "local"]):
-                    _lu = _i
-                    break
+            # The customer's NEWEST message by date (old history can be stored
+            # after it); answered = a real reply after it. Meta's own auto-notes
+            # and late echoes of older replies don't count (Khalil conv 95785).
+            _lu = _latest_client_index(msgs)
             _prior_page = set(
                 " ".join((_m.get("text") or "").split())
                 for _m in msgs[:_lu + 1]
                 if _m.get("from") == "page" and (_m.get("text") or "").strip())
-            # OUT-OF-ORDER guard (same as the price worker): Meta delivers its OWN
-            # auto-notes ("X a répondu à votre message de bienvenue", "Bonjour X !
-            # Dites-nous comment…") and late echoes as from="page" AFTER the
-            # customer's question in storage order, though their real ts is EARLIER.
-            # Without this they were counted as "already answered" and the brain
-            # stayed SILENT on a real FAQ/open-before-pay question (owner flagged it
-            # 2026-12-03, Khalil conv 95785). A page msg whose real ts is earlier
-            # than the customer's last message was sent BEFORE it -> not a reply.
-            _clt = (_parse_msg_ts(msgs[_lu].get("ts"))
-                    if 0 <= _lu < len(msgs) else None)
-
-            def _not_ooo(_m):
-                if _clt is None:
-                    return True
-                _pe = _parse_msg_ts(_m.get("ts"))
-                return not (_pe is not None and _pe < _clt - 2)
-
-            _answered = any(
-                _m.get("from") == "page" and (_m.get("text") or "").strip()
-                and _thread_msg_flag(_m) != "system"
-                and " ".join((_m.get("text") or "").split()) not in _prior_page
-                and _not_ooo(_m)
-                for _m in msgs[_lu + 1:])
-            if _answered:
+            if _answered_after(msgs, _lu, _prior_page):
                 return
             sp_id = MESSENGER_PAGE_TO_SALESPAGE.get(
                 str(_c.page_id or ""), MESSENGER_DEFAULT_SALESPAGE)
@@ -7953,15 +7931,10 @@ def _delayed_browse_autoreply(conv_id, page_id, sender_id, platform=""):
             if not _c:
                 return
             msgs = _c.messages or []
-            _lu = max((i for i, m in enumerate(msgs)
-                       if m.get("from") == "user" and (m.get("text") or "").strip()),
-                      default=-1)
+            _lu = _latest_client_index(msgs, need_text=True)  # newest, by date
             if _lu < 0:
                 return
-            if any(m.get("from") == "page" and ((m.get("text") or "").strip()
-                                                or m.get("carousel"))
-                   and _thread_msg_flag(m) != "system"
-                   for m in msgs[_lu + 1:]):
+            if _answered_after(msgs, _lu):
                 return  # someone already answered
             if not _cc.add("browse_reply:%s:%s" % (conv_id, msgs[_lu].get("mid") or _lu),
                            1, 3600):
@@ -8017,6 +7990,50 @@ _PICK_GENERIC = {"veste", "vest", "pull", "ensemble", "double", "face", "hoodie"
                  "bombers", "bomber"}
 
 
+def _offer_stock_facts(offer):
+    """[(colour, [sizes in stock]), ...] for an offer — the SAME family logic as
+    the order form (root product + its V2/V3 versions, colours merged by label,
+    units IN_STOCK or RETURNED). Colours with no stock are left out."""
+    from django.db.models import Q
+    from collections import OrderedDict
+    out = OrderedDict()
+    _order = ["XS", "S", "M", "L", "XL", "XXL", "XXXL", "2XL", "3XL"]
+    try:
+        for op in offer.products.select_related("product").all():
+            root = op.product.parent_product or op.product
+            fam = Product.objects.filter(
+                Q(id=root.id) | Q(parent_product=root)).prefetch_related("variants__units")
+            for p in fam:
+                for v in p.variants.all():
+                    col = (v.color_label or v.color_name or "").strip() or "Unique"
+                    sizes = out.setdefault(col, set())
+                    for u in v.units.all():
+                        if u.status in (ProductUnit.IN_STOCK, ProductUnit.RETURNED) and u.size:
+                            sizes.add(str(u.size).strip().upper())
+    except Exception:
+        return []
+    res = []
+    for col, sizes in out.items():
+        if sizes:
+            res.append((col, sorted(sizes, key=lambda s: (_order.index(s) if s in _order else 99, s))))
+    return res
+
+
+def _offer_facts_line(offer, page=None):
+    """One line of REAL facts about the product for luna's prompt."""
+    try:
+        price = offer.price_for_page(page) if page else offer.bundle_price
+        _p = "%s DT" % _fmt_price_dt(price)
+    except Exception:
+        _p = ""
+    facts = _offer_stock_facts(offer)
+    cols = "; ".join("%s (%s)" % (c, ", ".join(s)) for c, s in facts) or "inconnu"
+    desc = " ".join((getattr(offer, "description", "") or "").split())[:300]
+    return ("« %s » — prix %s + livraison %s DT — EN STOCK maintenant (couleur : "
+            "tailles) : %s%s" % (offer.name, _p, _LIVRAISON_FEE_DT, cols,
+                                 (" — description : " + desc) if desc else ""))
+
+
 def _carousel_pick(conv):
     """If the customer's latest messages answer the carousel we just sent
     (« 3ejbetni teltha », « el ferrari », « الأولى »), return the chosen Offer;
@@ -8024,6 +8041,13 @@ def _carousel_pick(conv):
     import re as _re
     from .models import Offer
     msgs = getattr(conv, "messages", None) or []
+    # Ignore OLD history the Graph poll may have stored after today's messages
+    # (anything dated > 3 days before the customer's newest message).
+    _li = _latest_client_index(msgs, need_text=True)
+    _ut = _parse_msg_ts(msgs[_li].get("ts")) if _li >= 0 else None
+    if _ut is not None:
+        msgs = [m for m in msgs
+                if not ((_parse_msg_ts(m.get("ts")) or _ut) < _ut - 3 * 86400)]
     texts, car = [], None
     for m in reversed(msgs):
         if m.get("from") == "system" or _thread_msg_flag(m) == "system":
@@ -12465,7 +12489,31 @@ def _ai_fallback_brain(conv, page=None, model=None, free=False):
                 _preorder_reply(_lgb, _ptb),
                 _preorder_reply(_lgb, _ptb, insist=True)))
         _deliv_line = ""
-    prompt = _pre + (("DÉLAI LIVRAISON (si le client demande QUAND ça arrive, réponds "
+    # The product the customer is talking about, with REAL colours / sizes in
+    # stock — so « chfih couleuret ? » / « famma L ? » get true answers
+    # (Rami Elkamel 2026-12-04: luna had no product data and answered off-topic).
+    _prod = ""
+    try:
+        _co = _conv_context_offer(conv)
+    except Exception:
+        _co = None
+    if _co is not None:
+        try:
+            from .models import SalesPage as _SPb
+            _pgb = _SPb.objects.filter(pk=MESSENGER_PAGE_TO_SALESPAGE.get(
+                str(getattr(conv, "page_id", "") or ""),
+                MESSENGER_DEFAULT_SALESPAGE)).first()
+            _prod = (
+                "PRODUIT DONT PARLE LE CLIENT (données RÉELLES du stock) : %s.\n"
+                "Pour une question de COULEUR, de TAILLE ou de disponibilité sur CE "
+                "produit, réponds UNIQUEMENT avec ces données : cite les couleurs "
+                "disponibles ; une couleur ou une taille absente de la liste n'est PAS "
+                "disponible maintenant (dis-le gentiment et propose ce qui existe). "
+                "Ne parle pas d'un autre produit comme si c'était celui-ci.\n\n"
+                % _offer_facts_line(_co, _pgb))
+        except Exception:
+            _prod = ""
+    prompt = _pre + _prod + (("DÉLAI LIVRAISON (si le client demande QUAND ça arrive, réponds "
                       "EXACTEMENT par : « %s »):\n\n" % _deliv_line) if _deliv_line
                      else "") + "Conversation:\n%s\n\nJSON:" % transcript
     errbox = []
@@ -12833,11 +12881,7 @@ def _delayed_postorder_followup(conv_id, page_id, sender_id, platform="", ack=Tr
             if not _c or not getattr(_c, "pending_order_id", None):
                 return
             msgs = _c.messages or []
-            _lu = -1
-            for _i in range(len(msgs) - 1, -1, -1):
-                if msgs[_i].get("from") == "user" and (msgs[_i].get("text") or "").strip():
-                    _lu = _i
-                    break
+            _lu = _latest_client_index(msgs, need_text=True)  # newest, by date
             if _lu < 0:
                 return
             _mid = msgs[_lu].get("mid") or str(_lu)
@@ -12856,11 +12900,7 @@ def _delayed_postorder_followup(conv_id, page_id, sender_id, platform="", ack=Tr
             # Reply only if nobody (human or another agent) answered since.
             _c.refresh_from_db(fields=["messages"])
             msgs = _c.messages or []
-            _last_user = max((i for i, m in enumerate(msgs) if m.get("from") == "user"),
-                             default=-1)
-            if any(m.get("from") == "page" and (m.get("text") or "").strip()
-                   and _thread_msg_flag(m) != "system"
-                   for m in msgs[_last_user + 1:]):
+            if _answered_after(msgs, _latest_client_index(msgs, need_text=True)):
                 return
             _ans = _demand_ack(_customer_lang(_c))
             if _messenger_send_text(page_id, sender_id, _ans, platform):
@@ -14078,6 +14118,12 @@ def api_debug_conv(request):
         data["delivery_agent"] = _delivery_agent(c, date_check="ai")
     except Exception as _de:
         data["delivery_agent"] = {"error": str(_de)[:200]}
+    # The product facts luna's brain receives for this conversation.
+    try:
+        _cof = _conv_context_offer(c)
+        data["product_facts"] = _offer_facts_line(_cof) if _cof else ""
+    except Exception as _pfe:
+        data["product_facts"] = "error: %s" % str(_pfe)[:150]
     # Browse carousel test (sends nothing): what « other models » would show.
     try:
         _bc, _bi, _br = _browse_carousel_for_conv(c)
