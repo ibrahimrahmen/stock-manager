@@ -2876,6 +2876,80 @@ def _delayed_price_autoreply(conv_id, page_id, sender_id, platform=""):
     threading.Thread(target=_worker, daemon=True).start()
 
 
+def _delayed_delivery_autoreply(conv_id, page_id, sender_id, platform=""):
+    """DELIVERY question whose text looks like it carries a DATE (« توصلني نهار
+    13 », « منيش في تونس »): run the delivery agent WITH luna's date check in the
+    background (keeps the webhook fast, and gives a voice note time to be
+    transcribed), then auto-send its reply — « noted, the team will call you the
+    12th or 13th » + a note on the order, or the usual promise when luna finds no
+    requested date. Silent if someone already answered after the customer's last
+    message, and sent once even if several messages spawned workers."""
+    import threading
+    import time as _t
+
+    def _worker():
+        try:
+            from django.core.cache import cache as _cc
+            from .models import MessengerConversation as _MC
+            _t.sleep(MESSENGER_AUTOREPLY_DELAY)
+            _c = _MC.objects.filter(pk=conv_id).first()
+            if not _c:
+                return
+            msgs = _c.messages or []
+            _lu = -1
+            for _i in range(len(msgs) - 1, -1, -1):
+                _m = msgs[_i]
+                if _m.get("from") == "user" and (_m.get("text") or "").strip():
+                    _lu = _i
+                    break
+            if _lu < 0:
+                return
+            _prior_page = set(
+                " ".join((_m.get("text") or "").split())
+                for _m in msgs[:_lu + 1]
+                if _m.get("from") == "page" and (_m.get("text") or "").strip())
+            _clt = _parse_msg_ts(msgs[_lu].get("ts"))
+
+            def _not_ooo(_m):
+                if _clt is None:
+                    return True
+                _pe = _parse_msg_ts(_m.get("ts"))
+                return not (_pe is not None and _pe < _clt - 2)
+
+            if any(_m.get("from") == "page" and (_m.get("text") or "").strip()
+                   and _thread_msg_flag(_m) != "system"
+                   and " ".join((_m.get("text") or "").split()) not in _prior_page
+                   and _not_ooo(_m)
+                   for _m in msgs[_lu + 1:]):
+                return  # already answered
+            # One send per customer message, even when several bubbles each
+            # spawned a worker (or Meta delivered the event to several workers).
+            _mid = msgs[_lu].get("mid") or str(_lu)
+            if not _cc.add("deliv_reply:%s:%s" % (conv_id, _mid), 1, 3600):
+                return
+            try:
+                _da = _delivery_agent(_c, date_check="ai", write_note=True)
+            except Exception:
+                _da = {"mode": "auto",
+                       "reply": _delivery_promise_tn(lang=_customer_lang(_c)) or ""}
+            if _da.get("mode") != "auto":
+                return  # propose / silent -> a human sends it from the wall
+            _ans = (_da.get("reply") or "").strip()
+            if not _ans:
+                return
+            if _messenger_send_text(page_id, sender_id, _ans, platform):
+                _c.refresh_from_db(fields=["messages"])
+                mm = _c.messages or []
+                mm.append({"from": "page", "text": _ans, "ts": "",
+                           "mid": "", "faq": _ans})
+                _c.messages = mm
+                _c.save(update_fields=["messages", "updated_at"])
+        except Exception:
+            pass
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
 def _delayed_brain_autoreply(conv_id, page_id, sender_id, platform=""):
     """Compute the LUNA brain reply AFTER the delay and auto-send it — used for
     AVAILABILITY / size questions, which the owner wants luna to answer naturally
@@ -3530,7 +3604,195 @@ def _exchange_agent(conv):
     return out
 
 
-def _delivery_agent(conv):
+# --- Requested delivery DATE (owner 2026-12-04) -------------------------------
+# A customer who says « توصلني نهار 13 », « je ne suis pas en Tunisie avant le
+# 12 », « livrez-moi dimanche » is NOT asking when it arrives — he is telling us
+# WHEN to deliver. The canned « lundi ou mardi » promise ignored him. luna reads
+# the thread and returns the wanted date; the agent then answers « noted, the
+# team will call you the 12th or 13th » and writes that on the order.
+
+_FR_WEEKDAYS = ["lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi",
+                "dimanche"]
+
+# Cheap pre-filter: luna only runs when the customer's latest messages contain
+# something date-like. A false positive just costs one cheap luna call.
+_DATE_CUE_WORDS = (
+    "نهار", "يوم", "الاحد", "الآحد", "الأحد", "الاثنين", "الإثنين", "الثلاثاء",
+    "الاربعاء", "الأربعاء", "الخميس", "الجمعة", "الجمعه", "السبت", "غدوة", "غدوا",
+    "بعد", "قبل", "الشهر", "جمعة", "تونس", "مسافر", "منيش", "مانيش", "موش موجود",
+    "نرجع", "nhar", "ghodwa", "ghadwa", "ba3d", "9bal", "jom3a", "sbet", "l7ad",
+    "a7ad", "lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi",
+    "dimanche", "semaine", "mois", "date", "voyage", "absent", "pas là",
+    "pas en tunisie", "retour le", "à partir", "a partir", "avant le",
+)
+
+
+def _tunis_today():
+    import datetime as _dt
+    try:
+        import zoneinfo as _zi
+        return _dt.datetime.now(_zi.ZoneInfo("Africa/Tunis")).date()
+    except Exception:
+        return _dt.date.today()
+
+
+def _recent_client_texts(conv, n_last=4):
+    """The customer's last consecutive messages (texts, chronological)."""
+    try:
+        ordered = _clean_conversation_messages(conv.messages or [])
+    except Exception:
+        ordered = list(conv.messages or [])
+    out = []
+    for m in reversed(ordered):
+        if m.get("from") == "system" or _thread_msg_flag(m) == "system":
+            continue
+        if m.get("from") != "user":
+            if out:
+                break
+            continue
+        t = (m.get("text") or "").strip()
+        if t:
+            out.append(t)
+        if len(out) >= n_last:
+            break
+    out.reverse()
+    return out
+
+
+def _delivery_date_cue(conv):
+    """True when the customer's latest messages look like they carry a date
+    (a number, a weekday, « نهار », « الشهر », « منيش في تونس »…)."""
+    import re as _re
+    txt = " ".join(_recent_client_texts(conv)).lower()
+    if not txt:
+        return False
+    if _re.search(r"\d", txt):
+        return True
+    return any(w in txt for w in _DATE_CUE_WORDS)
+
+
+def _delivery_date_request(conv, allow_ai=True):
+    """LUNA decides whether the CLIENT asks to be delivered on a SPECIFIC day (or
+    not before a date). Returns a datetime.date (strictly after today, within 60
+    days) or None. Cached per the client's messages, so the wall reuses the
+    webhook's answer; with allow_ai=False only the cache is read."""
+    import datetime as _dt
+    import hashlib as _hl
+    import json as _json
+    import re as _re
+    from django.core.cache import cache as _cc
+    try:
+        ordered = _clean_conversation_messages(conv.messages or [])
+    except Exception:
+        ordered = list(conv.messages or [])
+    lines, client_bits = [], []
+    for m in ordered[-14:]:
+        frm = m.get("from", "")
+        txt = (m.get("text") or "").strip()
+        if not txt or frm == "system" or _thread_msg_flag(m) == "system":
+            continue
+        who = "CLIENT" if frm == "user" else "NOUS"
+        if who == "CLIENT":
+            client_bits.append(txt)
+        lines.append("%s: %s" % (who, txt[:300]))
+    if not client_bits:
+        return None
+    key = "deliv_date:%s:%s" % (
+        getattr(conv, "pk", ""),
+        _hl.md5("\n".join(client_bits).encode("utf-8")).hexdigest())
+    cached = _cc.get(key)
+    if cached is not None:
+        try:
+            return _dt.date.fromisoformat(cached) if cached else None
+        except ValueError:
+            return None
+    if not allow_ai:
+        return None
+
+    today = _tunis_today()
+    cal = ", ".join("%s %s" % (_FR_WEEKDAYS[d.weekday()], d.strftime("%d/%m/%Y"))
+                    for d in (today + _dt.timedelta(days=i) for i in range(1, 46)))
+    system = (
+        "Tu lis la fin d'une conversation entre un client tunisien et la boutique "
+        "Barats (vêtements livrés à domicile, paiement à la livraison). Le client "
+        "écrit en tunisien (arabe ou latin), arabe ou français ; « 🎤 » = message "
+        "vocal transcrit. Décide UNIQUEMENT ceci : le CLIENT demande-t-il que sa "
+        "commande soit livrée un JOUR PRÉCIS, ou PAS AVANT une date (il est absent, "
+        "à l'étranger, en voyage jusqu'à…) ? Exemples OUI : « توصلني نهار 13 », "
+        "« nhebha tousel nhar el a7ad », « je suis à l'étranger jusqu'au 12 », "
+        "« livrez-moi après le 15 ». Exemples NON : il demande seulement QUAND ça "
+        "arrive (« wa9tech tousel ? », « 9adeh men nhar ? », « امتى توصل »), ou il "
+        "parle d'autre chose. Lis TOUS ses messages ensemble : s'il précise ou "
+        "corrige la date, garde la DERNIÈRE version. Trouve la date exacte avec le "
+        "calendrier fourni (un numéro de jour sans mois = la prochaine date avec ce "
+        "numéro ; un jour de semaine = le prochain). « pas avant X » ou « je rentre "
+        "le X » = la date X. Réponds en JSON STRICT sur une ligne : "
+        "{\"date\": \"AAAA-MM-JJ\", \"sur\": true} — ou {\"date\": \"\", "
+        "\"sur\": true} s'il ne demande pas de date. \"sur\": false si tu hésites.")
+    prompt = ("Aujourd'hui : %s %s.\nCalendrier des jours suivants : %s.\n\n"
+              "Conversation :\n%s" % (_FR_WEEKDAYS[today.weekday()],
+                                      today.strftime("%d/%m/%Y"), cal,
+                                      "\n".join(lines)))
+    try:
+        out = _agent_generate(prompt, max_tokens=2000, temperature=0.0,
+                              system=system, timeout=40)
+    except Exception:
+        out = ""
+    result = None
+    try:
+        mj = _re.search(r"\{.*\}", out or "", _re.S)
+        data = _json.loads(mj.group()) if mj else {}
+        ds = (data.get("date") or "").strip()
+        if ds and data.get("sur") is not False:
+            d = _dt.date.fromisoformat(ds)
+            if today < d <= today + _dt.timedelta(days=60):
+                result = d
+    except Exception:
+        result = None
+    if out:  # don't cache a failed/empty luna call — retry next time
+        _cc.set(key, result.isoformat() if result else "", 7 * 24 * 3600)
+    return result
+
+
+def _contact_days(wanted):
+    """The days the team should call: the day before + the day itself (only the
+    day itself when the day before is today or earlier)."""
+    import datetime as _dt
+    today = _tunis_today()
+    prev = wanted - _dt.timedelta(days=1)
+    return [prev, wanted] if prev > today else [wanted]
+
+
+def _fmt_days(days, sep):
+    today = _tunis_today()
+    same_month = all(d.month == today.month and d.year == today.year for d in days)
+    return sep.join(str(d.day) if same_month else d.strftime("%d/%m") for d in days)
+
+
+def _delivery_date_reply(lang, wanted):
+    """« Noted, we left a note for the team to call you the 12th or 13th »."""
+    days = _contact_days(wanted)
+    if lang == "fr":
+        return ("C'est noté 🤍 on a laissé une note à l'équipe pour te contacter "
+                "le %s, pour que ta commande arrive au bon moment."
+                % _fmt_days(days, " ou le "))
+    if lang == "ar":
+        return ("تمام، سجّلنا 🤍 حطّينا ملاحظة للفريق باش يكلّموك نهار %s "
+                "باش توصلك الكوموند في الوقت اللي تحب." % _fmt_days(days, " ولا "))
+    return ("Behi, c'est noté 🤍 7attina note lel équipe bech ykalmouk nhar %s "
+            "bech tousel el commande fel wa9t elli t7eb." % _fmt_days(days, " wala "))
+
+
+def _delivery_date_note(wanted):
+    """The note written on the order for the team (French)."""
+    days = _contact_days(wanted)
+    return ("📅 Le client demande la livraison le %s %s. Le contacter le %s "
+            "pour la livraison. (demande lue par luna dans la conversation)"
+            % (_FR_WEEKDAYS[wanted.weekday()], wanted.strftime("%d/%m"),
+               " ou le ".join(d.strftime("%d/%m") for d in days)))
+
+
+def _delivery_agent(conv, date_check="cache", write_note=False):
     """DELIVERY agent. Decides whether a delivery question is PRE-ORDER ('if I
     order now, when?') or TRACKING an order the customer already placed, then
     answers accordingly. Finds the order by phone (from the chat) + page (or the
@@ -3541,16 +3803,55 @@ def _delivery_agent(conv):
       - any other status (au magasin, livrée, injoignable, retour,
         retourné, annulée, …)     -> stay SILENT, a human handles it
 
-    Returns {reply, mode: 'auto'|'propose'|'silent', status, order_id, livreur}.
-    Never raises.
+    REQUESTED DATE first: if the customer asks to be delivered on a given day
+    (« توصلني نهار 13 », « je ne suis pas en Tunisie avant le 12 »), answer
+    « noted, the team will call you the 12th or 13th » instead of the canned
+    promise, and (write_note=True) write it on the order. date_check: 'ai' asks
+    luna, 'cache' only reuses luna's earlier answer (wall display), 'off' skips.
+
+    Returns {reply, mode: 'auto'|'propose'|'silent', status, order_id, livreur,
+    wanted_date}. Never raises.
     """
     from .models import Order
     lang = _customer_lang(conv)
     promise = _delivery_promise_tn(lang=lang) or ""
     out = {"reply": promise, "mode": "auto", "status": "none",
-           "order_id": None, "livreur": ""}
+           "order_id": None, "livreur": "", "wanted_date": ""}
 
     order = _find_order_for_conv(conv)
+    st = getattr(order, "status", None) if order is not None else None
+
+    # --- Requested delivery date -------------------------------------------
+    _date_ok_auto = {None, Order.NON_CONFIRMEE, Order.CONFIRMEE,
+                     Order.INJOIGNABLE, Order.RAPPELER}
+    _date_ok_propose = {Order.EN_COURS, Order.AU_MAGASIN}  # parcel already out
+    wanted = None
+    if date_check != "off" and (st in _date_ok_auto or st in _date_ok_propose):
+        try:
+            wanted = _delivery_date_request(conv, allow_ai=(date_check == "ai"))
+        except Exception:
+            wanted = None
+    if wanted is not None:
+        out["wanted_date"] = wanted.isoformat()
+        out["reply"] = _delivery_date_reply(lang, wanted)
+        if order is not None:
+            out["order_id"] = order.id
+            out["status"] = st
+        # No order yet -> we can't attach the note, so a human checks it first.
+        # Parcel already shipped -> a human arranges it with the livreur.
+        out["mode"] = ("auto" if (order is not None and st in _date_ok_auto)
+                       else "propose")
+        if write_note and order is not None:
+            try:
+                _note = _delivery_date_note(wanted)
+                _lbl = "🤖 luna · date livraison"
+                _prev = [e for e in (order.notes_log or [])
+                         if (e.get("by") or "") == _lbl]
+                if not _prev or (_prev[-1].get("text") or "") != _note:
+                    _write_luna_note_on_order(order, _note, by=_lbl)
+            except Exception:
+                pass
+        return out
 
     if order is None:
         return out  # PRE-ORDER: the window promise, auto
@@ -12932,7 +13233,7 @@ def api_debug_conv(request):
         "messages": _g(c, "messages", []),
     }
     try:
-        data["delivery_agent"] = _delivery_agent(c)
+        data["delivery_agent"] = _delivery_agent(c, date_check="ai")
     except Exception as _de:
         data["delivery_agent"] = {"error": str(_de)[:200]}
     try:
@@ -28358,12 +28659,29 @@ def api_messenger_webhook(request):
                             # the wall (don't auto-send). Any other status -> silent
                             # (a human handles au magasin / livrée / injoignable /
                             # retour / annulée).
+                            # If the customer's message looks like it carries a
+                            # DATE (« توصلني نهار 13 », « منيش في تونس »), luna
+                            # checks in the background whether he's asking for a
+                            # specific delivery day -> « noted, the team will call
+                            # you the 12th or 13th » + a note on the order (owner
+                            # 2026-12-04). Otherwise the instant answer, as before.
+                            _date_cue = False
                             try:
-                                _da = _delivery_agent(conv)
+                                _date_cue = _delivery_date_cue(conv)
                             except Exception:
-                                _da = {"mode": "auto",
-                                       "reply": _delivery_promise_tn(lang=_lang) or ""}
-                            _ans = _da.get("reply") or "" if _da.get("mode") == "auto" else ""
+                                _date_cue = False
+                            if _date_cue:
+                                _faq_fired = True
+                                _delayed_delivery_autoreply(
+                                    conv.id, page_id, sender_id, platform)
+                                _ans = ""
+                            else:
+                                try:
+                                    _da = _delivery_agent(conv)
+                                except Exception:
+                                    _da = {"mode": "auto",
+                                           "reply": _delivery_promise_tn(lang=_lang) or ""}
+                                _ans = _da.get("reply") or "" if _da.get("mode") == "auto" else ""
                         elif _dint == "exchange":
                             # EXCHANGE / return agent (Barats — the number 26200219
                             # is Barats'): tell the customer to CALL our line (open
