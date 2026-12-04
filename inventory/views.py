@@ -63,6 +63,7 @@ MESSENGER_PAGE_TO_SALESPAGE = {
     "859568317250953": 6,    # Primefit.tn         → PrimeFit
     "494370360430121": 10,   # Traffic.tn          → Traffic
     "938553302679435": 13,   # Coucou femme        → Coucou femme
+    "1348854238318876": 20,  # CampStore           → CampStore (migration 0126)
     # Instagram accounts (keyed by IG account id, same as FB pages)
     "17841474699259489": 3,  # @barats216 (IG)          → Barats
     "17841473682487619": 4,  # @next.generation216 (IG) → Next Generation
@@ -130,6 +131,11 @@ def _campaign_box(campaign_name, known_pages=None):
         return "—"
     for canon, lname in (known_pages or []):
         if lname and (norm == lname or norm.startswith(lname + " ")):
+            return canon
+    # Same name written with/without spaces ("Camp Store" vs page "CampStore").
+    _nospace = norm.replace(" ", "")
+    for canon, lname in (known_pages or []):
+        if lname and _nospace == lname.replace(" ", ""):
             return canon
     return " ".join((w[:1].upper() + w[1:]) for w in norm.split())
 
@@ -20669,7 +20675,7 @@ def api_bot_toggle(request):
 _REPLY_PAGES = {
     2: "Arrow SportsWear", 3: "Barats", 4: "Next Generation",
     5: "Handsome Collection", 6: "PrimeFit", 10: "Traffic",
-    13: "Coucou femme",
+    13: "Coucou femme", 20: "CampStore",
 }
 
 
