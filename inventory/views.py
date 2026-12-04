@@ -3793,6 +3793,232 @@ def _exchange_agent(conv):
     return out
 
 
+# --- MODIFY an order already placed (owner 2026-12-04) -------------------------
+# « rani 3det commande besm ahmed tlijani, ma tab3athhech, S sghir 3liya, XL
+# taillti » — the customer ALREADY ordered and wants to CHANGE it before it ships.
+# It used to be read as a new order (« send us address + phone ») or an exchange
+# (« call 26200219 »). This agent finds his order, notes the change for the team
+# and answers honestly.
+
+def _modify_request(conv, allow_ai=True):
+    """luna reads what the customer wants to change. Returns
+    {change, new_value, detail, name, phone} or {} — cached per his messages."""
+    import hashlib as _hl
+    import json as _json
+    from django.core.cache import cache as _cc
+    try:
+        ordered = _clean_conversation_messages(conv.messages or [])
+    except Exception:
+        ordered = list(conv.messages or [])
+    lines, client_bits = [], []
+    for m in ordered[-14:]:
+        frm = m.get("from", "")
+        txt = (m.get("text") or "").strip()
+        if not txt or frm == "system" or _thread_msg_flag(m) == "system":
+            continue
+        who = "CLIENT" if frm == "user" else "NOUS"
+        if who == "CLIENT":
+            client_bits.append(txt)
+        lines.append("%s: %s" % (who, txt[:300]))
+    if not client_bits:
+        return {}
+    key = "modify_req:%s:%s" % (getattr(conv, "pk", ""), _hl.md5(
+        "\n".join(client_bits).encode("utf-8")).hexdigest())
+    cached = _cc.get(key)
+    if cached is not None:
+        return cached
+    if not allow_ai:
+        return {}
+    system = (
+        "Le client a DÉJÀ passé une commande chez Barats (vêtements) et veut la "
+        "MODIFIER avant de la recevoir. Lis ses messages (tunisien/arabe/français) "
+        "et dis ce qu'il veut changer. S'il se corrige, garde la DERNIÈRE version. "
+        "N'invente rien. Réponds en JSON STRICT sur une ligne : {\"change\": "
+        "\"taille\"|\"couleur\"|\"adresse\"|\"numero\"|\"quantite\"|\"annulation\"|"
+        "\"autre\", \"new_value\": \"<nouvelle valeur, ex: XL, noir, l'adresse… "
+        "ou ''>\", \"detail\": \"<la modification en français, 1 ligne, ex: taille "
+        "S → XL>\", \"name\": \"<nom donné pour la commande ou ''>\", \"phone\": "
+        "\"<numéro à 8 chiffres donné ou ''>\"}")
+    try:
+        out = _agent_generate("Conversation :\n" + "\n".join(lines),
+                              max_tokens=1500, temperature=0.0, system=system,
+                              timeout=40)
+    except Exception:
+        out = ""
+    d = {}
+    try:
+        _t = (out or "").strip()
+        _i, _j = _t.find("{"), _t.rfind("}")
+        if _i >= 0 and _j > _i:
+            d = _json.loads(_t[_i:_j + 1])
+    except Exception:
+        d = {}
+    if not isinstance(d, dict):
+        d = {}
+    d = {k: (str(d.get(k) or "").strip())[:300]
+         for k in ("change", "new_value", "detail", "name", "phone")}
+    if out:
+        _cc.set(key, d, 7 * 24 * 3600)
+    return d
+
+
+def _find_order_by_name(conv, name):
+    """A RECENT order (last 5 days, still active) whose customer name contains
+    every word of `name` — only when exactly ONE matches (no guessing)."""
+    import datetime as _dt
+    from django.utils import timezone as _tz
+    from .models import Order
+    # Match on each word's first 5 letters: customers stretch names
+    # (« tlijanii » for Tlijani).
+    words = [w[:5] for w in (name or "").lower().split() if len(w) >= 3]
+    if not words:
+        return None
+    qs = Order.objects.filter(
+        created_at__gte=_tz.now() - _dt.timedelta(days=5),
+        status__in=[Order.NON_CONFIRMEE, Order.CONFIRMEE, Order.INJOIGNABLE,
+                    Order.RAPPELER, Order.EN_COURS, Order.AU_MAGASIN])
+    from django.db.models import Q
+    for w in words:
+        qs = qs.filter(Q(customer_name__icontains=w) | Q(customer__name__icontains=w))
+    hits = list(qs.order_by("-created_at")[:3])
+    return hits[0] if len(hits) == 1 else None
+
+
+def _modify_agent(conv, allow_ai=True, write_note=False):
+    """The customer wants to CHANGE an order he already placed. Returns
+    {reply, mode: 'auto'|'propose'|'silent', status, order_id, detail}.
+      - order not shipped yet -> note the change on the order + « c'est noté,
+        on change avant l'envoi » (AUTO); a CANCELLATION -> PROPOSE (human).
+      - already shipped (en cours / au magasin) -> PROPOSE « once received, call
+        26200219 for the exchange ».
+      - delivered / paid -> the exchange agent's answer.
+      - no order found -> ask the phone number he ordered with (AUTO)."""
+    from .models import Order
+    lang = _customer_lang(conv)
+    req = _modify_request(conv, allow_ai=allow_ai) or {}
+    change = (req.get("change") or "").lower()
+    newv = (req.get("new_value") or "").strip()
+    detail = (req.get("detail") or "").strip()
+    out = {"reply": "", "mode": "silent", "status": "none", "order_id": None,
+           "detail": detail}
+    order = None
+    try:
+        order = _find_order_for_conv(conv)
+    except Exception:
+        order = None
+    if order is None and req.get("phone"):
+        try:
+            from .models import Customer
+            _cu = Customer.objects.filter(phone=_extract_tn_phone(req["phone"]) or "").first()
+            if _cu:
+                order = _cu.orders.order_by("-created_at").first()
+        except Exception:
+            order = None
+    if order is None and req.get("name"):
+        try:
+            order = _find_order_by_name(conv, req["name"])
+        except Exception:
+            order = None
+    if order is None:
+        out["mode"] = "auto"
+        out["reply"] = {
+            "fr": "D'accord 🤍 envoie-nous le numéro de téléphone avec lequel tu as "
+                  "passé la commande, pour qu'on fasse la modification.",
+            "ar": "باهي 🤍 ابعثلنا نومرو التليفون اللي عديت بيه الكوموند باش "
+                  "نبدلوها."}.get(lang, "Behi 🤍 ab3athelna noumrou téléphone elli "
+                                        "3addit bih el commande bech nbadlouha.")
+        return out
+    st = order.status
+    out.update(order_id=order.id, status=st)
+    _not_shipped = {Order.NON_CONFIRMEE, Order.CONFIRMEE, Order.INJOIGNABLE,
+                    Order.RAPPELER}
+    if write_note and detail and st in (_not_shipped | {Order.EN_COURS,
+                                                       Order.AU_MAGASIN}):
+        try:
+            _write_luna_note_on_order(
+                order, "✏️ Modification demandée par le client : %s" % detail,
+                by="🤖 luna · modification")
+        except Exception:
+            pass
+    if st in _not_shipped:
+        if change == "annulation":
+            out["mode"] = "propose"
+            out["reply"] = {"fr": "C'est noté 🤍 l'équipe te contacte pour ça.",
+                            "ar": "تمام 🤍 الفريق باش يكلمك على هذا."}.get(
+                lang, "Behi 🤍 el équipe bech tkalmek 3la hedhi.")
+            return out
+        out["mode"] = "auto"
+        if change == "taille" and newv:
+            out["reply"] = {
+                "fr": "C'est noté 🤍 on change la taille en %s avant l'envoi." % newv,
+                "ar": "تمام، سجّلنا 🤍 نبدلولك القياس لـ %s قبل ما تتبعث الكوموند." % newv,
+            }.get(lang, "Behi, c'est noté 🤍 nbadlou el taille l %s 9bal ma tetb3ath "
+                        "el commande." % newv)
+        else:
+            out["reply"] = {
+                "fr": "C'est noté 🤍 on ajoute la modification à ta commande avant "
+                      "l'envoi.",
+                "ar": "تمام، سجّلنا 🤍 حطّينا التبديل على الكوموند متاعك قبل ما تتبعث.",
+            }.get(lang, "Behi, c'est noté 🤍 7attina el modification 3al commande "
+                        "mte3ek 9bal ma tetb3ath.")
+        return out
+    if st in (Order.EN_COURS, Order.AU_MAGASIN):
+        out["mode"] = "propose"
+        out["reply"] = {
+            "fr": "Ta commande est déjà partie 🤍 dès que tu la reçois, appelle-nous "
+                  "au %s (10h–16h) et on fait l'échange." % _EXCHANGE_NUMBER,
+            "ar": "الكوموند تبعثت 🤍 كي توصلك كلّمنا على %s (من 10 للـ16) "
+                  "ونبدلولك." % _EXCHANGE_NUMBER,
+        }.get(lang, "El commande tb3athet 🤍 ki touslek kallemna 3al %s (mel 10 lel "
+                    "16h) w nbadloulek." % _EXCHANGE_NUMBER)
+        return out
+    if st in (Order.LIVREE, Order.PAYEE):
+        try:
+            return dict(_exchange_agent(conv), detail=detail)
+        except Exception:
+            return out
+    return out  # annulée / retour / … -> a human
+
+
+def _delayed_modify_autoreply(conv_id, page_id, sender_id, platform=""):
+    """Run the modification agent in the background (luna reads the change),
+    write the note, and auto-send only its 'auto' reply — once per message,
+    and only if nobody answered meanwhile."""
+    import threading
+    import time as _t
+
+    def _worker():
+        try:
+            from django.core.cache import cache as _cc
+            from .models import MessengerConversation as _MC
+            _t.sleep(MESSENGER_AUTOREPLY_DELAY)
+            _c = _MC.objects.filter(pk=conv_id).first()
+            if not _c:
+                return
+            msgs = _c.messages or []
+            _lu = _latest_client_index(msgs, need_text=True)
+            if _lu < 0 or _answered_after(msgs, _lu):
+                return
+            if not _cc.add("modify_reply:%s:%s" % (conv_id, msgs[_lu].get("mid") or _lu),
+                           1, 3600):
+                return
+            _ma = _modify_agent(_c, allow_ai=True, write_note=True)
+            if _ma.get("mode") != "auto" or not (_ma.get("reply") or "").strip():
+                return
+            _ans = _ma["reply"].strip()
+            if _messenger_send_text(page_id, sender_id, _ans, platform):
+                _c.refresh_from_db(fields=["messages"])
+                mm = _c.messages or []
+                mm.append({"from": "page", "text": _ans, "ts": "", "mid": "",
+                           "faq": _ans})
+                _c.messages = mm
+                _c.save(update_fields=["messages", "updated_at"])
+        except Exception:
+            pass
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
 # --- Requested delivery DATE (owner 2026-12-04) -------------------------------
 # A customer who says « توصلني نهار 13 », « je ne suis pas en Tunisie avant le
 # 12 », « livrez-moi dimanche » is NOT asking when it arrives — he is telling us
@@ -11588,6 +11814,7 @@ _AI_DECIDER_INTENTS = {
     "price": ("price", "🏷️ prix"), "availability": ("availability", "📦 dispo"),
     "product": ("product", "🖼️ produit"), "delivery": ("delivery", "🚚 livraison"),
     "order": ("order", "📝 commande"), "exchange": ("exchange", "🔁 échange"),
+    "modify": ("modify", "✏️ modification"),
     "feedback": ("feedback", "💬 avis"),
     "faq": ("faq", "🤖 FAQ"), "greeting": ("greeting", "👋 bonjour"),
     "react": ("react", "❤️ réaction"),
@@ -11964,7 +12191,16 @@ def _classify_intent_ai(conv):
         "« nkammel el commande », « نكمّل الكومند », « نشري / nchri » = order. "
         "ATTENTION: « n3addi » SEUL après un prix veut dire « je veux commander » "
         "(order), SAUF si la vraie question est QUAND ça arrive (alors delivery).\n"
-        "exchange = le client veut ÉCHANGER / RETOURNER / se faire REMBOURSER, "
+        "modify = le client a DÉJÀ PASSÉ sa commande (« 3addit / 3adit / 3det "
+        "commande », « rani 3addit », « taw 3addit », « commandit », « عديت "
+        "كومند », « besm <nom> ») et veut la CHANGER AVANT de la recevoir : la "
+        "TAILLE (« S sghir 3liya, n7eb XL »), la couleur, l'adresse, le numéro, la "
+        "quantité, ou l'ANNULER / « ma tab3athhech » / « stanna ma tab3athch ». "
+        "Ce n'est PAS order (il a déjà commandé) ni exchange (il n'a pas encore "
+        "reçu le colis). S'il précise ensuite la nouvelle valeur (« lé, XL "
+        "taillti »), c'est toujours modify.\n"
+        "exchange = le client veut ÉCHANGER / RETOURNER / se faire REMBOURSER un "
+        "article déjà REÇU, "
         "OU — TRÈS IMPORTANT — il SIGNALE UN DÉFAUT / un PROBLÈME sur l'article "
         "REÇU, MÊME sans dire le mot « échange ». Un défaut doit être résolu, ce "
         "n'est pas un simple avis. Défauts = couture/col/manche DE TRAVERS ou "
@@ -12160,7 +12396,7 @@ def _classify_intent(conv):
         except Exception:
             _ai_ph = None
         if (not _ai_ph) or _ai_ph[0] not in ("delivery", "exchange",
-                                             "feedback"):
+                                             "feedback", "modify"):
             return ("price", "🏷️ prix")
     # OPEN-BEFORE-PAYING ("n7l l colis 9bl ma n5alles ?") -> the FAQ reassurance,
     # NEVER the delivery date. Odd spellings used to miss the keyword list and get
@@ -12398,6 +12634,12 @@ def _ai_fallback_brain(conv, page=None, model=None, free=False):
         "wants_order=true et laisse reply vide (\"\"). Le système enverra lui-même "
         "la phrase FIXE qui demande la taille, l'adresse et le numéro. Tu ne dois "
         "JAMAIS réécrire cette demande toi-même. "
+        "MODIFICATION (TRÈS IMPORTANT) : si le client a DÉJÀ passé sa commande "
+        "(« 3addit commande », « besm <nom> ») et veut CHANGER la taille, la "
+        "couleur, l'adresse ou ANNULER avant de la recevoir, ce n'est PAS une "
+        "nouvelle commande : wants_order=false, NE redemande JAMAIS adresse / "
+        "numéro / taille. Mets needs_human=true et résume la modification "
+        "(ex: « veut changer la taille S → XL de sa commande »). "
         "RE-ENGAGEMENT (TRÈS IMPORTANT) : juge le client sur son état LE PLUS "
         "RÉCENT, pas sur une hésitation passée. S'il a DONNÉ ses infos de commande "
         "(nom, adresse, numéro, taille, couleur), c'est une COMMANDE ACTIVE qu'il "
@@ -13573,6 +13815,18 @@ def api_conversations_live(request):
                     delivery_reply = _da.get("reply") or ""
             except Exception:
                 delivery_reply = ""
+        modify_reply = ""
+        modify_status = ""
+        modify_detail = ""
+        if intk == "modify":
+            try:
+                _ma = _modify_agent(c, allow_ai=True)  # luna's read is cached
+                modify_status = _ma.get("status") or ""
+                modify_detail = _ma.get("detail") or ""
+                if _ma.get("mode") in ("auto", "propose"):
+                    modify_reply = _ma.get("reply") or ""
+            except Exception:
+                modify_reply = ""
         feedback_reply = ""
         if intk == "feedback":
             try:
@@ -13654,6 +13908,9 @@ def api_conversations_live(request):
             "order_stuck": order_stuck,
             "delivery_reply": delivery_reply,
             "delivery_status": delivery_status,
+            "modify_reply": modify_reply,
+            "modify_status": modify_status,
+            "modify_detail": modify_detail,
             "feedback_reply": feedback_reply,
             "availability_reply": availability_reply,
             "carousel": carousel,
@@ -29659,6 +29916,19 @@ def api_messenger_webhook(request):
                                     _da = {"mode": "auto",
                                            "reply": _delivery_promise_tn(lang=_lang) or ""}
                                 _ans = _da.get("reply") or "" if _da.get("mode") == "auto" else ""
+                        elif _dint == "modify" and _price_only_on:
+                            # The customer wants to CHANGE an order he already
+                            # placed (size / colour / address / cancel) before it
+                            # ships — not a new order, not an exchange. luna reads
+                            # the change in the background, notes it on the order
+                            # and answers (owner 2026-12-04, ahmed_tlijany).
+                            _faq_fired = True
+                            try:
+                                _delayed_modify_autoreply(conv.id, page_id,
+                                                          sender_id, platform)
+                            except Exception:
+                                pass
+                            _ans = ""
                         elif _dint == "exchange":
                             # EXCHANGE / return agent (Barats — the number 26200219
                             # is Barats'): tell the customer to CALL our line (open

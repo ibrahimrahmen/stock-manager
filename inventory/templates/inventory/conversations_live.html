@@ -302,9 +302,10 @@ wall.addEventListener('click', async (e)=>{
   }catch(err){ btn.textContent='❌ erreur réseau'; btn.disabled=false; }
 });
 const ACTION={price:'🏷️ agent prix',availability:'📦 agent dispo',
-  exchange:'🔁 agent échange (bientôt)',delivery:'🚚 réponse délai',
-  order:'📝 capture commande',product:'🖼️ carrousel produits (bientôt)',
-  faq:'🤖 agent FAQ',greeting:'👋 accueil',other:'💬 un humain'};
+  exchange:'🔁 agent échange',delivery:'🚚 réponse délai',
+  modify:'✏️ agent modification',
+  order:'📝 capture commande',product:'🖼️ carrousel / luna libre',
+  faq:'🤖 agent FAQ',greeting:'👋 accueil',other:'💬 luna libre'};
 // Product carousel proposal (image + name + price), sent on 📤.
 function carouselHtml(r){
   let h='<div class="sg s-ok">🖼️ Carrousel produit : '+r.carousel.length+' article(s)</div>';
@@ -343,6 +344,13 @@ function footer(r){
     if(r.delivery_reply) return _st+'<div class="sg s-ok">🤖 '+esc(r.delivery_reply)+'</div>'+sendBtn(r.id,r.delivery_reply);
     // au magasin / livrée / injoignable / retour … -> luna stays silent, human handles
     return _st+'<div class="sg s-rt">👤 livraison — à traiter par un humain</div>';
+  }
+  if(r.intent==='modify'){
+    const _mL={none:'commande introuvable',non_confirmee:'commande non confirmée',confirmee:'commande confirmée',en_cours:'déjà expédiée',au_magasin:'au magasin',livree:'livrée',payee:'payée',injoignable:'injoignable',annulee:'annulée'};
+    const _mh=(r.modify_detail?('<div class="srcline">✏️ '+esc(r.modify_detail)+'</div>'):'')
+      +(r.modify_status?('<div class="srcline">📦 '+esc(_mL[r.modify_status]||r.modify_status)+'</div>'):'');
+    if(r.modify_reply) return _mh+'<div class="sg s-ok">🤖 '+esc(r.modify_reply)+'</div>'+sendBtn(r.id,r.modify_reply);
+    return _mh+'<div class="sg s-rt">👤 modification — à traiter par un humain</div>';
   }
   if(r.intent==='feedback' && r.feedback_reply) return '<div class="sg s-ok">🤖 '+esc(r.feedback_reply)+'</div>'+sendBtn(r.id,r.feedback_reply);
   if(r.intent==='order'){
