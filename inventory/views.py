@@ -19411,6 +19411,28 @@ def ads_offers_dashboard(request):
     offers = list(Offer.objects.filter(is_active=True).order_by("name"))
     pages = list(SalesPage.objects.filter(is_active=True).order_by("name"))
 
+    # Known page names (canonical, lowercased), longest first so the most
+    # specific page wins when one name is a prefix of another (Arrow < Arrow.tn).
+    # Used to box campaigns by their "<Page> | <Offre>" prefix.
+    _known_pages = sorted(
+        (((p.name or "").strip(), (p.name or "").strip().lower()) for p in pages),
+        key=lambda t: len(t[1]), reverse=True,
+    )
+    # Barats.tn campaigns (owner 2026-12-04): their order count is EXACTLY what
+    # Meta reports as Achats — Barats.tn sells on its own website, so there is no
+    # DM to capture and Meta's purchase count is the reference. A campaign is
+    # Barats.tn if it is in the Barats.tn box (name prefix) or marked as the
+    # Barats.tn carousel.
+    barats_camp_ids = {
+        a.id for a in ads
+        if a.attribution == Ad.ATTR_BARATS
+        or _campaign_box(a.campaign_name, _known_pages).lower() == "barats.tn"
+    }
+    # Pool of Barats.tn-page orders not credited to another campaign (captured to
+    # a Barats.tn campaign, or organic). Meta's Achats are taken out of this pool.
+    barats_pool_n = 0
+    barats_pool_rev = Decimal("0")
+
     # Map each (offer_id, page_id) -> ad, and offer_id -> ad (any page), so an
     # order can be attributed to the FIRST linked ad found. Used for real-margin
     # profit: the whole order's net (total − delivery) goes to one ad, casquette
@@ -19526,7 +19548,12 @@ def ads_offers_dashboard(request):
             if _cv.matched_ad_id and _cv.matched_ad_id in ad_ids_visible:
                 _cap_ad_id = _cv.matched_ad_id
                 break
-        if _cap_ad_id is not None:
+        if _cap_ad_id is not None and _cap_ad_id in barats_camp_ids:
+            # Barats.tn campaign: its count comes from Meta's Achats (after the
+            # loop), so the order joins the Barats.tn pool instead.
+            barats_pool_n += 1
+            barats_pool_rev += order_net
+        elif _cap_ad_id is not None:
             # Captured directly from the conversation's ad reference.
             camp_orders[_cap_ad_id] += 1
             camp_rev[_cap_ad_id] += order_net
@@ -19553,6 +19580,11 @@ def ads_offers_dashboard(request):
                 _fb = fallback_bucket[_key]
                 _fb["n"] += 1
                 _fb["rev"] += order_net
+            elif is_barats:
+                # Barats.tn website order with no captured ad: pooled; Meta's
+                # Achats are taken from this pool, the rest goes to organic.
+                barats_pool_n += 1
+                barats_pool_rev += order_net
             else:
                 organic_orders += 1
                 organic_rev += order_net
@@ -19597,22 +19629,10 @@ def ads_offers_dashboard(request):
                 barats_rev += rev
 
     # --- Credit the pooled uncaptured ("website") orders to the campaigns
-    # sharing each (offer, page) link, CAPPED by Meta PURCHASES.
-    #
-    # Owner's rule (2026-12-04): a website order has no DM to capture, so we
-    # must not assume every uncaptured order of a product came from an ad — many
-    # are organic/direct sales that no campaign drove. Meta tells us how many
-    # purchases each campaign actually drove, so:
-    #   * each campaign is credited at most its Meta purchases;
-    #   * the group credits at most the sum of its campaigns' Meta purchases;
-    #   * any leftover pooled orders (more orders than ads drove) fall to
-    #     Organique, because they were not ad-driven.
-    # Counts use largest-remainder apportionment weighted by Meta purchases;
-    # revenue follows the counts; credited as manual (📌).
-    #
-    # Fallback: if NO campaign in the group has any Meta purchase (e.g. a COD
-    # pixel that never fires a Purchase event), we cannot cap — split the whole
-    # pool evenly, as before, so ad campaigns are not silently zeroed. ---
+    # sharing each (offer, page) link. The whole pool is credited; when several
+    # campaigns share the link it is split between them weighted by their Meta
+    # purchases (largest-remainder counts, revenue follows counts, 📌). If none
+    # has a Meta purchase, split evenly. ---
     for (offer_id, pg), fb in fallback_bucket.items():
         cand = (offer_page_to_ads.get((offer_id, pg), []) if pg is not None
                 else offer_nopage_to_ads.get(offer_id, []))
@@ -19642,6 +19662,25 @@ def ads_offers_dashboard(request):
             camp_orders[a.id] += c
             camp_rev[a.id] += (rev * Decimal(c) / Decimal(n)) if n else Decimal("0")
             camp_manual[a.id] += c
+
+    # --- Barats.tn: each campaign gets EXACTLY Meta's Achats (owner 2026-12-04).
+    # Revenue = Achats × the average net value of a Barats.tn order in our
+    # system for the period. Those orders are taken out of the Barats.tn pool so
+    # they aren't also counted in Organique; whatever is left of the pool is
+    # organic. If Meta reports more Achats than we have Barats.tn orders, the
+    # campaigns still show Meta's exact number and organic Barats.tn is 0. ---
+    barats_unit_rev = (barats_pool_rev / Decimal(barats_pool_n)) if barats_pool_n else Decimal("0")
+    barats_meta_total = 0
+    for a in ads:
+        if a.id not in barats_camp_ids:
+            continue
+        mp = max(int(getattr(a, "meta_purchases", 0) or 0), 0)
+        camp_orders[a.id] = mp
+        camp_rev[a.id] = barats_unit_rev * Decimal(mp)
+        barats_meta_total += mp
+    barats_taken = min(barats_meta_total, barats_pool_n)
+    organic_orders += barats_pool_n - barats_taken
+    organic_rev += barats_pool_rev - barats_unit_rev * Decimal(barats_taken)
 
     total_spend = Decimal("0")
 
@@ -19829,6 +19868,8 @@ def ads_offers_dashboard(request):
             # Meta's own purchase count for this campaign (pixel). The 📌 website
             # orders are capped by this, so showing it explains the number.
             "meta_purchases": int(getattr(a, "meta_purchases", 0) or 0),
+            # Barats.tn: orders = exactly Meta's Achats (not our capture).
+            "meta_exact": a.id in barats_camp_ids,
             # Offer(s) this campaign is linked to (for the owner to verify the
             # attribution). Each: name + page label ("@ Page" or "toutes pages").
             "linked_offers": [
@@ -19856,12 +19897,7 @@ def ads_offers_dashboard(request):
     # box "Next Gen"). Campaigns are grouped by that prefix, NOT by the captured
     # page, so a campaign lands in its intended box even if its orders came in
     # through a different FB page. Box totals = sum of its campaigns. ---
-    # Known page names (canonical, lowercased), longest first so the most
-    # specific page wins when one name is a prefix of another (Arrow < Arrow.tn).
-    _known_pages = sorted(
-        (((p.name or "").strip(), (p.name or "").strip().lower()) for p in pages),
-        key=lambda t: len(t[1]), reverse=True,
-    )
+    # (_known_pages is built at the top of the view.)
     _pbd = {}
     for r in camp_rows:
         box = _campaign_box(r["ad"].campaign_name, _known_pages)
