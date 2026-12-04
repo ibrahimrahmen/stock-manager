@@ -12364,7 +12364,10 @@ def _brain_new_demand(conv, existing_note=""):
         "de livraison (« a partir mn 15:30 », « ba3d el 3asr », « nhar el sebt »), "
         "« appelez-moi après… », un détail d'adresse, une préférence, une demande "
         "à transmettre ? Un simple « ok », « merci », une question, ou une info déjà "
-        "dans la note = PAS nouvelle. N'invente rien. Réponds en JSON STRICT sur une "
+        "dans la note = PAS nouvelle. N'invente rien. Tunisien : « l3achiya / "
+        "aacheya / العشية » = l'APRÈS-MIDI (pas le soir) ; « sbe7 / الصباح » = le "
+        "matin ; « lil / الليل » = le soir ; « mzeya / مزية » = s'il vous plaît "
+        "(une faveur). Écris l'heure telle que le client la donne. Réponds en JSON STRICT sur une "
         "ligne : {\"nouvelle\": true|false, \"note\": \"<note COMPLÈTE mise à jour = "
         "anciennes demandes + la nouvelle, en français, 1 à 4 lignes courtes>\"}")
     prompt = ("NOTE ACTUELLE : « %s »\n\nDERNIERS MESSAGES DU CLIENT :\n%s\n\n"
