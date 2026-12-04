@@ -167,7 +167,7 @@ select{background:var(--surface2);color:var(--text);border:0.5px solid var(--bor
           <td>{{ r.ad.campaign_name }}{% if r.status and r.status != 'ACTIVE' %}<span class="status-badge sb-other">{{ r.status }}</span>{% endif %}</td>
           <td class="link-cell" data-ad="{{ r.ad.id }}" data-defpage="{{ r.default_page_id }}" data-pairs="{% for lo in r.linked_offers %}{{ lo.offer_id }}:{{ lo.page_id }}{% if not forloop.last %},{% endif %}{% endfor %}">{% for lo in r.linked_offers %}<span class="pill pill-blue pill-edit" data-idx="{{ forloop.counter0 }}" onclick="editLink(this)" title="Cliquer pour changer l'offre">{{ lo.name }}{% if lo.page %} @ {{ lo.page }}{% endif %} ✎</span>{% empty %}<span class="pill pill-warn pill-edit" data-idx="" onclick="editLink(this)" title="Cliquer pour choisir l'offre">à lier ✎</span>{% endfor %}</td>
           <td class="num">{{ r.spend|floatformat:2 }} DT</td>
-          <td class="num">{{ r.orders }}{% if r.manual_orders %} <span class="pill pill-blue" title="commandes site (sans pub captée) créditées par le lien offre+page">📌{{ r.manual_orders }}</span>{% endif %}{% if r.meta_exact %} <span class="pill pill-ok" title="Barats.tn : nombre = Achats déclarés par Meta pour cette campagne (exact)">Meta</span>{% elif r.meta_purchases %} <span class="pill pill-muted" title="achats déclarés par Meta/Converty (inclut les abandons) — info seulement">🛒{{ r.meta_purchases }}</span>{% endif %}</td>
+          <td class="num">{{ r.orders }}{% if r.captured_orders %} <span class="pill pill-blue" title="captées par Messenger — campagne pas encore liée à une offre">💬{{ r.captured_orders }}</span>{% endif %}{% if r.meta_exact %} <span class="pill pill-ok" title="Barats.tn : nombre = Achats déclarés par Meta pour cette campagne (exact)">Meta</span>{% elif r.meta_purchases %} <span class="pill pill-muted" title="achats déclarés par Meta/Converty (inclut les abandons) — info seulement">🛒{{ r.meta_purchases }}</span>{% endif %}</td>
           <td class="num">{{ r.revenue|floatformat:2 }} DT</td>
           <td class="num cpo">{% if r.cpo %}{{ r.cpo|floatformat:3 }} DT{% else %}—{% endif %}</td>
           <td class="num {% if r.profit < 0 %}neg{% else %}pos{% endif %}">{{ r.profit|floatformat:2 }} DT</td>
@@ -219,7 +219,7 @@ select{background:var(--surface2);color:var(--text);border:0.5px solid var(--bor
           <td>{{ r.ad.campaign_name }}</td>
           <td class="link-cell" data-ad="{{ r.ad.id }}" data-defpage="{{ r.default_page_id }}" data-pairs="{% for lo in r.linked_offers %}{{ lo.offer_id }}:{{ lo.page_id }}{% if not forloop.last %},{% endif %}{% endfor %}">{% for lo in r.linked_offers %}<span class="pill pill-blue pill-edit" data-idx="{{ forloop.counter0 }}" onclick="editLink(this)" title="Cliquer pour changer l'offre">{{ lo.name }}{% if lo.page %} @ {{ lo.page }}{% endif %} ✎</span>{% empty %}<span class="pill pill-warn pill-edit" data-idx="" onclick="editLink(this)" title="Cliquer pour choisir l'offre">à lier ✎</span>{% endfor %}</td>
           <td class="num">{{ r.spend|floatformat:2 }} DT</td>
-          <td class="num">{{ r.orders }}{% if r.manual_orders %} <span class="pill pill-blue" title="commandes site (sans pub captée) créditées par le lien offre+page">📌{{ r.manual_orders }}</span>{% endif %}{% if r.meta_exact %} <span class="pill pill-ok" title="Barats.tn : nombre = Achats déclarés par Meta pour cette campagne (exact)">Meta</span>{% elif r.meta_purchases %} <span class="pill pill-muted" title="achats déclarés par Meta/Converty (inclut les abandons) — info seulement">🛒{{ r.meta_purchases }}</span>{% endif %}</td>
+          <td class="num">{{ r.orders }}{% if r.captured_orders %} <span class="pill pill-blue" title="captées par Messenger — campagne pas encore liée à une offre">💬{{ r.captured_orders }}</span>{% endif %}{% if r.meta_exact %} <span class="pill pill-ok" title="Barats.tn : nombre = Achats déclarés par Meta pour cette campagne (exact)">Meta</span>{% elif r.meta_purchases %} <span class="pill pill-muted" title="achats déclarés par Meta/Converty (inclut les abandons) — info seulement">🛒{{ r.meta_purchases }}</span>{% endif %}</td>
           <td class="num">{{ r.revenue|floatformat:2 }} DT</td>
           <td class="num cpo">{% if r.cpo %}{{ r.cpo|floatformat:3 }} DT{% else %}—{% endif %}</td>
           <td class="num {% if r.profit < 0 %}neg{% else %}pos{% endif %}">{{ r.profit|floatformat:2 }} DT</td>
@@ -331,8 +331,9 @@ select{background:var(--surface2);color:var(--text);border:0.5px solid var(--bor
   {% endif %}
 
   <p class="muted" style="margin-top:14px;">
-    Attribution directe : chaque commande est rattachée à la campagne d'où le client est réellement venu (référence captée). Coût/cmd = dépense de la campagne ÷ ses commandes captées.
-    Les commandes sans pub (organiques, partages, site web) sont dans « Organique / sans pub ».
+    Commandes d'une campagne = le <b>TOTAL</b> de son offre sur sa page dans <a href="{% url 'stats_offres' %}">Statistiques › Offres</a> (même période ; la page vient du lien, sinon du préfixe « Page | … » du nom). Plusieurs campagnes sur la même offre + page se partagent ce total selon leurs achats Meta.
+    <b>Barats.tn</b> : nombre = Achats déclarés par Meta (<span class="pill pill-ok">Meta</span>). 💬 = captées par Messenger pour une campagne pas encore liée.
+    Coût/cmd = dépense ÷ commandes. Le reste est dans « Organique / sans pub ».
   </p>
 </div>
 

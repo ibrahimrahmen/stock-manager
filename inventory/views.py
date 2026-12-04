@@ -19428,10 +19428,6 @@ def ads_offers_dashboard(request):
         if a.attribution == Ad.ATTR_BARATS
         or _campaign_box(a.campaign_name, _known_pages).lower() == "barats.tn"
     }
-    # Pool of Barats.tn-page orders not credited to another campaign (captured to
-    # a Barats.tn campaign, or organic). Meta's Achats are taken out of this pool.
-    barats_pool_n = 0
-    barats_pool_rev = Decimal("0")
 
     # Map each (offer_id, page_id) -> ad, and offer_id -> ad (any page), so an
     # order can be attributed to the FIRST linked ad found. Used for real-margin
@@ -19439,12 +19435,6 @@ def ads_offers_dashboard(request):
     # and all, since that ad's campaign brought the customer.
     offer_page_to_ad = {}   # (offer_id, page_id) -> ad  (page-specific links)
     offer_nopage_to_ad = {} # offer_id -> ad           (links with no page set)
-    # ALL ads per key (not just the first), so uncaptured orders for an offer+page
-    # served by SEVERAL campaigns can be SPLIT between them (by Meta purchases)
-    # instead of dumped on one. offer_page_to_ad keeps "first ad" for the legacy
-    # real-margin path below; the *_ads maps drive the split fallback.
-    offer_page_to_ads = defaultdict(list)   # (offer_id, page_id) -> [ad, ...]
-    offer_nopage_to_ads = defaultdict(list) # offer_id -> [ad, ...]
     ad_real_margin = {a.id: Decimal("0") for a in ads}  # net revenue attributed
     ad_own_offers = {a.id: set() for a in ads}          # offer ids the ad is linked to
     ad_extras = {a.id: defaultdict(int) for a in ads}   # extra offer name -> qty
@@ -19454,10 +19444,8 @@ def ads_offers_dashboard(request):
         for lk in a.links.all():
             if lk.sales_page_id:
                 offer_page_to_ad.setdefault((lk.offer_id, lk.sales_page_id), a)
-                offer_page_to_ads[(lk.offer_id, lk.sales_page_id)].append(a)
             else:
                 offer_nopage_to_ad.setdefault(lk.offer_id, a)
-                offer_nopage_to_ads[lk.offer_id].append(a)
             ad_own_offers[a.id].add(lk.offer_id)
 
     # Qualifying orders created in the range, with their offer lines + page.
@@ -19495,32 +19483,7 @@ def ads_offers_dashboard(request):
     page_rev = defaultdict(lambda: Decimal("0"))
     barats_qty = 0
     barats_rev = Decimal("0")
-    # DIRECT per-campaign attribution (the new model): attribute each order to
-    # the campaign the customer actually came from, captured on the
-    # conversation referral (conv.matched_ad). Independent of offer links.
     ad_ids_visible = {a.id for a in ads}
-    # Map campaign NAME -> ad id, so an order can be attributed by the captured
-    # campaign name even when conv.matched_ad was never set (it's only written at
-    # order-creation time and often stays empty -> orders were leaking to organic).
-    name_to_ad = {}
-    for a in ads:
-        if a.campaign_name:
-            name_to_ad.setdefault(a.campaign_name.strip().lower(), a.id)
-    camp_orders = defaultdict(int)                      # ad_id -> order count
-    camp_rev = defaultdict(lambda: Decimal("0"))       # ad_id -> net revenue
-    camp_page_count = defaultdict(int)                 # (ad_id, page_id) -> count
-    camp_manual = defaultdict(int)                     # ad_id -> orders credited by a MANUAL Offre->campagne override (capture was empty)
-    # Uncaptured orders that match a manual Offre+Page link are pooled here, then
-    # SPLIT after the loop across the campaigns sharing that link, weighted by
-    # each campaign's Meta purchases (so two campaigns selling the same product
-    # don't dump every website order onto one). Key: (offer_id, page_id|None).
-    fallback_bucket = defaultdict(lambda: {"n": 0, "rev": Decimal("0")})
-    page_ad_orders = defaultdict(int)                  # page_id -> ad-driven orders
-    page_ad_rev = defaultdict(lambda: Decimal("0"))
-    page_org_orders = defaultdict(int)                 # page_id -> organic orders
-    page_org_rev = defaultdict(lambda: Decimal("0"))
-    organic_orders = 0
-    organic_rev = Decimal("0")
     for o in q_orders:
         page_id = o.sales_page_id
         page_name = (o.sales_page.name if o.sales_page else "").strip().lower()
@@ -19531,65 +19494,8 @@ def ads_offers_dashboard(request):
         # customer bought (incl. unrelated items) counts, since that campaign
         # brought them. An order is attributed to at most one ad.
         order_net = (o.total or Decimal("0")) - (o.delivery_fee or Decimal("0"))
-        # --- DIRECT attribution: one order -> the campaign it came from ---
-        # Prefer the captured campaign NAME (resolved name, then ad-title), and
-        # fall back to a stored matched_ad. Name-matching catches the many orders
-        # whose matched_ad was never written.
-        _cap_ad_id = None
-        for _cv in o.messenger_conversations.all():
-            _nm = (getattr(_cv, "source_campaign_name", "") or "").strip().lower()
-            if _nm and _nm in name_to_ad:
-                _cap_ad_id = name_to_ad[_nm]
-                break
-            _nm2 = (getattr(_cv, "source_campaign", "") or "").strip().lower()
-            if _nm2 and _nm2 in name_to_ad:
-                _cap_ad_id = name_to_ad[_nm2]
-                break
-            if _cv.matched_ad_id and _cv.matched_ad_id in ad_ids_visible:
-                _cap_ad_id = _cv.matched_ad_id
-                break
-        if _cap_ad_id is not None and _cap_ad_id in barats_camp_ids:
-            # Barats.tn campaign: its count comes from Meta's Achats (after the
-            # loop), so the order joins the Barats.tn pool instead.
-            barats_pool_n += 1
-            barats_pool_rev += order_net
-        elif _cap_ad_id is not None:
-            # Captured directly from the conversation's ad reference.
-            camp_orders[_cap_ad_id] += 1
-            camp_rev[_cap_ad_id] += order_net
-            camp_page_count[(_cap_ad_id, page_id)] += 1
-            page_ad_orders[page_id] += 1
-            page_ad_rev[page_id] += order_net
-        else:
-            # MANUAL OVERRIDE fallback: no ad ref captured (website purchases have
-            # no DM). If one of the order's offers has a manual link, POOL this
-            # order by that (offer, page) key — it is split across the sharing
-            # campaigns after the loop (by Meta purchases). Page-specific link
-            # wins over a page-less one. Otherwise it is organic.
-            _key = None
-            for _oo in o.order_offers.all():
-                if not _oo.offer_id:
-                    continue
-                if (_oo.offer_id, page_id) in offer_page_to_ads:
-                    _key = (_oo.offer_id, page_id)
-                    break
-                if _oo.offer_id in offer_nopage_to_ads:
-                    _key = (_oo.offer_id, None)
-                    break
-            if _key is not None:
-                _fb = fallback_bucket[_key]
-                _fb["n"] += 1
-                _fb["rev"] += order_net
-            elif is_barats:
-                # Barats.tn website order with no captured ad: pooled; Meta's
-                # Achats are taken from this pool, the rest goes to organic.
-                barats_pool_n += 1
-                barats_pool_rev += order_net
-            else:
-                organic_orders += 1
-                organic_rev += order_net
-                page_org_orders[page_id] += 1
-                page_org_rev[page_id] += order_net
+        # (Per-campaign order counts are computed AFTER this loop, from the same
+        # numbers as Statistiques > Offres — see "CAMPAIGN ORDERS" below.)
         attributed_ad = None
         for oo in o.order_offers.all():
             if not oo.offer_id:
@@ -19628,24 +19534,115 @@ def ads_offers_dashboard(request):
                 barats_qty += qty
                 barats_rev += rev
 
-    # --- Credit the pooled uncaptured ("website") orders to the campaigns
-    # sharing each (offer, page) link. The whole pool is credited; when several
-    # campaigns share the link it is split between them weighted by their Meta
-    # purchases (largest-remainder counts, revenue follows counts, 📌). If none
-    # has a Meta purchase, split evenly. ---
-    for (offer_id, pg), fb in fallback_bucket.items():
-        cand = (offer_page_to_ads.get((offer_id, pg), []) if pg is not None
-                else offer_nopage_to_ads.get(offer_id, []))
-        cand = [a for a in cand if a.id in ad_ids_visible]
-        n = fb["n"]
-        rev = fb["rev"]
-        if not cand:
-            organic_orders += n
-            organic_rev += rev
+    # ===================== CAMPAIGN ORDERS (owner 2026-12-04) =====================
+    # Counted from the SAME numbers as Statistiques > Offres, column TOTAL: every
+    # unit of an offer ordered in our system in the period (any status, test
+    # orders excluded, same business-day window), per (offer, page).
+    #   * Non-Barats.tn campaign linked to an offer -> TOTAL of (offer, page).
+    #     The page is the link's page; if the link has none, the page named by
+    #     the campaign prefix ("Traffic | Veste Ferrari" -> Traffic); if that
+    #     isn't a known page either, the offer on any page (except Barats.tn).
+    #     Several campaigns on the same (offer, page) share it, weighted by
+    #     their Meta purchases (even split if none has any).
+    #     Only campaigns that SPENT in the period claim orders.
+    #   * Barats.tn campaign -> exactly Meta's Achats (see below).
+    #   * Campaign not linked yet -> units of orders whose Messenger conversation
+    #     captured that campaign (DM ads), so it isn't blank before linking.
+    #   * Everything else -> Organique.
+    try:
+        import zoneinfo as _zi
+        _tz = _zi.ZoneInfo("Africa/Tunis")
+    except Exception:
+        _tz = timezone.get_current_timezone()
+    _win_start, _ = _business_day_bounds(start, _tz)
+    _, _win_end = _business_day_bounds(end, _tz)
+    st_orders = (Order.objects
+                 .filter(created_at__gte=_win_start, created_at__lt=_win_end,
+                         sent_to_test__isnull=True)
+                 .prefetch_related("order_offers", "messenger_conversations"))
+
+    page_by_lname = {(p.name or "").strip().lower(): p.id for p in pages}
+    barats_tn_page_id = page_by_lname.get("barats.tn")
+    name_to_ad = {}
+    for a in ads:
+        if a.campaign_name:
+            name_to_ad.setdefault(a.campaign_name.strip().lower(), a.id)
+
+    claim_page = defaultdict(list)   # (offer_id, page_id) -> [ad, ...]
+    claim_any = defaultdict(list)    # offer_id -> [ad, ...] (no page known)
+    linked_ids = set()
+    for a in ads:
+        if a.id in barats_camp_ids:
             continue
-        # Meta purchases are used ONLY to split the pool between campaigns that
-        # share the same offer+page — never to cap it (owner 2026-12-04: Converty
-        # counts abandoned orders as purchases, so that number isn't a truth).
+        lks = list(a.links.all())
+        if not lks:
+            continue
+        linked_ids.add(a.id)
+        if not ((a.spend or Decimal("0")) > 0):
+            continue  # didn't run in this period -> claims nothing
+        box_pid = page_by_lname.get(_campaign_box(a.campaign_name, _known_pages).lower())
+        for lk in lks:
+            pid = lk.sales_page_id or box_pid
+            if pid:
+                claim_page[(lk.offer_id, pid)].append(a)
+            else:
+                claim_any[lk.offer_id].append(a)
+
+    def _captured_ad(order):
+        for _cv in order.messenger_conversations.all():
+            for _nm in ((getattr(_cv, "source_campaign_name", "") or ""),
+                        (getattr(_cv, "source_campaign", "") or "")):
+                _nm = _nm.strip().lower()
+                if _nm and _nm in name_to_ad:
+                    return name_to_ad[_nm]
+            if _cv.matched_ad_id and _cv.matched_ad_id in ad_ids_visible:
+                return _cv.matched_ad_id
+        return None
+
+    camp_orders = defaultdict(int)                  # ad_id -> units
+    camp_rev = defaultdict(lambda: Decimal("0"))   # ad_id -> offer revenue
+    camp_captured = defaultdict(int)               # ad_id -> units from DM capture (unlinked campaigns)
+    organic_orders = 0
+    organic_rev = Decimal("0")
+    buckets = {}                                    # tuple(ad ids) -> {"ads","n","rev"}
+    barats_pool_n = 0
+    barats_pool_rev = Decimal("0")
+    for o in st_orders:
+        pid = o.sales_page_id
+        _cap = "unset"
+        for oo in o.order_offers.all():
+            if not oo.offer_id:
+                continue
+            q = oo.quantity or 1
+            r = (oo.bundle_price or Decimal("0")) * q
+            cand = claim_page.get((oo.offer_id, pid))
+            if not cand and pid != barats_tn_page_id:
+                cand = claim_any.get(oo.offer_id)
+            if cand:
+                key = tuple(a.id for a in cand)
+                b = buckets.setdefault(key, {"ads": cand, "n": 0, "rev": Decimal("0")})
+                b["n"] += q
+                b["rev"] += r
+                continue
+            if pid is not None and pid == barats_tn_page_id:
+                barats_pool_n += q
+                barats_pool_rev += r
+                continue
+            if _cap == "unset":
+                _cap = _captured_ad(o)
+            if (_cap is not None and _cap not in linked_ids
+                    and _cap not in barats_camp_ids):
+                camp_orders[_cap] += q
+                camp_rev[_cap] += r
+                camp_captured[_cap] += q
+                continue
+            organic_orders += q
+            organic_rev += r
+
+    # Split each shared (offer, page) total between its campaigns by Meta
+    # purchases (largest remainder; revenue follows the counts).
+    for b in buckets.values():
+        cand, n, rev = b["ads"], b["n"], b["rev"]
         weights = [max(int(getattr(a, "meta_purchases", 0) or 0), 0) for a in cand]
         if sum(weights) <= 0:
             weights = [1] * len(cand)
@@ -19661,14 +19658,12 @@ def ads_offers_dashboard(request):
                 continue
             camp_orders[a.id] += c
             camp_rev[a.id] += (rev * Decimal(c) / Decimal(n)) if n else Decimal("0")
-            camp_manual[a.id] += c
 
-    # --- Barats.tn: each campaign gets EXACTLY Meta's Achats (owner 2026-12-04).
-    # Revenue = Achats × the average net value of a Barats.tn order in our
-    # system for the period. Those orders are taken out of the Barats.tn pool so
-    # they aren't also counted in Organique; whatever is left of the pool is
-    # organic. If Meta reports more Achats than we have Barats.tn orders, the
-    # campaigns still show Meta's exact number and organic Barats.tn is 0. ---
+    # --- Barats.tn: each campaign gets EXACTLY Meta's Achats. Revenue = Achats ×
+    # the average value of a Barats.tn unit in our system for the period. Those
+    # units are taken out of the Barats.tn pool so they aren't also counted in
+    # Organique; the rest of the pool is organic. If Meta reports more Achats
+    # than we have, campaigns still show Meta's number and organic Barats.tn = 0.
     barats_unit_rev = (barats_pool_rev / Decimal(barats_pool_n)) if barats_pool_n else Decimal("0")
     barats_meta_total = 0
     for a in ads:
@@ -19864,7 +19859,8 @@ def ads_offers_dashboard(request):
             "cpo": (spend / n) if n else None,
             "profit": rev - spend,
             "status": a.effective_status or "",
-            "manual_orders": camp_manual.get(a.id, 0),
+            # Units counted from Messenger capture (campaign not linked yet).
+            "captured_orders": camp_captured.get(a.id, 0),
             # Meta's own purchase count for this campaign (pixel). The 📌 website
             # orders are capped by this, so showing it explains the number.
             "meta_purchases": int(getattr(a, "meta_purchases", 0) or 0),
