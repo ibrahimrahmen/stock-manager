@@ -29824,6 +29824,23 @@ def api_messenger_webhook(request):
                         pass
 
 
+                # BARATS: « LUNA LIBRE » REPLACES THE OLD GENERAL BOT (owner
+                # 2026-12-04). Any message no agent claimed (e.g. intent
+                # 'product') used to reach _bot_reply, which ignores luna's rules
+                # and context (Rami Elkamel: « 3ejbetni teltha » after a veste
+                # carousel -> answered about Ensemble Velour). Now luna answers it
+                # when she understood and is sure, else it stays on the wall.
+                # Setting _faq_fired also skips the old bot carousel + bot below.
+                if (_price_only_on and _bot_on and _gates_ok and not _faq_fired
+                        and not _price_q and not _reply_dup and not is_echo
+                        and ((text or "").strip() or images)):
+                    try:
+                        _faq_fired = True
+                        _delayed_brain_autoreply(conv.id, page_id, sender_id,
+                                                 platform, free=True)
+                    except Exception:
+                        pass
+
                 # send a horizontal carousel of matching products instead of a
                 # text reply. Only for real questions, not order data.
                 _carousel_sent = False
