@@ -3560,6 +3560,148 @@ def _find_order_for_conv(conv):
     return order
 
 
+# --- TEST / PRODUCTION products (pre-order) — owner 2026-12-04 -----------------
+# A product in the Testing -> Production workflow (ProductTest) is advertised and
+# ordered BEFORE it exists. Customers keep ordering it during testing and even
+# while it's being produced. luna used to treat it like a stocked product
+# (« ghodwa bech nkalmouk 3al confirmation », « Monday or Tuesday »), the customer
+# waited, came back « makalmtounich », and got « ba3ed chwaya » again. These
+# helpers recognise such a product and give an honest pre-order answer instead.
+
+_PREORDER_INSIST_KWS = (
+    "à peu près", "a peu pres", "apeu pres", "environ", "approximativement",
+    "ta9riban", "ta9riben", "t9riban", "تقريبا", "تقريباً", "قدّاش من نهار",
+    "قداش من نهار", "9adeh men nhar", "9adech men nhar", "ch7al men nhar",
+    "makalmtounich", "ma kalmtounich", "makalmtonich", "ما كلمتونيش",
+    "ماكلمتونيش", "ما كلّمتونيش", "wa9tech", "wa9teh", "وقتاش", "امتى",
+)
+_PREORDER_MARKERS = ("نحضّرو فيه", "نحضرو فيه", "n7adhrou fih",
+                     "en cours de préparation", "en préparation")
+
+
+def _conv_test_product(conv, order=None):
+    """Return the ProductTest (status TESTING or PRODUCTION) this conversation /
+    order is about, or None. Checked in order:
+      1) the order was moved to a test by the team (Order.sent_to_test);
+      2) the customer's photo was identified as that test (conv.identified_offer);
+      3) the AD photo the customer came from = the test's Facebook post (fbid);
+      4) the product named in the campaign (« Page | <produit> ») matches a test
+         name confidently AND better than any real offer.
+    Never raises."""
+    import re as _re
+    from .models import ProductTest, Offer
+    _active = (ProductTest.TESTING, ProductTest.PRODUCTION)
+    try:
+        if order is None:
+            order = _find_order_for_conv(conv)
+    except Exception:
+        order = None
+    try:
+        if order is not None and getattr(order, "sent_to_test_id", None):
+            pt = order.sent_to_test
+            if pt is not None and pt.status in _active:
+                return pt
+    except Exception:
+        pass
+    try:
+        tests = list(ProductTest.objects.filter(status__in=_active))
+    except Exception:
+        tests = []
+    if not tests:
+        return None
+    # 2) photo identified as a test product
+    _idf = (getattr(conv, "identified_offer", "") or "").strip().lower()
+    if _idf:
+        for pt in tests:
+            if (pt.name or "").strip().lower() == _idf:
+                return pt
+    # 3) the ad's photo = the test's Facebook post photo
+    _fb = {}
+    for pt in tests:
+        m = _re.search(r"fbid=(\d{8,})", pt.facebook_link or "")
+        if m:
+            _fb[m.group(1)] = pt
+    if _fb:
+        for m in (getattr(conv, "messages", None) or []):
+            raw = m.get("raw") if isinstance(m, dict) else None
+            acd = (raw or {}).get("ads_context_data") or {}
+            blob = " ".join(str(acd.get(k) or "") for k in ("photo_url", "post_id"))
+            for fid in _re.findall(r"\d{12,}", blob):
+                if fid in _fb:
+                    return _fb[fid]
+    # 4) product named in the campaign
+    camp = ((getattr(conv, "source_campaign_name", "") or "")
+            or (getattr(conv, "source_campaign", "") or "")).strip()
+    if camp:
+        pname = _campaign_offer_name(camp) or camp
+        try:
+            best_t, st, conf_t = _fuzzy_offer_match(pname, tests)
+        except Exception:
+            best_t, st, conf_t = None, 0.0, False
+        if best_t is not None and conf_t:
+            try:
+                _offers = list(Offer.objects.filter(is_active=True).only("id", "name"))
+                best_o, so, conf_o = _fuzzy_offer_match(pname, _offers)
+            except Exception:
+                best_o, so, conf_o = None, 0.0, False
+            if best_o is None or not conf_o or st > so:
+                return best_t
+    return None
+
+
+def _preorder_insists(conv):
+    """True when we ALREADY told this customer it's a pre-order, or he asks for an
+    approximate time / says nobody called — then he gets the rough delay."""
+    for m in (getattr(conv, "messages", None) or []):
+        if m.get("from") == "page" and any(
+                k in (m.get("text") or "") for k in _PREORDER_MARKERS):
+            return True
+    try:
+        txt = " ".join(_recent_client_texts(conv)).lower()
+    except Exception:
+        txt = ""
+    return any(k in txt for k in _PREORDER_INSIST_KWS)
+
+
+def _preorder_reply(lang, pt, insist=False, received=False):
+    """Honest pre-order line. First time: no date. If he insists: ~2 weeks while
+    the product is in TESTING, ~1 week once it's in PRODUCTION. received=True
+    opens with « we received your order » (the order-capture confirmation)."""
+    from .models import ProductTest
+    in_prod = getattr(pt, "status", "") == ProductTest.PRODUCTION
+    if insist:
+        if lang == "fr":
+            return ("Environ %s 🤍 c'est un nouveau modèle en cours de préparation, "
+                    "ta commande est bien enregistrée et on t'appelle dès qu'il est "
+                    "prêt." % ("une semaine" if in_prod else "2 semaines"))
+        if lang == "ar":
+            return ("تقريبا %s 🤍 هذا موديل جديد قاعدين نحضّرو فيه، الكوموند متاعك "
+                    "مسجّلة ونكلّموك أول ما يكون جاهز." % ("جمعة" if in_prod else "جمعتين"))
+        return ("Ta9riban %s 🤍 hedha modèle jdid 9a3dine n7adhrou fih, commandtek "
+                "msajla w nkalmouk awel ma ykoun jehez." % ("jem3a" if in_prod else "jem3tin"))
+    if lang == "fr":
+        out = ("%sc'est un nouveau modèle en cours de préparation 🤍 ta commande "
+               "est bien enregistrée, on t'appelle dès qu'il est prêt."
+               % ("Nous avons bien reçu votre commande, " if received else ""))
+    elif lang == "ar":
+        return ("%sهذا موديل جديد قاعدين نحضّرو فيه 🤍 الكوموند متاعك مسجّلة "
+                "ونكلّموك أول ما يكون جاهز." % ("وصلنا طلبك، " if received else ""))
+    else:
+        out = ("%shedha modèle jdid 9a3dine n7adhrou fih 🤍 commandtek msajla w "
+               "nkalmouk awel ma ykoun jehez." % ("Wselna talabek, " if received else ""))
+    return out[:1].upper() + out[1:]
+
+
+def _preorder_note(pt):
+    """Note for the team on the order."""
+    from .models import ProductTest
+    st = ("PRODUCTION" if getattr(pt, "status", "") == ProductTest.PRODUCTION
+          else "TEST")
+    return ("🧪 Produit en %s : « %s ». Le client a été prévenu que c'est une "
+            "précommande (on l'appelle dès que c'est prêt). Pensez à envoyer la "
+            "commande au test." % (st, pt.name))
+
+
 # --- Exchange / return agent --------------------------------------------------
 # Barats' exchange line (also the WhatsApp number). Open 10:00–16:00 Africa/Tunis.
 _EXCHANGE_NUMBER = "26200219"
@@ -3889,6 +4031,25 @@ def _delivery_agent(conv, date_check="cache", write_note=False):
 
     order = _find_order_for_conv(conv)
     st = getattr(order, "status", None) if order is not None else None
+
+    # --- TEST / PRODUCTION product = pre-order -----------------------------
+    # Not shipped yet and the product doesn't exist in stock: never promise a
+    # call tomorrow or a delivery day. Honest pre-order line (first time no
+    # date; if he insists, ~2 weeks in testing / ~1 week in production).
+    _preorder_ok = {None, Order.NON_CONFIRMEE, Order.CONFIRMEE,
+                    Order.INJOIGNABLE, Order.RAPPELER}
+    if st in _preorder_ok:
+        try:
+            _pt = _conv_test_product(conv, order=order)
+        except Exception:
+            _pt = None
+        if _pt is not None:
+            out.update(reply=_preorder_reply(lang, _pt,
+                                             insist=_preorder_insists(conv)),
+                       mode="auto", status=st or "none",
+                       order_id=getattr(order, "id", None),
+                       preorder=_pt.name)
+            return out
 
     # --- Requested delivery date -------------------------------------------
     _date_ok_auto = {None, Order.NON_CONFIRMEE, Order.CONFIRMEE,
@@ -11862,9 +12023,31 @@ def _ai_fallback_brain(conv, page=None, model=None, free=False):
         _deliv_line = _delivery_promise_tn(lang=_customer_lang(conv))
     except Exception:
         _deliv_line = ""
-    prompt = (("DÉLAI LIVRAISON (si le client demande QUAND ça arrive, réponds "
-               "EXACTEMENT par : « %s »):\n\n" % _deliv_line) if _deliv_line
-              else "") + "Conversation:\n%s\n\nJSON:" % transcript
+    # TEST / PRODUCTION product (pre-order): never the normal delay / « on
+    # t'appelle demain » — give luna the honest pre-order lines instead.
+    _pre = ""
+    try:
+        _ptb = _conv_test_product(conv)
+    except Exception:
+        _ptb = None
+    if _ptb is not None:
+        from .models import ProductTest as _PTb
+        _lgb = _customer_lang(conv)
+        _pre = (
+            "PRÉCOMMANDE (TRÈS IMPORTANT) : ce client a commandé / demande « %s », "
+            "un NOUVEAU modèle encore en %s — il n'existe PAS encore en stock. Ne "
+            "promets JAMAIS un appel demain, une confirmation bientôt ni une date "
+            "de livraison. S'il demande quand ça arrive, ou pourquoi on ne l'a pas "
+            "appelé, réponds EXACTEMENT : « %s ». S'il INSISTE pour savoir à peu "
+            "près quand, réponds EXACTEMENT : « %s ».\n\n" % (
+                _ptb.name,
+                "PRODUCTION" if _ptb.status == _PTb.PRODUCTION else "TEST",
+                _preorder_reply(_lgb, _ptb),
+                _preorder_reply(_lgb, _ptb, insist=True)))
+        _deliv_line = ""
+    prompt = _pre + (("DÉLAI LIVRAISON (si le client demande QUAND ça arrive, réponds "
+                      "EXACTEMENT par : « %s »):\n\n" % _deliv_line) if _deliv_line
+                     else "") + "Conversation:\n%s\n\nJSON:" % transcript
     errbox = []
     # When the owner switched the agent to OpenAI, the sales reply runs on GPT —
     # even if a caller passed a Claude model override (that override was only a
@@ -29358,7 +29541,19 @@ def api_messenger_webhook(request):
                                         from django.core.cache import cache as _cc3
                                         if (_order_is_complete(_c)
                                                 and _cc3.add("reassure_sent:%s" % cid, 1, 86400)):
-                                            _rea = _order_reassure_tn(lang=_customer_lang(_c))
+                                            _lgr = _customer_lang(_c)
+                                            _rea = _order_reassure_tn(lang=_lgr)
+                                            # TEST / PRODUCTION -> pre-order line
+                                            # (with the rough delay if he insists).
+                                            try:
+                                                _ptr = _conv_test_product(
+                                                    _c, order=_c.pending_order)
+                                            except Exception:
+                                                _ptr = None
+                                            if _ptr is not None:
+                                                _rea = _preorder_reply(
+                                                    _lgr, _ptr,
+                                                    insist=_preorder_insists(_c))
                                             if _messenger_send_text(pg, sn, _rea, plat):
                                                 _mm = _c.messages or []
                                                 _mm.append({"from": "page", "text": _rea,
@@ -29387,7 +29582,18 @@ def api_messenger_webhook(request):
                                     except Exception:
                                         pass
                                     _c.refresh_from_db()
-                                    _conf = _order_confirm_tn(lang=_customer_lang(_c))
+                                    _lgc = _customer_lang(_c)
+                                    _conf = _order_confirm_tn(lang=_lgc)
+                                    # TEST / PRODUCTION product -> honest pre-order
+                                    # line instead of « on t'appelle demain ».
+                                    try:
+                                        _ptc = _conv_test_product(
+                                            _c, order=_c.pending_order)
+                                    except Exception:
+                                        _ptc = None
+                                    if _ptc is not None:
+                                        _conf = _preorder_reply(_lgc, _ptc,
+                                                                received=True)
                                     if _messenger_send_text(pg, sn, _conf, plat):
                                         _c.auto_replied = True
                                         _mm = _c.messages or []
@@ -29396,6 +29602,13 @@ def api_messenger_webhook(request):
                                                     "autoreply": True})
                                         _c.messages = _mm
                                         _c.save(update_fields=["messages", "auto_replied", "updated_at"])
+                                    if _ptc is not None and _c.pending_order:
+                                        try:
+                                            _write_luna_note_on_order(
+                                                _c.pending_order, _preorder_note(_ptc),
+                                                by="🤖 luna · précommande")
+                                        except Exception:
+                                            pass
                                     # Order complete -> scan for SPECIAL DEMANDS
                                     # (wanted delivery day, "call after 2pm",
                                     # travelling, address instructions...) and drop
@@ -29505,7 +29718,15 @@ def api_messenger_webhook(request):
                             except Exception:
                                 _go2 = True
                             if _go2:
-                                _conf2 = _order_confirm_tn(lang=_customer_lang(conv))
+                                _lg2 = _customer_lang(conv)
+                                _conf2 = _order_confirm_tn(lang=_lg2)
+                                # TEST / PRODUCTION product -> pre-order line.
+                                try:
+                                    _pt2 = _conv_test_product(conv, order=_po2)
+                                except Exception:
+                                    _pt2 = None
+                                if _pt2 is not None:
+                                    _conf2 = _preorder_reply(_lg2, _pt2, received=True)
                                 if _messenger_send_text(page_id, sender_id, _conf2, platform):
                                     conv.auto_replied = True
                                     _mm2 = conv.messages or []
@@ -29514,6 +29735,13 @@ def api_messenger_webhook(request):
                                                  "autoreply": True})
                                     conv.messages = _mm2
                                     conv.save(update_fields=["messages", "auto_replied", "updated_at"])
+                                if _pt2 is not None and _po2:
+                                    try:
+                                        _write_luna_note_on_order(
+                                            _po2, _preorder_note(_pt2),
+                                            by="🤖 luna · précommande")
+                                    except Exception:
+                                        pass
                 except Exception:
                     pass
     except Exception as e:
