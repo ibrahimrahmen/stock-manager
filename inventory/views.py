@@ -11946,7 +11946,13 @@ def _ai_fallback_brain(conv, page=None, model=None, free=False):
         "rien si tout est déjà là) — toi tu ne réécris jamais cette demande. "
         "AUTONOMIE : réponds toi-même à la plupart des messages. Mets "
         "needs_human=true UNIQUEMENT pour une réclamation, un remboursement, un "
-        "échange, ou un message vraiment confus. "
+        "échange d'une commande DÉJÀ REÇUE, ou un message vraiment confus. "
+        "ÉCHANGE AVANT ACHAT : une QUESTION avant de commander sur la politique "
+        "(« est-ce que l'échange est possible si la taille est petite ? », « ken "
+        "majetnich nbadel ? ») n'est PAS une demande d'échange — réponds toi-même "
+        "OUI : on peut échanger la taille si elle ne va pas (ex: « ey ken ma jetekch "
+        "el taille nbadloulek 🤍 »). Si le client pose PLUSIEURS questions dans le "
+        "même message (ex: ouvrir le colis ET l'échange), réponds à TOUTES. "
         "COMMANDE (TRÈS IMPORTANT) : si le client VEUT COMMANDER / est prêt à "
         "acheter / demande comment commander / dit qu'il va passer commande (ex: "
         "« باهي تا نعدي », « بش نعدي », « n3addi », « kifech n3addi commande », "
@@ -12326,6 +12332,131 @@ def _brain_special_demands(conv):
     if not out or out.strip(" .!").upper().startswith("AUCUNE"):
         return ""
     return out
+
+
+def _brain_new_demand(conv, existing_note=""):
+    """After the order is captured, does the customer's LATEST message add a NEW
+    special demand (time window, day, « call me after… », address detail, …)?
+    Returns the FULL updated note (old demands + the new one, French) or '' when
+    nothing new. (owner 2026-12-04: mareghni_emna wrote « a partir mn 15:30 »
+    seconds after the confirmation — the once-only demand scan had already run,
+    so it was never noted nor answered.)"""
+    import json as _json
+    try:
+        _ordered = _clean_conversation_messages(conv.messages or [])
+    except Exception:
+        _ordered = list(conv.messages or [])
+    lines = []
+    for m in _ordered[-30:]:
+        frm = m.get("from", "")
+        txt = (m.get("text") or "").strip()
+        if not txt or frm == "system" or _thread_msg_flag(m) == "system":
+            continue
+        lines.append("%s: %s" % ("CLIENT" if frm == "user" else "NOUS", txt[:300]))
+    last = _recent_client_texts(conv)
+    if not lines or not last:
+        return ""
+    system = (
+        "Tu aides l'équipe de Barats (vêtements, paiement à la livraison). La "
+        "commande du client est DÉJÀ enregistrée. Voici la NOTE actuelle des "
+        "demandes spéciales du client (peut être vide). Lis ses DERNIERS messages : "
+        "ajoutent-ils une NOUVELLE demande spéciale pour sa commande — heure ou jour "
+        "de livraison (« a partir mn 15:30 », « ba3d el 3asr », « nhar el sebt »), "
+        "« appelez-moi après… », un détail d'adresse, une préférence, une demande "
+        "à transmettre ? Un simple « ok », « merci », une question, ou une info déjà "
+        "dans la note = PAS nouvelle. N'invente rien. Réponds en JSON STRICT sur une "
+        "ligne : {\"nouvelle\": true|false, \"note\": \"<note COMPLÈTE mise à jour = "
+        "anciennes demandes + la nouvelle, en français, 1 à 4 lignes courtes>\"}")
+    prompt = ("NOTE ACTUELLE : « %s »\n\nDERNIERS MESSAGES DU CLIENT :\n%s\n\n"
+              "CONVERSATION :\n%s" % ((existing_note or "").strip() or "(vide)",
+                                      "\n".join(last), "\n".join(lines)))
+    try:
+        out = _agent_generate(prompt, max_tokens=1500, temperature=0.0,
+                              system=system, timeout=40)
+    except Exception:
+        out = ""
+    try:
+        _t = (out or "").strip()
+        _i, _j = _t.find("{"), _t.rfind("}")
+        d = _json.loads(_t[_i:_j + 1]) if (_i >= 0 and _j > _i) else {}
+    except Exception:
+        d = {}
+    if not d.get("nouvelle"):
+        return ""
+    note = (d.get("note") or "").strip()
+    if not note or note.startswith("{"):
+        return ""
+    return note[:1200]
+
+
+def _demand_ack(lang):
+    """Short « noted, passed to the team » after a new special demand."""
+    if lang == "fr":
+        return "C'est noté 🤍 on a transmis ta demande à l'équipe."
+    if lang == "ar":
+        return "تمام، سجّلناها 🤍 حطّينا ملاحظة للفريق."
+    return "Behi, c'est noté 🤍 7attina note lel équipe."
+
+
+def _delayed_postorder_followup(conv_id, page_id, sender_id, platform="", ack=True):
+    """A customer whose order is ALREADY captured writes again. In the background
+    (after the normal reply delay, so the confirmation + other agents go first):
+    luna checks for a NEW special demand; if found, the order's « 🤖 luna ·
+    demande » note is updated (old + new) and — if nobody answered his message
+    and ack=True — he gets « c'est noté 🤍 ». Once per customer message."""
+    import threading
+    import time as _t
+
+    def _worker():
+        try:
+            from django.core.cache import cache as _cc
+            from .models import MessengerConversation as _MC
+            _t.sleep(MESSENGER_AUTOREPLY_DELAY + 15)
+            _c = _MC.objects.filter(pk=conv_id).first()
+            if not _c or not getattr(_c, "pending_order_id", None):
+                return
+            msgs = _c.messages or []
+            _lu = -1
+            for _i in range(len(msgs) - 1, -1, -1):
+                if msgs[_i].get("from") == "user" and (msgs[_i].get("text") or "").strip():
+                    _lu = _i
+                    break
+            if _lu < 0:
+                return
+            _mid = msgs[_lu].get("mid") or str(_lu)
+            if not _cc.add("postorder_demand:%s:%s" % (conv_id, _mid), 1, 3600):
+                return
+            order = _c.pending_order
+            _lbl = "🤖 luna · demande"
+            _prev = [e for e in (order.notes_log or []) if (e.get("by") or "") == _lbl]
+            existing = (_prev[-1].get("text") or "") if _prev else ""
+            note = _brain_new_demand(_c, existing)
+            if not note or note.strip() == existing.strip():
+                return
+            _write_luna_note_on_order(order, note, by=_lbl)
+            if not ack:
+                return
+            # Reply only if nobody (human or another agent) answered since.
+            _c.refresh_from_db(fields=["messages"])
+            msgs = _c.messages or []
+            _last_user = max((i for i, m in enumerate(msgs) if m.get("from") == "user"),
+                             default=-1)
+            if any(m.get("from") == "page" and (m.get("text") or "").strip()
+                   and _thread_msg_flag(m) != "system"
+                   for m in msgs[_last_user + 1:]):
+                return
+            _ans = _demand_ack(_customer_lang(_c))
+            if _messenger_send_text(page_id, sender_id, _ans, platform):
+                _c.refresh_from_db(fields=["messages"])
+                mm = _c.messages or []
+                mm.append({"from": "page", "text": _ans, "ts": "", "mid": "",
+                           "faq": _ans})
+                _c.messages = mm
+                _c.save(update_fields=["messages", "updated_at"])
+        except Exception:
+            pass
+
+    threading.Thread(target=_worker, daemon=True).start()
 
 
 def _brain_order_brief(conv):
@@ -13513,6 +13644,18 @@ def api_debug_conv(request):
         data["delivery_agent"] = _delivery_agent(c, date_check="ai")
     except Exception as _de:
         data["delivery_agent"] = {"error": str(_de)[:200]}
+    # Post-order follow-up test (sends nothing, writes nothing): what luna would
+    # put in the « 🤖 luna · demande » note after the customer's latest message.
+    if request.GET.get("demand") == "1":
+        try:
+            _po = getattr(c, "pending_order", None)
+            _prev = [e for e in ((_po.notes_log if _po else None) or [])
+                     if (e.get("by") or "") == "🤖 luna · demande"]
+            _ex = (_prev[-1].get("text") or "") if _prev else ""
+            data["postorder_demand"] = {"existing": _ex,
+                                        "new_note": _brain_new_demand(c, _ex)}
+        except Exception as _pe:
+            data["postorder_demand"] = {"error": str(_pe)[:200]}
     try:
         data["exchange_agent"] = _exchange_agent(c)
     except Exception as _xe:
@@ -28843,6 +28986,21 @@ def api_messenger_webhook(request):
                         _dint = _classify_intent(conv)[0]
                         _lang = _customer_lang(conv)
                         _ans = ""
+                        # ORDER ALREADY CAPTURED + a new text from the customer:
+                        # luna checks (in the background) whether it adds a NEW
+                        # special demand (« a partir mn 15:30 », « ba3d el 3asr »…)
+                        # -> updates the order note and, on Barats, answers « c'est
+                        # noté 🤍 » if nobody else replied. (owner 2026-12-04)
+                        try:
+                            _tx = (text or "").strip()
+                            if (getattr(conv, "pending_order_id", None) and _tx
+                                    and not _is_bare_ack(_tx)
+                                    and not _is_bare_thanks(_tx)):
+                                _delayed_postorder_followup(
+                                    conv.id, page_id, sender_id, platform,
+                                    ack=_price_only_on)
+                        except Exception:
+                            pass
                         # CLOSING ack ("ok / merci / ❤️ / wadha7") after we've
                         # already replied -> REACT ❤️ to it instead of texting
                         # again, so we don't spam « marhbé » and the client isn't
