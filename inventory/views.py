@@ -19596,12 +19596,23 @@ def ads_offers_dashboard(request):
                 barats_qty += qty
                 barats_rev += rev
 
-    # --- Split the pooled uncaptured orders across the campaigns sharing each
-    # (offer, page) link, weighted by Meta PURCHASES (owner's rule: website
-    # orders have no DM to capture, so divide them by how many purchases Meta
-    # attributes to each campaign). Order counts use largest-remainder
-    # apportionment; revenue follows the counts; credited as manual (📌). If no
-    # campaign in the group has any Meta purchase, split evenly. ---
+    # --- Credit the pooled uncaptured ("website") orders to the campaigns
+    # sharing each (offer, page) link, CAPPED by Meta PURCHASES.
+    #
+    # Owner's rule (2026-12-04): a website order has no DM to capture, so we
+    # must not assume every uncaptured order of a product came from an ad — many
+    # are organic/direct sales that no campaign drove. Meta tells us how many
+    # purchases each campaign actually drove, so:
+    #   * each campaign is credited at most its Meta purchases;
+    #   * the group credits at most the sum of its campaigns' Meta purchases;
+    #   * any leftover pooled orders (more orders than ads drove) fall to
+    #     Organique, because they were not ad-driven.
+    # Counts use largest-remainder apportionment weighted by Meta purchases;
+    # revenue follows the counts; credited as manual (📌).
+    #
+    # Fallback: if NO campaign in the group has any Meta purchase (e.g. a COD
+    # pixel that never fires a Purchase event), we cannot cap — split the whole
+    # pool evenly, as before, so ad campaigns are not silently zeroed. ---
     for (offer_id, pg), fb in fallback_bucket.items():
         cand = (offer_page_to_ads.get((offer_id, pg), []) if pg is not None
                 else offer_nopage_to_ads.get(offer_id, []))
@@ -19612,6 +19623,9 @@ def ads_offers_dashboard(request):
             organic_orders += n
             organic_rev += rev
             continue
+        # Meta purchases are used ONLY to split the pool between campaigns that
+        # share the same offer+page — never to cap it (owner 2026-12-04: Converty
+        # counts abandoned orders as purchases, so that number isn't a truth).
         weights = [max(int(getattr(a, "meta_purchases", 0) or 0), 0) for a in cand]
         if sum(weights) <= 0:
             weights = [1] * len(cand)
@@ -19812,13 +19826,20 @@ def ads_offers_dashboard(request):
             "profit": rev - spend,
             "status": a.effective_status or "",
             "manual_orders": camp_manual.get(a.id, 0),
+            # Meta's own purchase count for this campaign (pixel). The 📌 website
+            # orders are capped by this, so showing it explains the number.
+            "meta_purchases": int(getattr(a, "meta_purchases", 0) or 0),
             # Offer(s) this campaign is linked to (for the owner to verify the
             # attribution). Each: name + page label ("@ Page" or "toutes pages").
             "linked_offers": [
                 {"name": lk.offer.name if lk.offer else "?",
-                 "page": lk.sales_page.name if lk.sales_page_id else ""}
+                 "page": lk.sales_page.name if lk.sales_page_id else "",
+                 "offer_id": lk.offer_id,
+                 "page_id": lk.sales_page_id or ""}
                 for lk in a.links.all()
             ],
+            # Page pre-selected when the owner clicks "à lier" to add a link.
+            "default_page_id": a.auto_sales_page_id or "",
         })
     camp_rows.sort(key=lambda r: r["spend"], reverse=True)
     camp_total_spend = sum((r["spend"] for r in camp_rows), Decimal("0"))

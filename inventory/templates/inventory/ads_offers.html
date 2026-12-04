@@ -64,6 +64,14 @@ select{background:var(--surface2);color:var(--text);border:0.5px solid var(--bor
 .pill-ok{background:var(--green-dim);color:var(--green);}
 .pill-blue{background:var(--blue-dim);color:var(--blue);}
 .pill-extra{background:rgba(245,166,35,0.15);color:var(--amber);}
+.pill-muted{background:rgba(148,163,184,0.18);color:#94a3b8;}
+.pill-edit{cursor:pointer;}
+.pill-edit:hover{filter:brightness(1.25);text-decoration:underline;}
+.link-cell{position:relative;}
+.link-editor{display:flex;flex-direction:column;gap:6px;margin-top:8px;padding:10px;min-width:240px;
+  background:var(--card,#1e2430);border:1px solid rgba(148,163,184,0.35);border-radius:10px;}
+.link-editor input,.link-editor select{width:100%;padding:6px 8px;border-radius:6px;font-size:12px;}
+.link-editor .le-btns{display:flex;gap:6px;}
 .btn-extra{background:linear-gradient(135deg,#f5a623,#e0890a);color:#1a1200;border:none;border-radius:14px;padding:5px 14px;font-size:12px;font-weight:700;cursor:pointer;font-family:inherit;box-shadow:0 1px 4px rgba(245,166,35,0.4);}
 .btn-extra:hover{filter:brightness(1.1);}
 .status-badge{display:inline-block;font-size:10px;font-weight:700;padding:2px 8px;border-radius:12px;margin-left:6px;vertical-align:middle;}
@@ -157,9 +165,9 @@ select{background:var(--surface2);color:var(--text);border:0.5px solid var(--bor
       {% for r in camp_rows %}
         <tr>
           <td>{{ r.ad.campaign_name }}{% if r.status and r.status != 'ACTIVE' %}<span class="status-badge sb-other">{{ r.status }}</span>{% endif %}</td>
-          <td>{% for lo in r.linked_offers %}<span class="pill pill-blue">{{ lo.name }}{% if lo.page %} @ {{ lo.page }}{% endif %}</span>{% empty %}<span class="pill pill-warn">à lier</span>{% endfor %}</td>
+          <td class="link-cell" data-ad="{{ r.ad.id }}" data-defpage="{{ r.default_page_id }}" data-pairs="{% for lo in r.linked_offers %}{{ lo.offer_id }}:{{ lo.page_id }}{% if not forloop.last %},{% endif %}{% endfor %}">{% for lo in r.linked_offers %}<span class="pill pill-blue pill-edit" data-idx="{{ forloop.counter0 }}" onclick="editLink(this)" title="Cliquer pour changer l'offre">{{ lo.name }}{% if lo.page %} @ {{ lo.page }}{% endif %} ✎</span>{% empty %}<span class="pill pill-warn pill-edit" data-idx="" onclick="editLink(this)" title="Cliquer pour choisir l'offre">à lier ✎</span>{% endfor %}</td>
           <td class="num">{{ r.spend|floatformat:2 }} DT</td>
-          <td class="num">{{ r.orders }}{% if r.manual_orders %} <span class="pill pill-blue" title="commandes créditées par lien manuel offre+page">📌{{ r.manual_orders }}</span>{% endif %}</td>
+          <td class="num">{{ r.orders }}{% if r.manual_orders %} <span class="pill pill-blue" title="commandes site (sans pub captée) créditées par le lien offre+page">📌{{ r.manual_orders }}</span>{% endif %}{% if r.meta_purchases %} <span class="pill pill-muted" title="achats déclarés par Meta/Converty (inclut les abandons) — info seulement">🛒{{ r.meta_purchases }}</span>{% endif %}</td>
           <td class="num">{{ r.revenue|floatformat:2 }} DT</td>
           <td class="num cpo">{% if r.cpo %}{{ r.cpo|floatformat:3 }} DT{% else %}—{% endif %}</td>
           <td class="num {% if r.profit < 0 %}neg{% else %}pos{% endif %}">{{ r.profit|floatformat:2 }} DT</td>
@@ -209,9 +217,9 @@ select{background:var(--surface2);color:var(--text);border:0.5px solid var(--bor
       {% for r in pb.campaigns %}
         <tr>
           <td>{{ r.ad.campaign_name }}</td>
-          <td>{% for lo in r.linked_offers %}<span class="pill pill-blue">{{ lo.name }}{% if lo.page %} @ {{ lo.page }}{% endif %}</span>{% empty %}<span class="pill pill-warn">à lier</span>{% endfor %}</td>
+          <td class="link-cell" data-ad="{{ r.ad.id }}" data-defpage="{{ r.default_page_id }}" data-pairs="{% for lo in r.linked_offers %}{{ lo.offer_id }}:{{ lo.page_id }}{% if not forloop.last %},{% endif %}{% endfor %}">{% for lo in r.linked_offers %}<span class="pill pill-blue pill-edit" data-idx="{{ forloop.counter0 }}" onclick="editLink(this)" title="Cliquer pour changer l'offre">{{ lo.name }}{% if lo.page %} @ {{ lo.page }}{% endif %} ✎</span>{% empty %}<span class="pill pill-warn pill-edit" data-idx="" onclick="editLink(this)" title="Cliquer pour choisir l'offre">à lier ✎</span>{% endfor %}</td>
           <td class="num">{{ r.spend|floatformat:2 }} DT</td>
-          <td class="num">{{ r.orders }}{% if r.manual_orders %} <span class="pill pill-blue" title="commandes créditées par lien manuel offre+page">📌{{ r.manual_orders }}</span>{% endif %}</td>
+          <td class="num">{{ r.orders }}{% if r.manual_orders %} <span class="pill pill-blue" title="commandes site (sans pub captée) créditées par le lien offre+page">📌{{ r.manual_orders }}</span>{% endif %}{% if r.meta_purchases %} <span class="pill pill-muted" title="achats déclarés par Meta/Converty (inclut les abandons) — info seulement">🛒{{ r.meta_purchases }}</span>{% endif %}</td>
           <td class="num">{{ r.revenue|floatformat:2 }} DT</td>
           <td class="num cpo">{% if r.cpo %}{{ r.cpo|floatformat:3 }} DT{% else %}—{% endif %}</td>
           <td class="num {% if r.profit < 0 %}neg{% else %}pos{% endif %}">{{ r.profit|floatformat:2 }} DT</td>
@@ -328,8 +336,91 @@ select{background:var(--surface2);color:var(--text);border:0.5px solid var(--bor
   </p>
 </div>
 
+<!-- Option lists for the click-to-edit offer pill (rendered once, cloned by JS). -->
+<select id="tplOffer" hidden>
+  <option value="">— Offre —</option>
+  {% for offer in offers %}<option value="{{ offer.id }}">{{ offer.name }}</option>{% endfor %}
+</select>
+<select id="tplPage" hidden>
+  <option value="">toutes pages</option>
+  {% for pg in pages %}<option value="{{ pg.id }}">{{ pg.name }}</option>{% endfor %}
+</select>
+
 <script>
 const csrf = () => document.cookie.split('csrftoken=')[1]?.split(';')[0] || '';
+
+// ---- Click-to-edit offer pill: the offer is picked automatically (name/AI),
+// but the owner can click the pill to change it, or remove it. Edits only the
+// clicked pair and keeps the campaign's other (offer, page) pairs. ----
+function closeLinkEditor() {
+  document.querySelectorAll('.link-editor').forEach(e => e.remove());
+}
+function readPairs(td) {
+  return (td.dataset.pairs || '').split(',').filter(Boolean).map(s => {
+    const [o, p] = s.split(':');
+    return {offer_id: o, page_id: p || null};
+  });
+}
+function editLink(pill) {
+  closeLinkEditor();
+  const td = pill.closest('.link-cell');
+  const adId = td.dataset.ad;
+  const pairs = readPairs(td);
+  const idx = pill.dataset.idx === '' ? -1 : parseInt(pill.dataset.idx, 10);
+  const cur = idx >= 0 ? pairs[idx] : {offer_id: '', page_id: td.dataset.defpage || null};
+
+  const box = document.createElement('div');
+  box.className = 'link-editor';
+  const filter = document.createElement('input');
+  filter.type = 'text'; filter.placeholder = 'Rechercher une offre…';
+  const so = document.getElementById('tplOffer').cloneNode(true);
+  so.hidden = false; so.removeAttribute('id'); so.value = cur.offer_id || '';
+  const sp = document.getElementById('tplPage').cloneNode(true);
+  sp.hidden = false; sp.removeAttribute('id'); sp.value = cur.page_id || '';
+  // Type-to-filter the long offer list.
+  const allOpts = Array.from(so.options);
+  filter.addEventListener('input', () => {
+    const q = filter.value.trim().toLowerCase();
+    allOpts.forEach(o => { o.hidden = q && o.value && !o.textContent.toLowerCase().includes(q); });
+  });
+
+  const btns = document.createElement('div');
+  btns.className = 'le-btns';
+  const save = document.createElement('button');
+  save.className = 'btn-save'; save.textContent = 'Enregistrer';
+  save.onclick = async () => {
+    if (!so.value) { alert('Choisissez une offre.'); return; }
+    const np = {offer_id: so.value, page_id: sp.value || null};
+    const next = pairs.slice();
+    if (idx >= 0) next[idx] = np; else next.push(np);
+    await saveLinkPairs(adId, next, save);
+  };
+  btns.appendChild(save);
+  if (idx >= 0) {
+    const rm = document.createElement('button');
+    rm.className = 'btn-x'; rm.textContent = 'Retirer'; rm.title = 'Retirer cette offre';
+    rm.onclick = async () => {
+      const next = pairs.slice(); next.splice(idx, 1);
+      await saveLinkPairs(adId, next, rm);
+    };
+    btns.appendChild(rm);
+  }
+  const cancel = document.createElement('button');
+  cancel.className = 'btn-x'; cancel.textContent = '✕'; cancel.title = 'Fermer';
+  cancel.onclick = closeLinkEditor;
+  btns.appendChild(cancel);
+
+  box.append(filter, so, sp, btns);
+  td.appendChild(box);
+  filter.focus();
+}
+async function saveLinkPairs(adId, pairs, btn) {
+  btn.disabled = true;
+  const data = await post(adId, {attribution: 'offer', pairs});
+  if (data.status === 'ok') { location.reload(); }
+  else { alert(data.message || 'Erreur.'); btn.disabled = false; }
+}
+document.addEventListener('keydown', e => { if (e.key === 'Escape') closeLinkEditor(); });
 
 async function post(adId, payload) {
   const res = await fetch('/api/ads/' + adId + '/link-offer/', {
