@@ -2963,6 +2963,102 @@ def _delayed_price_autoreply(conv_id, page_id, sender_id, platform=""):
     threading.Thread(target=_worker, daemon=True).start()
 
 
+def _greeting_line(lang):
+    """A warm hello that invites the customer to say what he wants — for a bare
+    « Slm / Bonjour » with no product known."""
+    if lang == "fr":
+        return "Bonjour 🤍 bienvenue chez Barats, comment pouvons-nous vous aider ?"
+    if lang == "ar":
+        return "سلام 🤍 مرحبا بيك، كيفاش نجمو نعاونوك ؟"
+    return "Salem 🤍 marhbé bik, kifech najmou n3awnouk ?"
+
+
+def _delayed_greeting_autoreply(conv_id, page_id, sender_id, platform=""):
+    """FIRST-CONTACT GREETING on Barats (Skander Jridi, 2026-12-05: clicked the
+    « Bombers Double Face TNF » ad, wrote « Slm » twice, got NOTHING for 39 min —
+    the decider said 'greeting' and no agent answered greetings on Barats).
+    A « Slm » coming from an AD means « tell me about this product », so:
+      - the ad's product resolves -> « Salem 🤍 Bombers … 119 Dt + 7 dt
+        livraison » (the same safe price line the price agent sends);
+      - no ad / nothing resolves -> a warm hello asking how we can help.
+    Retries once because the ad referral often lands a few seconds after the
+    text. Silent if anyone already answered; sent once per customer message."""
+    import threading
+    import time as _t
+
+    def _worker():
+        try:
+            from django.core.cache import cache as _cc
+            from .models import (MessengerConversation as _MC,
+                                 SalesPage as _SP)
+            _waits = [MESSENGER_AUTOREPLY_DELAY, 15]
+            for _attempt, _w in enumerate(_waits):
+                _t.sleep(_w)
+                _c = _MC.objects.filter(pk=conv_id).first()
+                if not _c:
+                    return
+                msgs = _c.messages or []
+                _lu = _latest_client_index(msgs)
+                if _lu < 0:
+                    return
+                _prior_page = set(
+                    " ".join((_m.get("text") or "").split())
+                    for _m in msgs[:_lu + 1]
+                    if _m.get("from") == "page" and (_m.get("text") or "").strip())
+                if _answered_after(msgs, _lu, _prior_page):
+                    return
+                sp_id = MESSENGER_PAGE_TO_SALESPAGE.get(
+                    str(_c.page_id or ""), MESSENGER_DEFAULT_SALESPAGE)
+                if not _price_only_enabled(sp_id):
+                    return
+                _pg = _SP.objects.filter(pk=sp_id).first()
+                _lang = _customer_lang(_c)
+                _ans = ""
+                _is_price = False
+                try:
+                    _tr = _price_agent_trace(_c, _pg, allow_vision=False,
+                                             allow_photo_tiers=False,
+                                             force_price=True)
+                    if (_tr.get("resolved_by") in ("ad", "ad_text")
+                            and (_tr.get("reply") or "").strip()):
+                        _ans = _tr["reply"].strip()
+                        _is_price = True
+                except Exception:
+                    _ans = ""
+                if not _ans:
+                    if _attempt < len(_waits) - 1:
+                        continue  # the ad may still be attributing — wait
+                    _ans = _greeting_line(_lang)
+                else:
+                    try:
+                        _ans = _warm_reply(_c, _ans)
+                    except Exception:
+                        pass
+                    if not _ans.lstrip().lower().startswith(
+                            ("salem", "bonjour", "سلام")):
+                        _ans = ("Bonjour 🤍 " if _lang == "fr"
+                                else "سلام 🤍 " if _lang == "ar"
+                                else "Salem 🤍 ") + _ans.lstrip()
+                _mid = msgs[_lu].get("mid") or str(_lu)
+                if not _cc.add("greet_reply:%s:%s" % (conv_id, _mid), 1, 3600):
+                    return
+                if _messenger_send_text(page_id, sender_id, _ans, platform):
+                    _c.refresh_from_db(fields=["messages"])
+                    mm = _c.messages or []
+                    _rec = {"from": "page", "text": _ans, "ts": "", "mid": "",
+                            "greeting": True}
+                    if _is_price:
+                        _rec["faq"] = _ans
+                    mm.append(_rec)
+                    _c.messages = mm
+                    _c.save(update_fields=["messages", "updated_at"])
+                return
+        except Exception:
+            pass
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
 def _delayed_delivery_autoreply(conv_id, page_id, sender_id, platform=""):
     """DELIVERY question whose text looks like it carries a DATE (« توصلني نهار
     13 », « منيش في تونس »): run the delivery agent WITH luna's date check in the
@@ -12468,6 +12564,29 @@ def _decider_dispatch(conv, page=None):
 
     _lang = _customer_lang(conv)
     if intk == "greeting":
+        try:
+            _po = _price_only_enabled(page.pk if page else None)
+        except Exception:
+            _po = False
+        if _po:
+            # Barats: same as _delayed_greeting_autoreply — ad product price
+            # (greeted), else a warm « kifech najmou n3awnouk ? ».
+            try:
+                _tr = _price_agent_trace(conv, page, allow_vision=False,
+                                         allow_photo_tiers=False,
+                                         allow_ad_fetch=False, force_price=True)
+                if (_tr.get("resolved_by") in ("ad", "ad_text")
+                        and (_tr.get("reply") or "").strip()):
+                    _r = _warm_reply(conv, _tr["reply"].strip())
+                    if not _r.lstrip().lower().startswith(
+                            ("salem", "bonjour", "سلام")):
+                        _r = ("Bonjour 🤍 " if _lang == "fr"
+                              else "سلام 🤍 " if _lang == "ar"
+                              else "Salem 🤍 ") + _r.lstrip()
+                    return (_r, "greeting")
+            except Exception:
+                pass
+            return (_greeting_line(_lang), "greeting")
         if not any(mm.get("greeting") for mm in (conv.messages or [])):
             _g = (MESSENGER_GREETING_FR if _lang == "fr"
                   else MESSENGER_GREETING_ARABIC if _lang == "ar"
@@ -30037,6 +30156,23 @@ def api_messenger_webhook(request):
                             except Exception:
                                 pass
                             _ans = ""  # handled by the delayed resolver, not inline
+                        elif (_price_only_on and _dint == "greeting"
+                              and not any(
+                                  _m.get("from") == "page"
+                                  and _thread_msg_flag(_m) != "system"
+                                  for _m in (conv.messages or []))):
+                            # FIRST-CONTACT « Slm / Bonjour » (Skander Jridi,
+                            # 2026-12-05: TNF ad + « Slm » got no answer). From an
+                            # ad -> greet + the ad product's price; else a warm
+                            # « kifech najmou n3awnouk ? ». A greeting later in an
+                            # ongoing chat still goes to luna libre (below).
+                            try:
+                                _faq_fired = True
+                                _delayed_greeting_autoreply(
+                                    conv.id, page_id, sender_id, platform)
+                            except Exception:
+                                pass
+                            _ans = ""
                         elif _price_only_on and _dint == "other":
                             # « LUNA LIBRE » (owner 2026-12-04): a message that fits
                             # no category used to sit on the wall unanswered (e.g.
