@@ -3653,6 +3653,21 @@ _PREORDER_MARKERS = ("نحضّرو فيه", "نحضرو فيه", "n7adhrou fih",
                      "en cours de préparation", "en préparation")
 
 
+def _test_name_in_stock(name):
+    """True when an active Offer with this test's name has units IN STOCK — the
+    test has become a real product (stock arrived) even if the team hasn't moved
+    it to « history » yet. Then it's sold and shown normally, not as a pre-order."""
+    from .models import Offer
+    nm = (name or "").strip()
+    if not nm:
+        return False
+    try:
+        return any(_offer_stock_facts(o)
+                   for o in Offer.objects.filter(name__iexact=nm, is_active=True))
+    except Exception:
+        return False
+
+
 def _conv_test_product(conv, order=None):
     """Return the ProductTest (status TESTING or PRODUCTION) this conversation /
     order is about, or None. Checked in order:
@@ -3681,6 +3696,12 @@ def _conv_test_product(conv, order=None):
         tests = list(ProductTest.objects.filter(status__in=_active))
     except Exception:
         tests = []
+    # A test whose product is ALREADY IN STOCK is a real product now (the team
+    # just hasn't moved the test to « history » yet) — sell it normally, never
+    # « modèle jdid 9a3dine n7adhrou fih » (djo___prve_01, 2026-12-06: Ensemble
+    # 3pcs NK still in Production but WHITE/BLACK/GRAY 1-5 in stock). Only the
+    # team's explicit « sent to test » on the order (above) overrides stock.
+    tests = [pt for pt in tests if not _test_name_in_stock(pt.name)]
     if not tests:
         return None
     # 2) photo identified as a test product
@@ -8169,7 +8190,8 @@ def _offer_carousel_cards(category, season, sales_page_id=None, exclude_id=None,
         _tn = {" ".join((n or "").lower().split())
                for n in ProductTest.objects.filter(
                    status__in=(ProductTest.TESTING, ProductTest.PRODUCTION)
-               ).values_list("name", flat=True)}
+               ).values_list("name", flat=True)
+               if not _test_name_in_stock(n)}  # in stock = real product now
         offers = [o for o in offers
                   if " ".join((o.name or "").lower().split()) not in _tn]
     except Exception:
@@ -8442,7 +8464,7 @@ def _carousel_pick_reply(conv, offer):
             name__iexact=(offer.name or "").strip()).first()
     except Exception:
         pt = None
-    if pt is not None:
+    if pt is not None and not _test_name_in_stock(pt.name):
         return _localize_canned_reply(line, lang) + " 🤍\n" + _preorder_reply(lang, pt)
     tail = ""
     try:
