@@ -2830,6 +2830,31 @@ def _answered_after(msgs, li, exclude_texts=None):
     return False
 
 
+def _norm_reply(t):
+    import re as _re
+    t = " ".join((t or "").lower().split())
+    return _re.sub(r"[^\w\s]", "", t).strip()
+
+
+def _already_sent_reply(msgs, text, window=40):
+    """True when WE already sent this same reply (or one starting the same way)
+    in the recent chat. youssefhamrouni_05 (2026-12-06) got « Behi, c'est noté 🤍
+    7attina note lel équipe bech ykalmouk nhar 7 wala 8… » THIRTEEN times —
+    even after « 3leh nfs el message ? ». An automatic agent must never repeat
+    itself: the caller hands the message to luna libre / the team instead."""
+    n = _norm_reply(text)
+    if not n:
+        return False
+    head = n[:45]
+    for m in (msgs or [])[-window:]:
+        if m.get("from") != "page" or _thread_msg_flag(m) == "system":
+            continue
+        p = _norm_reply(m.get("text") or "")
+        if p and (p == n or (len(head) >= 30 and p[:45] == head)):
+            return True
+    return False
+
+
 def _price_claim(conv_id, msgs, li):
     """Shared one-send lock for the price worker: the first worker to claim the
     customer's newest message sends; parallel workers (photo + text bubbles,
@@ -3152,6 +3177,12 @@ def _delayed_delivery_autoreply(conv_id, page_id, sender_id, platform=""):
             _ans = (_da.get("reply") or "").strip()
             if not _ans:
                 return
+            # NEVER REPEAT: already said that -> luna libre answers his NEW
+            # message (or leaves it to the team) instead of the same line again.
+            if _already_sent_reply(_c.messages or [], _ans):
+                _delayed_brain_autoreply(conv_id, page_id, sender_id, platform,
+                                         free=True, delay=0)
+                return
             if _messenger_send_text(page_id, sender_id, _ans, platform):
                 _c.refresh_from_db(fields=["messages"])
                 mm = _c.messages or []
@@ -3165,7 +3196,8 @@ def _delayed_delivery_autoreply(conv_id, page_id, sender_id, platform=""):
     threading.Thread(target=_worker, daemon=True).start()
 
 
-def _delayed_brain_autoreply(conv_id, page_id, sender_id, platform="", free=False):
+def _delayed_brain_autoreply(conv_id, page_id, sender_id, platform="", free=False,
+                             delay=None):
     """Compute the LUNA brain reply AFTER the delay and auto-send it — used for
     AVAILABILITY / size questions, which the owner wants luna to answer naturally
     (it knows our sizes S..XXL / 40..44), not a canned line. Runs in the
@@ -3178,7 +3210,7 @@ def _delayed_brain_autoreply(conv_id, page_id, sender_id, platform="", free=Fals
     def _worker():
         try:
             from .models import (MessengerConversation as _MC, SalesPage as _SP)
-            _t.sleep(MESSENGER_AUTOREPLY_DELAY)
+            _t.sleep(MESSENGER_AUTOREPLY_DELAY if delay is None else delay)
             _c = _MC.objects.filter(pk=conv_id).first()
             if not _c:
                 return
@@ -3284,6 +3316,10 @@ def _delayed_brain_autoreply(conv_id, page_id, sender_id, platform="", free=Fals
                     _lu = _l2
                 if _answered_after(_m2, _lu):
                     _brain_outcome(conv_id, "pas envoyé : déjà répondu entre-temps")
+                    return
+                if _already_sent_reply(_m2, _ans):
+                    _brain_outcome(conv_id, "laissé au mur : luna allait répéter "
+                                   "une phrase déjà envoyée — %s" % _ans[:120])
                     return
             except Exception:
                 pass
@@ -4424,6 +4460,41 @@ def _delivery_date_note(wanted):
                " ou le ".join(d.strftime("%d/%m") for d in days)))
 
 
+def _team_calls_when(lang):
+    """« lyoum » during the team's calling hours (9h–17h Tunis), else « ghodwa »."""
+    import datetime as _dt
+    try:
+        import zoneinfo as _zi
+        h = _dt.datetime.now(_zi.ZoneInfo("Africa/Tunis")).hour
+    except Exception:
+        h = _dt.datetime.now().hour
+    today = 9 <= h < 17
+    if lang == "fr":
+        return "aujourd'hui" if today else "demain"
+    if lang == "ar":
+        return "اليوم" if today else "غدوة"
+    return "lyoum" if today else "ghodwa"
+
+
+def _injoignable_reply(lang, order=None):
+    """Honest line for a customer the team couldn't reach by phone."""
+    ph = ""
+    try:
+        ph = (order.customer.phone or "").strip() if order is not None else ""
+    except Exception:
+        ph = ""
+    when = _team_calls_when(lang)
+    if lang == "fr":
+        return ("Notre équipe a essayé de vous appeler%s sans réussir 🤍 elle vous "
+                "rappelle %s, gardez votre téléphone joignable svp."
+                % ((" au " + ph) if ph else "", when))
+    if lang == "ar":
+        return ("الفريق حاول يكلّمك%s وما تلقاكش 🤍 باش يعاود يكلّمك %s، خلّي "
+                "التليفون محلول." % ((" على " + ph) if ph else "", when))
+    return ("Fari9na 7awel ykalmek%s w ma tla9ach 🤍 bech y3awed ykalmek %s "
+            "nchallah, khalli téléphonek m7loul." % ((" 3al " + ph) if ph else "", when))
+
+
 def _delivery_agent(conv, date_check="cache", write_note=False):
     """DELIVERY agent. Decides whether a delivery question is PRE-ORDER ('if I
     order now, when?') or TRACKING an order the customer already placed, then
@@ -4471,6 +4542,25 @@ def _delivery_agent(conv, date_check="cache", write_note=False):
                        order_id=getattr(order, "id", None),
                        preorder=_pt.name)
             return out
+
+    # --- INJOIGNABLE: the team tried to call him and couldn't reach him ------
+    # (youssefhamrouni_05 2026-12-06: order « injoignable » while he begged in
+    # the chat « m9oltoulich w9teh tklmouni » and got the date line 13×.) Tell
+    # him the truth and that we'll call back; the order gets a « relance » note
+    # (written by _delayed_postorder_followup) + his requested date if any.
+    if st == Order.INJOIGNABLE:
+        if date_check != "off" and write_note and order is not None:
+            try:
+                _w = _delivery_date_request(conv, allow_ai=(date_check == "ai"))
+                if _w is not None:
+                    out["wanted_date"] = _w.isoformat()
+                    _write_luna_note_on_order(order, _delivery_date_note(_w),
+                                              by="🤖 luna · date livraison")
+            except Exception:
+                pass
+        out.update(reply=_injoignable_reply(lang, order), mode="auto",
+                   status=st, order_id=order.id)
+        return out
 
     # --- Requested delivery date -------------------------------------------
     _date_ok_auto = {None, Order.NON_CONFIRMEE, Order.CONFIRMEE,
@@ -12896,7 +12986,13 @@ _BRAIN_FREE_RULES = (
     "dans la conversation (ce n'est pas inventer). Si le client demande de parler "
     "une autre langue ou dit qu'il n'a pas compris (« احكي عربي », « en français "
     "svp », « ma fhemtch », « ما فهمتش »), réponds DANS la langue demandée en "
-    "redisant clairement notre dernier message utile (ex: le prix déjà donné)."
+    "redisant clairement notre dernier message utile (ex: le prix déjà donné). "
+    "NE RÉPÈTE JAMAIS une phrase que NOUS avons déjà envoyée dans la "
+    "conversation : réponds à ce que le client dit DE NOUVEAU. Si le client "
+    "s'impatiente ou se plaint (« 3leh nfs el message », « ma jawbtounich », "
+    "« m9oltoulich w9teh », il répète la même question, il demande qu'on "
+    "l'appelle), excuse-toi en une phrase simple et mets needs_human=true avec "
+    "un résumé clair de ce qu'il attend — l'équipe doit le traiter vite."
 )
 
 
@@ -13478,6 +13574,24 @@ def _delayed_postorder_followup(conv_id, page_id, sender_id, platform="", ack=Tr
             if not _cc.add("postorder_demand:%s:%s" % (conv_id, _mid), 1, 3600):
                 return
             order = _c.pending_order
+            # INJOIGNABLE customer writing in the chat = he's reachable NOW:
+            # flag it on the order so the team calls him back (one note, kept
+            # up to date with his latest message).
+            try:
+                from .models import Order as _OI
+                from django.utils import timezone as _tzi
+                if order is not None and order.status == _OI.INJOIGNABLE:
+                    _ph = (getattr(order.customer, "phone", "") or "").strip()
+                    _write_luna_note_on_order(
+                        order,
+                        "📞 Client INJOIGNABLE mais il écrit dans le chat (%s) : "
+                        "« %s ». Le rappeler%s."
+                        % (_tzi.localtime(_tzi.now()).strftime("%d/%m %H:%M"),
+                           (msgs[_lu].get("text") or "")[:160],
+                           (" au " + _ph) if _ph else ""),
+                        by="🤖 luna · relance")
+            except Exception:
+                pass
             _lbl = "🤖 luna · demande"
             _prev = [e for e in (order.notes_log or []) if (e.get("by") or "") == _lbl]
             existing = (_prev[-1].get("text") or "") if _prev else ""
@@ -13493,6 +13607,8 @@ def _delayed_postorder_followup(conv_id, page_id, sender_id, platform="", ack=Tr
             if _answered_after(msgs, _latest_client_index(msgs, need_text=True)):
                 return
             _ans = _demand_ack(_customer_lang(_c))
+            if _already_sent_reply(msgs, _ans):
+                return  # « c'est noté » already said — the note is enough
             if _messenger_send_text(page_id, sender_id, _ans, platform):
                 _c.refresh_from_db(fields=["messages"])
                 mm = _c.messages or []
@@ -30449,6 +30565,20 @@ def api_messenger_webhook(request):
                             # repeats; _reply_dup already guards the same message.
                             _already = any(m.get("faq") == _ans
                                            for m in (conv.messages or [])[-6:])
+                            # Barats: never repeat a canned line we already sent
+                            # in this chat (youssefhamrouni_05: same delivery line
+                            # 13×). luna libre answers his NEW message instead,
+                            # or leaves it on the wall for the team.
+                            if (not _already and _price_only_on
+                                    and _already_sent_reply(conv.messages or [],
+                                                            _ans)):
+                                _already = True
+                                try:
+                                    _delayed_brain_autoreply(
+                                        conv.id, page_id, sender_id, platform,
+                                        free=True)
+                                except Exception:
+                                    pass
                             if not _already:
                                 # Record it now (dedup + wall display), then send
                                 # after a human-like ~10s delay in the background.
