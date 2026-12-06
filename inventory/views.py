@@ -2830,6 +2830,24 @@ def _answered_after(msgs, li, exclude_texts=None):
     return False
 
 
+# Marker stored as the text of a customer message whose attachment Meta sent us
+# but we can't read (unknown type / « unsupported ») — so it's never lost.
+_UNREADABLE_MARKER = "📎 Contenu partagé illisible (publication / lien / Marketplace)"
+
+
+def _unreadable_reply(lang):
+    """He sent something (a shared post / product) that didn't come through."""
+    if lang == "fr":
+        return ("L'article que vous avez partagé ne s'affiche pas chez nous 🤍 "
+                "envoyez-nous une capture d'écran (photo) svp, et on vous donne "
+                "le prix tout de suite.")
+    if lang == "ar":
+        return ("الحاجة اللي بعثتها ما وصلتناش واضحة 🤍 ابعثلنا تصويرة (capture) "
+                "متاعها ونعطيوك السوم توّا.")
+    return ("El article elli b3athtou ma dhaharlnech 🤍 ab3athelna capture "
+            "(taswira) mte3ou w na3tiwek el prix taw.")
+
+
 def _norm_reply(t):
     import re as _re
     t = " ".join((t or "").lower().split())
@@ -14845,6 +14863,34 @@ def api_debug_conv(request):
         data["product_facts"] = _offer_facts_line(_cof) if _cof else ""
     except Exception as _pfe:
         data["product_facts"] = "error: %s" % str(_pfe)[:150]
+    # ?graph=1 — what META itself has for this chat (last 15 messages with
+    # attachments / shares / stickers), to spot content the webhook never
+    # delivered or that we dropped (Mohamed Ayedi 2026-12-06: « b3atht l article »
+    # but no article in our copy).
+    if str(request.GET.get("graph") or "") in ("1", "true", "yes"):
+        try:
+            import json as _jg
+            import urllib.request as _ug
+            _tok = _messenger_page_token(c.page_id)
+            _host = ("graph.instagram.com" if c.platform == "instagram"
+                     else "graph.facebook.com")
+            _base = "me" if c.platform == "instagram" else c.page_id
+            _platq = "" if c.platform == "instagram" else "&platform=messenger"
+            _gu = ("https://%s/v21.0/%s/conversations?user_id=%s%s&fields="
+                   "messages.limit(15){message,created_time,from,attachments,"
+                   "shares{link,name,description},sticker,story}&access_token=%s"
+                   % (_host, _base, c.sender_id, _platq,
+                      _ug.quote(_tok or "", safe="")))
+            with _ug.urlopen(_gu, timeout=15) as _gr:
+                data["graph_raw"] = _jg.loads(_gr.read().decode())
+        except Exception as _ge:
+            _es = str(_ge)
+            try:
+                if hasattr(_ge, "read"):
+                    _es += " | " + _ge.read().decode("utf-8", "replace")[:300]
+            except Exception:
+                pass
+            data["graph_raw"] = {"error": _es[:400]}
     # What luna's reply worker last did for this chat (sent / held / silent).
     try:
         from django.core.cache import cache as _ccd
@@ -29763,6 +29809,7 @@ def api_messenger_webhook(request):
                 _audio = []   # voice notes / audio clips
                 _video = []   # video clips
                 _files = []   # other file attachments (pdf, etc.)
+                _unknown_att = []  # attachment types we couldn't read
                 _has_sticker = bool(msg.get("sticker_id"))
                 _sticker_photo = False  # a CUSTOM (photo) sticker, read like a photo
                 # The classic Messenger "like" (thumbs-up) sticker ids — a pure
@@ -29843,11 +29890,47 @@ def api_messenger_webhook(request):
                         _u = _pl.get("url")
                         if _u:
                             _video.append(_u)
+                    elif _atype == "template":
+                        # A shared FACEBOOK POST / catalogue PRODUCT arrives as a
+                        # template: product.elements[] or elements[] with a title
+                        # and an image. Read it like a shared post (photo + caption)
+                        # so the price agent can name the product.
+                        _shared_raw.append(att)
+                        _pl = att.get("payload") or {}
+                        _els = ((_pl.get("product") or {}).get("elements")
+                                or _pl.get("elements") or [])
+                        for _el in _els[:2]:
+                            if not isinstance(_el, dict):
+                                continue
+                            _iu = _el.get("image_url") or ""
+                            if _iu:
+                                images.append(_iu)
+                            _tt = " ".join(x for x in (
+                                (_el.get("title") or "").strip(),
+                                (_el.get("subtitle") or "").strip()) if x)
+                            if _tt and not _shared_caption:
+                                _shared_caption = _tt
+                        if not _els:
+                            _unknown_att.append("template")
                     elif _atype in ("file", "fallback"):
                         _pl = att.get("payload") or {}
                         _u = _pl.get("url")
-                        if _u:
+                        _ft = (_pl.get("title") or att.get("title") or "").strip()
+                        if _atype == "fallback" and _ft and not _shared_caption:
+                            # a shared link (FB post / website) — its title is
+                            # usually the post text: keep it like a caption.
+                            _shared_caption = _ft
+                            _shared_raw.append(att)
+                        elif _u:
                             _files.append(_u)
+                        else:
+                            _unknown_att.append(_atype)
+                    else:
+                        # ANY other type (reel, product, unknown…) used to be
+                        # dropped SILENTLY — the customer thinks he sent it, we
+                        # never see it (Mohamed Ayedi 2026-12-06). Keep a trace.
+                        _shared_raw.append(att)
+                        _unknown_att.append(str(_atype or "inconnu"))
                 # A like/sticker with nothing else: record it as a 👍 so it reads
                 # as an acknowledgement (warm « marhbé »), never as a photo or an
                 # empty message the AI then over-interprets.
@@ -29883,6 +29966,17 @@ def api_messenger_webhook(request):
                     _media_extra["file"] = _files
                     if not (text or "").strip() and not images:
                         text = "📎 Fichier"
+                # Content Meta delivered but we can't read (unknown attachment
+                # type, or Meta's own « unsupported » flag — shared Marketplace
+                # items, some FB post shares): NEVER drop it silently. A visible
+                # marker lands on the wall and luna asks for a screenshot,
+                # acknowledging that he DID send something.
+                if ((_unknown_att or msg.get("is_unsupported"))
+                        and not (text or "").strip() and not images
+                        and not _audio and not _video and not _files):
+                    text = _UNREADABLE_MARKER
+                    _media_extra["unreadable"] = (_unknown_att
+                                                  or ["is_unsupported"])
                 # Mark a CUSTOM (photo) sticker so downstream knows the image came
                 # from a sticker — luna reads it like a photo, but if nothing is
                 # recognised she should NOT nag "envoie une photo plus claire"
@@ -30293,7 +30387,13 @@ def api_messenger_webhook(request):
                                 _browse = _browse_request(conv)
                             except Exception:
                                 _browse = None
-                        if _pick:
+                        if _price_only_on and (text or "").strip() == _UNREADABLE_MARKER:
+                            # He SENT something we can't read (shared FB post /
+                            # Marketplace item…): say so and ask for a screenshot —
+                            # never the plain « ab3athelna taswira » that makes him
+                            # think we ignored what he sent.
+                            _ans = _unreadable_reply(_lang)
+                        elif _pick:
                             try:
                                 conv.identified_offer = (_pick.name or "")[:120]
                                 conv.save(update_fields=["identified_offer",
