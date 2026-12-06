@@ -31081,19 +31081,67 @@ def _extract_order_from_conversation(conv):
     Returns a dict or None. Tuned for Tunisian Arabic / French / English.
     The static instructions ride in a cached system block (EXTRACT_SYSTEM);
     only the conversation changes, so repeat calls are billed at ~10% input."""
-    import json as _json
-    convo_text = "\n".join(
-        f"{'CLIENT' if m.get('from') == 'user' else 'PAGE'}: {m.get('text','')}"
-        for m in (conv.messages or []) if m.get("text")
-    )
+    convo_text = _extraction_convo_text(conv)
     if not convo_text.strip():
         return None
     prompt = "Conversation:\n" + convo_text + "\n\nRéponds avec le JSON:"
     raw = _claude_generate(prompt, max_tokens=800, temperature=0.0,
                            system=EXTRACT_SYSTEM)
+    data = _parse_extraction_json(raw)
+    if data is None:
+        return None
+    # TEST: luna reads the SAME chat in the background; both results are stored
+    # for /extraction-compare/. Never changes `data` or the order.
+    try:
+        _shadow_extract_luna(conv, convo_text, prompt, data)
+    except Exception:
+        pass
+    return data
+
+
+def _extraction_convo_text(conv):
+    """The chat as the extractor reads it: de-duplicated and in DATE order (the
+    raw stored list can have months-old history appended AFTER today's messages
+    — Adnen SeLmi 2026-12-04), and without messages more than 10 days older than
+    the customer's newest one (an old chat's address/size must never leak into
+    today's order). Messages with no readable date are kept."""
+    try:
+        msgs = _clean_conversation_messages(conv.messages or [])
+    except Exception:
+        msgs = list(conv.messages or [])
+    try:
+        _dts = []  # epoch seconds (_parse_msg_ts)
+        for m in msgs:
+            if m.get("from") == "user":
+                _d = _parse_msg_ts(m.get("ts") or "")
+                if _d is not None:
+                    _dts.append(_d)
+        if _dts:
+            _newest = max(_dts)
+            _floor = _newest - 10 * 86400
+            _kept = []
+            for m in msgs:
+                _d = _parse_msg_ts(m.get("ts") or "")
+                try:
+                    if _d is not None and _d < _floor:
+                        continue
+                except Exception:
+                    pass
+                _kept.append(m)
+            msgs = _kept
+    except Exception:
+        pass
+    return "\n".join(
+        f"{'CLIENT' if m.get('from') == 'user' else 'PAGE'}: {m.get('text','')}"
+        for m in msgs if m.get("text"))
+
+
+def _parse_extraction_json(raw):
+    """Parse the extractor's JSON answer (tolerates code fences / extra text)."""
+    import json as _json
+    import re
     if not raw:
         return None
-    # Strip accidental code fences.
     cleaned = raw.strip()
     if cleaned.startswith("```"):
         cleaned = cleaned.strip("`")
@@ -31103,8 +31151,6 @@ def _extract_order_from_conversation(conv):
     try:
         data = _json.loads(cleaned)
     except Exception:
-        # Try to salvage the first {...} block.
-        import re
         m = re.search(r"\{.*\}", cleaned, re.DOTALL)
         if not m:
             return None
@@ -31112,7 +31158,272 @@ def _extract_order_from_conversation(conv):
             data = _json.loads(m.group(0))
         except Exception:
             return None
-    return data
+    return data if isinstance(data, dict) else None
+
+
+def _extract_shadow_model():
+    """luna model for the extraction TEST ('' = test switched off). Config key
+    EXTRACT_SHADOW_MODEL: empty -> gpt-6-luna; 'off' -> no test."""
+    v = (_cfg("EXTRACT_SHADOW_MODEL", "") or "").strip()
+    if v.lower() in ("off", "0", "no", "non"):
+        return ""
+    if not _cfg("OPENAI_API_KEY", "").strip():
+        return ""
+    return v or "gpt-6-luna"
+
+
+def _shadow_extract_luna(conv, convo_text, prompt, haiku_data):
+    """Run luna on the same extraction prompt in a background thread and store
+    Haiku's + luna's results side by side (ExtractionShadow). Once per (chat,
+    exact text) — the extractor re-runs on every new message, and an unchanged
+    chat must not be paid twice. If OpenAI fails and the call silently falls
+    back to Claude, luna's result is recorded as an ERROR, never as luna."""
+    import hashlib
+    import threading
+    import time as _t
+    _model = _extract_shadow_model()
+    if not _model or not getattr(conv, "pk", None):
+        return
+    _h = hashlib.md5(convo_text.encode("utf-8", "ignore")).hexdigest()
+    try:
+        from django.core.cache import cache as _cc
+        if not _cc.add("xshadow:%s:%s" % (conv.pk, _h), 1, 6 * 3600):
+            return
+    except Exception:
+        pass
+    _conv_id = conv.pk
+
+    def _worker():
+        try:
+            from django.db import close_old_connections
+            from .models import ExtractionShadow
+            if ExtractionShadow.objects.filter(conversation_id=_conv_id,
+                                               convo_hash=_h).exists():
+                return
+            _used, _err = [], []
+            _t0 = _t.time()
+            raw = _claude_generate(prompt, max_tokens=800, temperature=0.0,
+                                   system=EXTRACT_SYSTEM, model=_model,
+                                   errbox=_err, usedbox=_used, timeout=60)
+            _ms = int((_t.time() - _t0) * 1000)
+            _luna, _e = None, ""
+            if not _used or not _is_openai_model(_used[-1]):
+                _e = ("luna n'a pas répondu (%s)" % ("; ".join(_err) or "vide"))[:300]
+            else:
+                _luna = _parse_extraction_json(raw)
+                if _luna is None:
+                    _e = ("réponse luna illisible : %s" % (raw or "")[:200])[:300]
+            ExtractionShadow.objects.create(
+                conversation_id=_conv_id, convo_hash=_h,
+                convo_text=convo_text[:20000], haiku=haiku_data, luna=_luna,
+                luna_model=(_used[-1] if _used else _model)[:60],
+                luna_ms=_ms, luna_error=_e)
+        except Exception:
+            pass
+        finally:
+            try:
+                close_old_connections()
+            except Exception:
+                pass
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+def _xc_norm(s):
+    """Lowercase, no accents, single spaces — for comparing extracted values."""
+    import unicodedata
+    s = unicodedata.normalize("NFKD", str(s or "")).encode("ascii", "ignore").decode()
+    return " ".join(s.lower().replace(",", " ").replace("-", " ").split())
+
+
+_XC_COLOR_SYN = {
+    "kahla": "noir", "kahel": "noir", "black": "noir", "noire": "noir",
+    "bidha": "blanc", "abyadh": "blanc", "white": "blanc", "blanche": "blanc",
+    "zar9a": "bleu", "blue": "bleu", "khadhra": "vert", "akhdhar": "vert",
+    "green": "vert", "verte": "vert", "hamra": "rouge", "red": "rouge",
+    "ramadi": "gris", "grey": "gris", "gray": "gris", "grise": "gris",
+    "bonni": "marron", "brown": "marron", "marine": "bleu marine",
+    "navy": "bleu marine",
+}
+
+
+def _xc_color(s):
+    n = _xc_norm(s)
+    return _XC_COLOR_SYN.get(n, n)
+
+
+def _xc_size(s):
+    n = _xc_norm(s).upper().replace(" ", "")
+    return {"SMALL": "S", "MEDIUM": "M", "LARGE": "L", "2XL": "XXL",
+            "3XL": "XXXL"}.get(n, n)
+
+
+def _xc_phone(s):
+    import re
+    d = re.sub(r"\D", "", str(s or ""))
+    if d.startswith("216") and len(d) == 11:
+        d = d[3:]
+    return d
+
+
+def _xc_addr_same(a, b):
+    """Addresses are written differently by each model — compare WORDS: same
+    when 60%+ of the shorter one's words are in the other."""
+    wa = set(w for w in _xc_norm(a).split() if len(w) > 1)
+    wb = set(w for w in _xc_norm(b).split() if len(w) > 1)
+    if not wa and not wb:
+        return True
+    if not wa or not wb:
+        return False
+    return len(wa & wb) / float(min(len(wa), len(wb))) >= 0.6
+
+
+def _xc_fields(d):
+    """The compared fields of one extraction (Haiku or luna)."""
+    d = d or {}
+    items = [i for i in (d.get("items") or []) if isinstance(i, dict)]
+    return {
+        "is_order": bool(d.get("is_order")),
+        "name": (d.get("customer_name") or "").strip(),
+        "phone": _xc_phone(d.get("phone")),
+        "city": (d.get("city") or "").strip(),
+        "address": (d.get("address") or "").strip(),
+        "sizes": sorted(_xc_size(i.get("size")) for i in items if i.get("size")),
+        "colors": sorted(_xc_color(i.get("color")) for i in items if i.get("color")),
+        "qty": sum(int(i.get("qty") or 1) for i in items) if items else 0,
+        "products": [(i.get("product") or "").strip() for i in items],
+    }
+
+
+def _xc_same(field, a, b):
+    if field == "address":
+        return _xc_addr_same(a, b)
+    if field in ("name", "city"):
+        return _xc_norm(a) == _xc_norm(b)
+    return a == b
+
+
+@login_required(login_url="/login/")
+def extraction_compare(request):
+    """TEST PAGE — Haiku vs luna on order extraction (/extraction-compare/).
+    One row per chat (its LATEST comparison). When the order was already
+    handled by the team (no longer « non confirmée »), the order's real phone /
+    gouvernorat / sizes / colours are shown as the TRUTH and each model is
+    scored against it."""
+    if not request.user.is_superuser:
+        return redirect("home")
+    from datetime import timedelta
+    from django.utils import timezone as _tz
+    from .models import ExtractionShadow, Order
+    try:
+        days = max(1, min(60, int(request.GET.get("days", "7"))))
+    except Exception:
+        days = 7
+    only_diff = request.GET.get("diff") == "1"
+    since = _tz.now() - timedelta(days=days)
+    qs = (ExtractionShadow.objects.filter(created_at__gte=since)
+          .select_related("conversation", "conversation__pending_order",
+                          "conversation__pending_order__customer",
+                          "conversation__pending_order__region")
+          .order_by("-created_at"))
+    latest, seen = [], set()
+    for s in qs[:2000]:
+        k = s.conversation_id or ("x%s" % s.pk)
+        if k in seen:
+            continue
+        seen.add(k)
+        latest.append(s)
+
+    FIELDS = [("is_order", "Commande ?"), ("phone", "Téléphone"),
+              ("name", "Nom"), ("city", "Gouvernorat"), ("address", "Adresse"),
+              ("sizes", "Taille(s)"), ("colors", "Couleur(s)"), ("qty", "Quantité")]
+    TRUTH_FIELDS = ("phone", "city", "sizes", "colors")
+    agree = {f: 0 for f, _ in FIELDS}
+    vs_truth = {f: {"haiku": 0, "luna": 0, "n": 0} for f in TRUTH_FIELDS}
+    n_ok = n_err = 0
+    ms_total = 0
+    rows = []
+    for s in latest:
+        hf = _xc_fields(s.haiku)
+        conv = s.conversation
+        order = getattr(conv, "pending_order", None) if conv else None
+        truth = None
+        if order and order.status not in (Order.NON_CONFIRMEE, Order.ANNULEE,
+                                           Order.PAS_SERIEUX):
+            try:
+                _lines = list(order.lines.select_related("variant").all())
+            except Exception:
+                _lines = []
+            truth = {
+                "phone": _xc_phone(getattr(order.customer, "phone", "")),
+                "city": (order.region.name if order.region_id else ""),
+                "sizes": sorted(_xc_size(l.size) for l in _lines if l.size),
+                "colors": sorted(_xc_color(l.variant.color_label)
+                                 for l in _lines if l.variant_id),
+                "address": " ".join(x for x in (order.ville, order.localite,
+                                                order.address) if x),
+                "name": order.customer_name or getattr(order.customer, "name", ""),
+            }
+        if s.luna_error or s.luna is None:
+            n_err += 1
+            lf = None
+        else:
+            n_ok += 1
+            ms_total += s.luna_ms or 0
+            lf = _xc_fields(s.luna)
+        cells, n_diff = [], 0
+        for f, label in FIELDS:
+            hv, lv = hf.get(f), (lf.get(f) if lf else None)
+            same = (lf is not None) and _xc_same(f, hv, lv)
+            if lf is not None:
+                if same:
+                    agree[f] += 1
+                else:
+                    n_diff += 1
+            tv = truth.get(f) if truth else None
+            h_ok = l_ok = None
+            if truth and f in TRUTH_FIELDS and tv not in (None, "", []):
+                h_ok = _xc_same(f, hv, tv)
+                if lf is not None:
+                    l_ok = _xc_same(f, lv, tv)
+                    vs_truth[f]["n"] += 1
+                    vs_truth[f]["haiku"] += 1 if h_ok else 0
+                    vs_truth[f]["luna"] += 1 if l_ok else 0
+
+            def _show(v):
+                if isinstance(v, bool):
+                    return "oui" if v else "non"
+                if isinstance(v, list):
+                    return ", ".join(str(x) for x in v) or "—"
+                return str(v) if v not in (None, "", 0) else "—"
+            cells.append({"label": label, "haiku": _show(hv),
+                          "luna": (_show(lv) if lf is not None else "⚠"),
+                          "truth": (_show(tv) if truth and tv not in (None, "")
+                                    else ""),
+                          "same": same, "h_ok": h_ok, "l_ok": l_ok})
+        if only_diff and n_diff == 0 and lf is not None:
+            continue
+        rows.append({
+            "s": s, "conv": conv, "order": order, "truth": bool(truth),
+            "cells": cells, "n_diff": n_diff, "err": s.luna_error,
+            "name": (conv.sender_name if conv else "") or "—",
+            "products_h": ", ".join(p for p in hf["products"] if p) or "—",
+            "products_l": (", ".join(p for p in lf["products"] if p) or "—")
+                          if lf else "⚠",
+        })
+    summary = [{"label": lbl,
+                "pct": (round(100.0 * agree[f] / n_ok) if n_ok else None)}
+               for f, lbl in FIELDS]
+    truth_summary = [{"label": dict(FIELDS)[f], "n": v["n"],
+                      "haiku": v["haiku"], "luna": v["luna"]}
+                     for f, v in vs_truth.items()]
+    return render(request, "inventory/extraction_compare.html", {
+        "rows": rows, "days": days, "only_diff": only_diff,
+        "n_total": len(latest), "n_ok": n_ok, "n_err": n_err,
+        "avg_s": (round(ms_total / 1000.0 / n_ok, 1) if n_ok else None),
+        "summary": summary, "truth_summary": truth_summary,
+        "model": _extract_shadow_model() or "désactivé",
+    })
 
 
 def _web_resolve_tn_locality(text, all_regions, all_delegations, norm_fn):

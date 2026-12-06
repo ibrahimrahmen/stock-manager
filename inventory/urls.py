@@ -154,6 +154,8 @@ urlpatterns = [
     path("api/conversations/<int:pk>/fingerprint/", views.api_debug_fingerprint, name="api_debug_fingerprint"),
     # Ads & offers: Meta spend per campaign linked to offers, cross-source revenue
     path("ads-offers/", views.ads_offers_dashboard, name="ads_offers_dashboard"),
+    # TEST: Haiku vs luna order extraction, side by side (nothing auto-applied)
+    path("extraction-compare/", views.extraction_compare, name="extraction_compare"),
     path("api/ads/<int:pk>/link-offer/", views.api_ad_link_offer, name="api_ad_link_offer"),
     path("api/ads/<int:pk>/archive/", views.api_ad_archive, name="api_ad_archive"),
     path("api/ads/autolink-by-name/", views.api_ads_autolink, name="api_ads_autolink"),

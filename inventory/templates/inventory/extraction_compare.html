@@ -1,0 +1,146 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Test extraction — Haiku vs luna</title>
+<link href="https://fonts.googleapis.com/css2?family=DM+Serif+Display&family=DM+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0;}
+:root{
+  --bg:#0f0f0d;--surface:#1a1a17;--surface2:#222220;
+  --border:rgba(255,255,255,0.08);--text:#f0ede6;--muted:#8a887f;
+  --green:#4ade9a;--green-dim:rgba(74,222,154,0.15);
+  --amber:#f5a623;--amber-dim:rgba(245,166,35,0.15);
+  --red:#f87171;--red-dim:rgba(248,113,113,0.15);
+  --blue:#60a5fa;--blue-dim:rgba(96,165,250,0.15);
+}
+body{background:var(--bg);font-family:'DM Sans',system-ui,sans-serif;color:var(--text);min-height:100vh;}
+.topbar{display:flex;justify-content:space-between;align-items:center;padding:18px 24px;border-bottom:0.5px solid var(--border);}
+.brand{font-family:'DM Serif Display',Georgia,serif;font-size:22px;}
+.topbar a{color:var(--muted);text-decoration:none;padding:6px 12px;border:0.5px solid var(--border);border-radius:20px;font-size:13px;}
+.container{padding:24px 16px;max-width:1040px;margin:0 auto;}
+.title{font-family:'DM Serif Display',Georgia,serif;font-size:28px;margin-bottom:6px;}
+.sub{color:var(--muted);font-size:14px;line-height:1.5;max-width:70ch;margin-bottom:18px;}
+.filters{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:20px;}
+.filters a{color:var(--muted);text-decoration:none;padding:6px 12px;border:0.5px solid var(--border);border-radius:20px;font-size:13px;}
+.filters a.on{color:var(--text);background:var(--surface2);border-color:rgba(255,255,255,0.2);}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-bottom:18px;}
+.kpi{background:var(--surface);border:0.5px solid var(--border);border-radius:12px;padding:12px 14px;}
+.kpi .l{color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:.04em;}
+.kpi .v{font-size:22px;font-weight:600;margin-top:4px;}
+.box{background:var(--surface);border:0.5px solid var(--border);border-radius:12px;padding:14px;margin-bottom:18px;overflow-x:auto;}
+.box h3{font-size:14px;margin-bottom:10px;color:var(--muted);font-weight:500;}
+table{width:100%;border-collapse:collapse;font-size:13px;}
+th,td{text-align:left;padding:7px 8px;border-bottom:0.5px solid var(--border);vertical-align:top;}
+th{color:var(--muted);font-weight:500;font-size:12px;}
+.card{background:var(--surface);border:0.5px solid var(--border);border-radius:12px;padding:14px;margin-bottom:12px;}
+.card.diff{border-color:rgba(245,166,35,0.45);}
+.card.err{border-color:rgba(248,113,113,0.45);}
+.chead{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:8px;}
+.chead .n{font-weight:600;}
+.chead .m{color:var(--muted);font-size:12px;}
+.pill{display:inline-block;padding:2px 8px;border-radius:12px;font-size:12px;}
+.p-green{background:var(--green-dim);color:var(--green);}
+.p-amber{background:var(--amber-dim);color:var(--amber);}
+.p-red{background:var(--red-dim);color:var(--red);}
+.p-blue{background:var(--blue-dim);color:var(--blue);}
+tr.d td{background:var(--amber-dim);}
+.ok{color:var(--green);} .ko{color:var(--red);}
+details{margin-top:8px;font-size:12px;color:var(--muted);}
+details pre{white-space:pre-wrap;word-break:break-word;margin-top:6px;font-family:inherit;color:var(--text);max-height:300px;overflow:auto;}
+.empty{color:var(--muted);padding:30px;text-align:center;}
+a.lk{color:var(--blue);text-decoration:none;}
+</style>
+</head>
+<body>
+<div class="topbar">
+  <div class="brand">Test extraction</div>
+  <a href="/">← Accueil</a>
+</div>
+<div class="container">
+  <div class="title">Haiku vs luna — lecture des commandes</div>
+  <p class="sub">
+    Pour chaque commande prise dans un chat, <b>luna</b> ({{ model }}) lit la même conversation que
+    <b>Haiku</b>. C'est <b>Haiku qui crée la commande</b> : luna est seulement comparée, rien n'est changé.
+    Quand l'équipe a déjà traité la commande, ses vraies valeurs servent de <b>vérité</b> (colonne « Commande »).
+  </p>
+
+  <div class="filters">
+    <a href="?days=1{% if only_diff %}&diff=1{% endif %}" class="{% if days == 1 %}on{% endif %}">24 h</a>
+    <a href="?days=3{% if only_diff %}&diff=1{% endif %}" class="{% if days == 3 %}on{% endif %}">3 jours</a>
+    <a href="?days=7{% if only_diff %}&diff=1{% endif %}" class="{% if days == 7 %}on{% endif %}">7 jours</a>
+    <a href="?days=30{% if only_diff %}&diff=1{% endif %}" class="{% if days == 30 %}on{% endif %}">30 jours</a>
+    {% if only_diff %}
+      <a href="?days={{ days }}" class="on">Seulement les différences ✕</a>
+    {% else %}
+      <a href="?days={{ days }}&diff=1">Seulement les différences</a>
+    {% endif %}
+  </div>
+
+  <div class="kpis">
+    <div class="kpi"><div class="l">Chats comparés</div><div class="v">{{ n_total }}</div></div>
+    <div class="kpi"><div class="l">luna a répondu</div><div class="v">{{ n_ok }}</div></div>
+    <div class="kpi"><div class="l">luna en échec</div><div class="v">{{ n_err }}</div></div>
+    <div class="kpi"><div class="l">Temps luna moyen</div><div class="v">{% if avg_s is not None %}{{ avg_s }} s{% else %}—{% endif %}</div></div>
+  </div>
+
+  <div class="box">
+    <h3>Haiku et luna sont d'accord sur…</h3>
+    <table>
+      <tr>{% for s in summary %}<th>{{ s.label }}</th>{% endfor %}</tr>
+      <tr>{% for s in summary %}<td>{% if s.pct is not None %}<span class="pill {% if s.pct >= 95 %}p-green{% elif s.pct >= 80 %}p-amber{% else %}p-red{% endif %}">{{ s.pct }} %</span>{% else %}—{% endif %}</td>{% endfor %}</tr>
+    </table>
+  </div>
+
+  <div class="box">
+    <h3>Qui avait raison ? (commandes déjà traitées par l'équipe)</h3>
+    <table>
+      <tr><th>Champ</th><th>Commandes vérifiables</th><th>Haiku juste</th><th>luna juste</th></tr>
+      {% for t in truth_summary %}
+      <tr><td>{{ t.label }}</td><td>{{ t.n }}</td>
+        <td>{% if t.n %}{{ t.haiku }} / {{ t.n }}{% else %}—{% endif %}</td>
+        <td>{% if t.n %}{{ t.luna }} / {{ t.n }}{% else %}—{% endif %}</td></tr>
+      {% endfor %}
+    </table>
+  </div>
+
+  {% for r in rows %}
+  <div class="card {% if r.err %}err{% elif r.n_diff %}diff{% endif %}">
+    <div class="chead">
+      <div>
+        <span class="n">{{ r.name }}</span>
+        {% if r.err %}<span class="pill p-red">luna en échec</span>
+        {% elif r.n_diff %}<span class="pill p-amber">{{ r.n_diff }} différence{{ r.n_diff|pluralize }}</span>
+        {% else %}<span class="pill p-green">identiques</span>{% endif %}
+        {% if r.truth %}<span class="pill p-blue">vérifiée par l'équipe</span>{% endif %}
+      </div>
+      <div class="m">
+        {{ r.s.created_at|date:"d/m H:i" }}
+        {% if r.order %} · <a class="lk" href="/orders/{{ r.order.pk }}/">commande #{{ r.order.pk }}</a> ({{ r.order.get_status_display }}){% endif %}
+        {% if r.s.luna_ms %} · luna {{ r.s.luna_ms }} ms{% endif %}
+      </div>
+    </div>
+    {% if r.err %}<div class="m ko" style="font-size:12px;margin-bottom:6px;">{{ r.err }}</div>{% endif %}
+    <div style="overflow-x:auto;">
+    <table>
+      <tr><th>Champ</th><th>Haiku (utilisé)</th><th>luna (test)</th>{% if r.truth %}<th>Commande</th>{% endif %}</tr>
+      {% for c in r.cells %}
+      <tr class="{% if not c.same and not r.err %}d{% endif %}">
+        <td>{{ c.label }}</td>
+        <td>{{ c.haiku }}{% if c.h_ok == True %} <span class="ok">✓</span>{% elif c.h_ok == False %} <span class="ko">✗</span>{% endif %}</td>
+        <td>{{ c.luna }}{% if c.l_ok == True %} <span class="ok">✓</span>{% elif c.l_ok == False %} <span class="ko">✗</span>{% endif %}</td>
+        {% if r.truth %}<td>{{ c.truth|default:"" }}</td>{% endif %}
+      </tr>
+      {% endfor %}
+      <tr><td>Produit(s)</td><td>{{ r.products_h }}</td><td>{{ r.products_l }}</td>{% if r.truth %}<td></td>{% endif %}</tr>
+    </table>
+    </div>
+    <details><summary>Voir la conversation lue</summary><pre>{{ r.s.convo_text }}</pre></details>
+  </div>
+  {% empty %}
+  <div class="empty">Aucune comparaison pour l'instant. Elles apparaissent dès qu'un client envoie ses infos de commande dans un chat.</div>
+  {% endfor %}
+</div>
+</body>
+</html>

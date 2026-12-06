@@ -2320,3 +2320,27 @@ class DeciderFeedback(models.Model):
 
     def __str__(self):
         return f"{self.sender_name or self.conv_id}: {self.intent} → {self.verdict}"
+
+
+class ExtractionShadow(models.Model):
+    """TEST ONLY — luna (OpenAI) reads the same chat as Claude Haiku when an
+    order is extracted from a DM, and both results are stored side by side so
+    the owner can compare them on /extraction-compare/ BEFORE luna is allowed
+    to create orders. Haiku's result is still the only one that creates/updates
+    the order; nothing here touches orders."""
+    conversation = models.ForeignKey(MessengerConversation, on_delete=models.SET_NULL,
+                                     null=True, blank=True, related_name="extraction_shadows")
+    convo_hash   = models.CharField(max_length=32, db_index=True)
+    convo_text   = models.TextField(blank=True, default="")
+    haiku        = models.JSONField(null=True, blank=True)
+    luna         = models.JSONField(null=True, blank=True)
+    luna_model   = models.CharField(max_length=60, blank=True, default="")
+    luna_ms      = models.IntegerField(default=0)
+    luna_error   = models.CharField(max_length=300, blank=True, default="")
+    created_at   = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"shadow conv={self.conversation_id} @ {self.created_at:%Y-%m-%d %H:%M}"
