@@ -12250,6 +12250,87 @@ def _conv_last_user_key(conv):
     return ""
 
 
+def _customer_memory(conv):
+    """CUSTOMER MEMORY for luna (owner 2026-12-06): this customer's orders from
+    ANY chat — so she recognises a returning customer (lost__khvled_: polo
+    ordered the day before in another chat, luna knew nothing). Found by the
+    phone written in this chat, his Messenger/IG id on the customer, and the
+    orders of his past chats. Plain database reads, no AI call. Returns a short
+    French block ('' for a new customer). Cached ~2 min per chat state."""
+    from django.core.cache import cache as _cc
+    from datetime import timedelta as _td
+    from django.utils import timezone as _tz
+    from django.db.models import Q
+    from .models import Order, Customer, MessengerConversation as _MC
+    _key = "custmem:%s:%s" % (getattr(conv, "pk", ""), len(conv.messages or []))
+    try:
+        _hit = _cc.get(_key)
+        if _hit is not None:
+            return _hit
+    except Exception:
+        pass
+    out = ""
+    try:
+        cust_ids, order_ids = set(), set()
+        _txt = " ".join((m.get("text") or "") for m in (conv.messages or [])
+                        if m.get("from") == "user")
+        _ph = _extract_tn_phone(_txt)
+        if _ph:
+            cust_ids.update(Customer.objects.filter(phone=_ph)
+                            .values_list("id", flat=True))
+        _sid = (getattr(conv, "sender_id", "") or "").strip()
+        if _sid:
+            cust_ids.update(Customer.objects.filter(customer_psid=_sid)
+                            .values_list("id", flat=True))
+            order_ids.update(
+                pid for pid in _MC.objects.filter(
+                    sender_id=_sid, pending_order__isnull=False)
+                .values_list("pending_order_id", flat=True) if pid)
+        if getattr(conv, "pending_order_id", None):
+            order_ids.add(conv.pending_order_id)
+        if cust_ids or order_ids:
+            qs = (Order.objects.filter(Q(customer_id__in=cust_ids)
+                                       | Q(id__in=order_ids))
+                  .select_related("region")
+                  .prefetch_related("order_offers", "lines__product",
+                                    "lines__variant"))
+            recent = list(qs.filter(created_at__gte=_tz.now() - _td(days=120))
+                          .order_by("-id")[:4])
+            if recent:
+                _all = list(qs.values_list("status", flat=True))
+                _deliv = sum(1 for s in _all if s in (Order.LIVREE, Order.PAYEE))
+                _ret = sum(1 for s in _all if s in (Order.RETURNED, Order.RETURNING))
+                rows = []
+                for o in recent:
+                    try:
+                        _art = (o.article_summary or "").strip()
+                    except Exception:
+                        _art = ""
+                    if _art.strip("—- ") == "":
+                        _art = ""
+                    _st = o.get_status_display()
+                    _nv = (getattr(o, "navex_last_status", "") or "").strip()
+                    if _nv and o.status not in (Order.NON_CONFIRMEE, Order.ANNULEE):
+                        _st += " (livreur : %s)" % _nv
+                    _gov = o.region.name if o.region_id else (o.ville or "")
+                    rows.append("- commande du %s : %s — %s%s%s" % (
+                        _tz.localtime(o.created_at).strftime("%d/%m"),
+                        _art or "articles pas encore choisis par l'équipe",
+                        _st, (" — " + _gov) if _gov else "",
+                        "  ← commande de CE chat"
+                        if o.id == getattr(conv, "pending_order_id", None) else ""))
+                out = ("MÉMOIRE CLIENT (ses commandes, tous chats confondus — "
+                       "client connu : %d livrée(s), %d retour(s)) :\n%s\n"
+                       % (_deliv, _ret, "\n".join(rows)))
+    except Exception:
+        out = ""
+    try:
+        _cc.set(_key, out, 120)
+    except Exception:
+        pass
+    return out
+
+
 def _classify_intent_ai(conv):
     """AI intent router: a CHEAP model reads the recent chat and returns ONE word
     = which agent. Returns (key,label) or None on any failure / over the daily cap
@@ -12390,6 +12471,17 @@ def _classify_intent_ai(conv):
     except Exception:
         pass
     _prompt = "\n".join(lines[-10:])
+    # Returning customer: his orders from ANY chat, so « win wselt ? » / « badelli
+    # el taille » / « n7eb zeda kabout » are read against what he already ordered.
+    try:
+        _mem = _customer_memory(conv)
+    except Exception:
+        _mem = ""
+    if _mem:
+        _prompt = (_mem + "(Contexte seulement : classe toujours le DERNIER "
+                   "message du client. Commande en cours + il demande où elle "
+                   "est = delivery ; il veut la changer = modify ; il veut un "
+                   "AUTRE article = order ou price.)\n\nConversation:\n" + _prompt)
 
     def _decide_once(_model, _mt=5):
         # The decider needs room when it runs on a REASONING model (luna): a tiny
@@ -12919,7 +13011,22 @@ def _ai_fallback_brain(conv, page=None, model=None, free=False):
                 % _offer_facts_line(_co, _pgb))
         except Exception:
             _prod = ""
-    prompt = _pre + _prod + (("DÉLAI LIVRAISON (si le client demande QUAND ça arrive, réponds "
+    # CUSTOMER MEMORY: his orders from ANY chat (a returning customer is
+    # recognised; never re-ask what he already gave; « my order » = that one).
+    _memb = ""
+    try:
+        _m0 = _customer_memory(conv)
+        if _m0:
+            _memb = _m0 + (
+                "Utilise cette mémoire comme un vendeur qui reconnaît son client : "
+                "s'il parle de « sa commande », c'est celle-là ; ne lui redemande "
+                "pas ce qu'il a déjà donné ; s'il veut un AUTRE article, c'est une "
+                "nouvelle commande en plus. Ne cite que le statut écrit ici, sans "
+                "inventer de date ni de promesse, et ne lis pas cette liste au "
+                "client s'il ne demande rien sur ses commandes.\n\n")
+    except Exception:
+        _memb = ""
+    prompt = _memb + _pre + _prod + (("DÉLAI LIVRAISON (si le client demande QUAND ça arrive, réponds "
                       "EXACTEMENT par : « %s »):\n\n" % _deliv_line) if _deliv_line
                      else "") + "Conversation:\n%s\n\nJSON:" % transcript
     errbox = []
@@ -14545,6 +14652,11 @@ def api_debug_conv(request):
         data["product_facts"] = _offer_facts_line(_cof) if _cof else ""
     except Exception as _pfe:
         data["product_facts"] = "error: %s" % str(_pfe)[:150]
+    # The customer memory luna's decider + brain receive (his orders, any chat).
+    try:
+        data["customer_memory"] = _customer_memory(c)
+    except Exception as _cme:
+        data["customer_memory"] = "error: %s" % str(_cme)[:150]
     # Browse carousel test (sends nothing): what « other models » would show.
     try:
         _bc, _bi, _br = _browse_carousel_for_conv(c)
