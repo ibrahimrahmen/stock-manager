@@ -117,7 +117,7 @@ a.lk{color:var(--blue);text-decoration:none;}
       </div>
       <div class="m">
         {{ r.s.created_at|date:"d/m H:i" }}
-        {% if r.order %} · <a class="lk" href="/orders/{{ r.order.pk }}/">commande #{{ r.order.pk }}</a> ({{ r.order.get_status_display }}){% endif %}
+        {% if r.order %} · <a class="lk" href="/sales-orders/{{ r.order.pk }}/">commande #{{ r.order.pk }}</a> ({{ r.order.get_status_display }}){% endif %}
         {% if r.s.luna_ms %} · luna {{ r.s.luna_ms }} ms{% endif %}
       </div>
     </div>

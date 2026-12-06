@@ -1513,9 +1513,32 @@ def _price_agent_trace_raw(conv, page, allow_vision=True, allow_photo_tiers=True
                 # A customer who sent a PHOTO (no price question typed) wants both:
                 # the price AND how to order. Add the how-to-order line so we answer
                 # both at once instead of making them ask again.
+                # But NEVER re-ask what he already gave (lost__khvled_ 2026-12-06:
+                # phone + address + XL already sent, then a photo « hedha li nehki
+                # 3lih » got « ab3athelna taille, adresse w noumrou » -> « I gave
+                # them to you at the start »). Ask only the MISSING details; if
+                # nothing is missing, just confirm we have his order.
                 if has_photo and not price_kw and not avail_kw:
-                    return _r + (" 🤍\nBech t3adi commande ab3athelna taille, "
-                                 "adresse w noumrou 🤍")
+                    try:
+                        _miss = _order_agent_line(conv)
+                    except Exception:
+                        _miss = None
+                    if _miss is None:
+                        return _r + (" 🤍\nBech t3adi commande ab3athelna taille, "
+                                     "adresse w noumrou 🤍")
+                    if _miss:
+                        return _r + " 🤍\n" + _miss
+                    try:
+                        _lg = _customer_lang(conv)
+                    except Exception:
+                        _lg = "tn"
+                    return _r + " 🤍\n" + (
+                        "C'est noté, nous avons toutes vos informations 🤍 notre "
+                        "équipe vous appelle pour confirmer." if _lg == "fr"
+                        else "تمّ 🤍 عندنا المعلومات الكل متاعك، الفريق باش يكلّمك "
+                             "باش يأكّد الكوموند." if _lg == "ar"
+                        else "Behi, notina 🤍 3andna les infos lkol, el équipe bech "
+                             "tkalmek bech tconfirmi el commande.")
                 return _r
 
             trace["reply"] = _order_tail("%s %s Dt + %s dt livraison" % (
@@ -32342,6 +32365,101 @@ def api_messenger_poll_cron(request):
                          "recovered_orders": retried})
 
 
+# Category / filler words that don't tell two products apart (« kabout north
+# face » vs « polo tricotage laine » must compare on « north face » / « polo… »).
+_SECOND_ORDER_GENERIC = {
+    "pull", "pulls", "veste", "vestes", "ensemble", "ensembles", "hoodie",
+    "pantalon", "jogging", "kabout", "kaboot", "doudoune", "jacket", "bomber",
+    "bombers", "polo", "tshirt", "t-shirt", "sweat", "gilet", "espadrille",
+    "claquette", "the", "de", "du", "la", "le", "les", "et", "avec", "mta3",
+    "noir", "blanc", "bleu", "gris", "beige", "marron", "vert", "rouge",
+    "black", "white", "gray", "grey", "classic", "pcs", "pieces", "piece",
+}
+
+
+def _second_order_kind(conv, data, active):
+    """Does this chat ask for a DIFFERENT product than the customer's active
+    order? Returns (kind, label): 'same' (same product -> a duplicate),
+    'different', or 'unknown' (can't tell -> treated like 'same'). Compares the
+    resolved offers first, then the distinctive words of the names."""
+    from .models import Offer
+    wanted = []
+    for it in ((data or {}).get("items") or []):
+        if isinstance(it, dict) and (it.get("product") or "").strip():
+            wanted.append(it["product"].strip())
+    try:
+        _ctx = _conv_context_offer(conv)
+    except Exception:
+        _ctx = None
+    if _ctx is not None:
+        wanted.append(_ctx.name)
+    if not wanted:
+        return ("unknown", "")
+    act_names, act_ids = [], set()
+    for oo in active.order_offers.all():
+        if oo.offer_id:
+            act_ids.add(oo.offer_id)
+        if (oo.offer_name or "").strip():
+            act_names.append(oo.offer_name.strip())
+    for l in active.lines.select_related("product").all():
+        if l.product_id and l.product.name:
+            act_names.append(l.product.name)
+    if not act_names and not act_ids:
+        return ("unknown", wanted[0])
+
+    def _words(s):
+        return {w for w in _xc_norm(s).split()
+                if len(w) > 1 and w not in _SECOND_ORDER_GENERIC}
+
+    act_words = [_words(n) for n in act_names]
+    try:
+        _offers = list(Offer.objects.filter(is_active=True).only("id", "name"))
+    except Exception:
+        _offers = []
+    any_distinct = False
+    for w in wanted:
+        # 1) resolved to an offer already on the active order -> same
+        o = None
+        if _ctx is not None and w == _ctx.name:
+            o = _ctx
+        else:
+            o = next((x for x in _offers
+                      if (x.name or "").strip().lower() == w.lower()), None)
+            if o is None and _offers:
+                try:
+                    _b, _s, _c = _fuzzy_offer_match(w, _offers)
+                    o = _b if (_b is not None and _c) else None
+                except Exception:
+                    o = None
+        if o is not None and o.id in act_ids:
+            return ("same", w)
+        # 2) shares most distinctive words with a product on the order -> same
+        ww = _words(w)
+        if not ww:
+            continue
+        any_distinct = True
+        for aw in act_words:
+            if aw and len(ww & aw) / float(min(len(ww), len(aw))) >= 0.6:
+                return ("same", w)
+    if not any_distinct:
+        return ("unknown", wanted[0])
+    _lbl = (_ctx.name if _ctx is not None else wanted[0])
+    try:
+        _it = next(i for i in ((data or {}).get("items") or [])
+                   if isinstance(i, dict))
+        _ex = ", ".join(x for x in ((_it.get("color") or "").strip(),
+                                    ("taille " + _it["size"].strip())
+                                    if (_it.get("size") or "").strip() else "")
+                        if x)
+        if _ex:
+            _lbl = "%s (%s)" % (_lbl, _ex)
+    except StopIteration:
+        pass
+    except Exception:
+        pass
+    return ("different", _lbl)
+
+
 def _try_extract_and_create_pending(conv, skip_gemini=False, pre_data=None):
     """When a phone number appears, create a pending non_confirmee Order even if
     product/size/address are still missing — staff finish the rest so no order
@@ -32478,7 +32596,18 @@ def _try_extract_and_create_pending(conv, skip_gemini=False, pre_data=None):
     # paid, returned, or cancelled). If this customer (matched by phone) still
     # has an in-flight order, do NOT create a duplicate — attach the new message
     # to that existing order's conversation instead and stop.
+    # EXCEPTION (owner 2026-12-06, lost__khvled_: polo ordered on the 5th and
+    # sent to Navex, then a North Face doudoune ordered on the 6th in a NEW chat
+    # -> no order was created, yet he got « Wselna talabek »): when this chat asks
+    # for a DIFFERENT product than the active order,
+    #   - active order still NON CONFIRMÉE -> attach + a note asking the team to
+    #     ADD the new product (one parcel; products are picked by the team);
+    #   - active order already confirmée / sent -> CREATE a separate new order,
+    #     with a note pointing to the order in progress.
+    # The same product again (or an unknown product) stays a duplicate: attach.
     _phone = shaped.get("phone") or ""
+    _second_of = None  # the active order a NEW 2nd order is created next to
+    _wanted = ""
     if _phone:
         from .models import Customer
         _FINISHED = (Order.LIVREE, Order.PAYEE, Order.RETURNED,
@@ -32488,7 +32617,26 @@ def _try_extract_and_create_pending(conv, skip_gemini=False, pre_data=None):
             _active = (Order.objects.filter(customer=_cust, sales_page_id=sp_id)
                        .exclude(status__in=_FINISHED)
                        .order_by("-id").first())
+            _kind, _wanted = ("same", "")
             if _active and _active.id != conv.pending_order_id:
+                try:
+                    _kind, _wanted = _second_order_kind(conv, data, _active)
+                except Exception:
+                    _kind, _wanted = ("same", "")
+            if (_active and _active.id != conv.pending_order_id
+                    and _kind == "different"
+                    and _active.status != Order.NON_CONFIRMEE):
+                _second_of = _active  # -> fall through and CREATE a new order
+            elif _active and _active.id != conv.pending_order_id:
+                if _kind == "different":
+                    try:
+                        _write_luna_note_on_order(
+                            _active,
+                            "➕ Le client demande AUSSI : %s (dans un 2e chat). "
+                            "À ajouter à cette commande avant de confirmer."
+                            % _wanted, by="🤖 luna · 2e article")
+                    except Exception:
+                        pass
                 # Link this conversation to the existing active order so staff
                 # see the new messages there, but don't create a second order.
                 try:
@@ -32531,6 +32679,22 @@ def _try_extract_and_create_pending(conv, skip_gemini=False, pre_data=None):
             order.notes = (order.notes + "\n" + "\n".join(extra_notes)).strip()
             order.save(update_fields=["conversation_text", "conversation_updated_at",
                                       "notes", "updated_at"])
+            if _second_of is not None and _second_of.id != order.id:
+                try:
+                    _write_luna_note_on_order(
+                        order,
+                        "⚠️ 2ème commande : ce client a déjà la commande #%s (%s) "
+                        "en cours. Ici il demande : %s."
+                        % (_second_of.id, _second_of.get_status_display(),
+                           _wanted or "un autre article"),
+                        by="🤖 luna · 2e commande")
+                    _write_luna_note_on_order(
+                        _second_of,
+                        "ℹ️ Le client a passé une 2e commande #%s (%s) dans un "
+                        "autre chat." % (order.id, _wanted or "autre article"),
+                        by="🤖 luna · 2e commande")
+                except Exception:
+                    pass
             # Link the PSID to the customer for future message matching.
             if order.customer and conv.sender_id and not order.customer.customer_psid:
                 order.customer.customer_psid = conv.sender_id
