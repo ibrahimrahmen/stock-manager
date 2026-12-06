@@ -2812,7 +2812,14 @@ def _answered_after(msgs, li, exclude_texts=None):
             continue
         if not ((m.get("text") or "").strip() or m.get("carousel")):
             continue
-        if exclude_texts and " ".join((m.get("text") or "").split()) in exclude_texts:
+        # Late-echo filter: ONLY for messages delivered by Meta (they carry a
+        # real mid). Our OWN sends are stored with mid "" — a repeat of an
+        # earlier canned line (« 119 Dt + 7 dt livraison » sent again) is a real
+        # answer, not an echo. Filtering those made every retry pass think the
+        # customer was still unanswered -> the same price sent 6× in one chat,
+        # even in reply to « Bhy » (yassin___soui, 2026-12-06).
+        if (exclude_texts and (m.get("mid") or "").strip()
+                and " ".join((m.get("text") or "").split()) in exclude_texts):
             continue
         pt = _parse_msg_ts(m.get("ts"))
         if pt is not None and ut is not None:
@@ -2821,6 +2828,19 @@ def _answered_after(msgs, li, exclude_texts=None):
         elif j > li:
             return True
     return False
+
+
+def _price_claim(conv_id, msgs, li):
+    """Shared one-send lock for the price worker: the first worker to claim the
+    customer's newest message sends; parallel workers (photo + text bubbles,
+    duplicate webhook deliveries) stay quiet. True = you may send."""
+    try:
+        from django.core.cache import cache as _cc
+        _m = msgs[li] if 0 <= li < len(msgs) else {}
+        _id = (_m.get("mid") or "").strip() or ("%s:%s" % (li, _m.get("ts") or ""))
+        return bool(_cc.add("price_sent:%s:%s" % (conv_id, _id), 1, 3600))
+    except Exception:
+        return True
 
 
 def _delayed_price_autoreply(conv_id, page_id, sender_id, platform=""):
@@ -2959,6 +2979,10 @@ def _delayed_price_autoreply(conv_id, page_id, sender_id, platform=""):
                             _ans = _pfx + _ans
                     except Exception:
                         pass
+                    # ONE price per customer message: a photo + « 9adch » each
+                    # spawn a worker, and both used to send (yassin___soui).
+                    if not _price_claim(conv_id, msgs, _lu):
+                        return
                     if _messenger_send_text(page_id, sender_id, _ans, platform):
                         mm = _c.messages or []
                         mm.append({"from": "page", "text": _ans, "ts": "",
@@ -2972,6 +2996,8 @@ def _delayed_price_autoreply(conv_id, page_id, sender_id, platform=""):
                     # identify) — asking for a photo then reads as not listening.
                     # Leave it for a human instead (it's on the wall as waiting).
                     if 0 <= _lu < len(msgs) and msgs[_lu].get("sticker"):
+                        return
+                    if not _price_claim(conv_id, msgs, _lu):
                         return
                     if _messenger_send_text(page_id, sender_id, _ans, platform):
                         mm = _c.messages or []
@@ -3166,6 +3192,7 @@ def _delayed_brain_autoreply(conv_id, page_id, sender_id, platform="", free=Fals
                 for _m in msgs[:_lu + 1]
                 if _m.get("from") == "page" and (_m.get("text") or "").strip())
             if _answered_after(msgs, _lu, _prior_page):
+                _brain_outcome(conv_id, "pas lancé : déjà répondu")
                 return
             sp_id = MESSENGER_PAGE_TO_SALESPAGE.get(
                 str(_c.page_id or ""), MESSENGER_DEFAULT_SALESPAGE)
@@ -3174,17 +3201,36 @@ def _delayed_brain_autoreply(conv_id, page_id, sender_id, platform="", free=Fals
             _pg = _SP.objects.filter(pk=sp_id).first()
             try:
                 _br = _ai_fallback_brain(_c, page=_pg, free=free)
-            except Exception:
-                _br = {}
+            except Exception as _be:
+                _br = {"error": str(_be)[:150]}
+            # luna came back with NOTHING (timeout / OpenAI hiccup / empty) and
+            # no decision either way -> try ONCE more before giving up, so a
+            # transient error doesn't leave the customer unanswered
+            # (yassin___soui 2026-12-06: the wall later showed a good reply).
+            if (not ((_br or {}).get("reply") or "").strip()
+                    and not (_br or {}).get("needs_human")
+                    and not (_br or {}).get("wants_order")):
+                _t.sleep(3)
+                try:
+                    _br2 = _ai_fallback_brain(_c, page=_pg, free=free)
+                    if _br2:
+                        _br = _br2
+                except Exception:
+                    pass
             # « luna libre »: no answer from luna (error / timeout / empty) means
             # she's not sure -> leave it on the wall. Don't fall back to a canned
             # FAQ line for a message that wasn't an FAQ.
             if free and not ((_br or {}).get("reply") or "").strip():
+                _brain_outcome(conv_id, "silence : luna n'a rien renvoyé (%s)"
+                               % ((_br or {}).get("error") or "réponse vide"))
                 return
             # DELIBERATE HOLDS stay held — a human must handle these: a complaint/
             # refund/confused message (needs_human) or an order in progress
             # (wants_order, owned by the order agent + confirmation worker).
             if _br and (_br.get("needs_human") or _br.get("wants_order")):
+                _brain_outcome(conv_id, "laissé au mur : %s — %s" % (
+                    "besoin d'un humain" if _br.get("needs_human")
+                    else "commande en cours", (_br.get("summary") or "")[:150]))
                 return
             _ans = ((_br or {}).get("reply") or "").strip()
             # NEVER GO SILENT ON A ROUTED FAQ: luna runs on a 10s background worker
@@ -3223,6 +3269,21 @@ def _delayed_brain_autoreply(conv_id, page_id, sender_id, platform="", free=Fals
                     "numéro", "numero", "couleur")) or any(
                     k in _ans for k in ("العنوان", "القياس", "رقم"))
                 if _ask_verb and _ask_field:
+                    _brain_outcome(conv_id, "bloqué : la réponse redemandait "
+                                   "taille/adresse/numéro")
+                    return
+            except Exception:
+                pass
+            # Re-check right before sending: someone may have answered while
+            # luna was thinking (a human, or another agent).
+            try:
+                _c.refresh_from_db(fields=["messages"])
+                _m2 = _c.messages or []
+                _l2 = _latest_client_index(_m2)
+                if _l2 != _lu and _l2 >= 0:
+                    _lu = _l2
+                if _answered_after(_m2, _lu):
+                    _brain_outcome(conv_id, "pas envoyé : déjà répondu entre-temps")
                     return
             except Exception:
                 pass
@@ -3232,10 +3293,26 @@ def _delayed_brain_autoreply(conv_id, page_id, sender_id, platform="", free=Fals
                            "mid": "", "faq": _ans})
                 _c.messages = mm
                 _c.save(update_fields=["messages", "updated_at"])
-        except Exception:
-            pass
+                _brain_outcome(conv_id, "envoyé : %s" % _ans[:150])
+            else:
+                _brain_outcome(conv_id, "échec d'envoi Meta : %s" % _ans[:120])
+        except Exception as _we:
+            _brain_outcome(conv_id, "erreur : %s" % str(_we)[:150])
 
     threading.Thread(target=_worker, daemon=True).start()
+
+
+def _brain_outcome(conv_id, text):
+    """Remember what luna's reply worker last did for this chat (sent / held /
+    silent + why) — shown on /api/debug-conv/ as `luna_last_outcome`, so « why
+    didn't she answer? » has a real answer instead of a guess."""
+    try:
+        from django.core.cache import cache as _cc
+        from django.utils import timezone as _tz
+        _cc.set("brain_out:%s" % conv_id, "%s — %s" % (
+            _tz.localtime(_tz.now()).strftime("%d/%m %H:%M:%S"), text), 7 * 86400)
+    except Exception:
+        pass
 
 
 # Clothes sizes the shop actually stocks (S..XXL — no XXXL). Sneakers 40..44.
@@ -14652,6 +14729,13 @@ def api_debug_conv(request):
         data["product_facts"] = _offer_facts_line(_cof) if _cof else ""
     except Exception as _pfe:
         data["product_facts"] = "error: %s" % str(_pfe)[:150]
+    # What luna's reply worker last did for this chat (sent / held / silent).
+    try:
+        from django.core.cache import cache as _ccd
+        data["luna_last_outcome"] = (_ccd.get("brain_out:%s" % c.pk)
+                                     or "(aucun passage enregistré)")
+    except Exception:
+        pass
     # The customer memory luna's decider + brain receive (his orders, any chat).
     try:
         data["customer_memory"] = _customer_memory(c)
