@@ -404,7 +404,7 @@ def compute_stock(date_from=None, date_to=None, today=None):
         need = speed * (STOCK_LEAD_DAYS + STOCK_COVER_DAYS) - available
         reorder = max(0, math.ceil(need)) if status != "vert" else 0
         items.append({
-            "product": root.name, "code": root.code,
+            "product": root.name, "code": root.code, "variant_id": variant.id,
             "colour": variant.color_label or variant.color_name,
             "size": SIZE_LETTERS.get(key[2], key[2]),
             "status": status,
@@ -1676,11 +1676,127 @@ SALMA_ALERT_REPEAT_DAYS = 3      # same product/colour/size/status re-alerted at
 SALMA_WA_THREAD_HOURS = 48       # a WhatsApp chat older than this starts fresh
 SALMA_WA_SYSTEM = (
     "\n--- CANAL : WHATSAPP ---\n"
-    "Cette fois tu réponds par MESSAGE WHATSAPP ÉCRIT (pas de voix). Darija tunisienne en "
-    "lettres arabes, mots français habituels gardés en français. Court : 10 lignes maximum, "
-    "une ligne par produit + couleur avec ses tailles. Pas de markdown (pas de ** ni #). "
-    "Si le patron dit juste « OK » après une alerte, donne-lui le détail complet des "
-    "ruptures et des rouges, avec combien en refaire.")
+    "Cette fois tu réponds par MESSAGE WHATSAPP ÉCRIT (pas de voix). Écris en FRANÇAIS simple "
+    "(ou en darija en lettres latines si le patron écrit comme ça), jamais en lettres arabes "
+    "mélangées au français (illisible sur WhatsApp). Mise en forme WhatsApp : *gras* pour les "
+    "noms de produits, une ligne par taille sous le produit, ex.\n"
+    "*Veste Ferrari – Noir*\n   M : rupture → refaire 54\n   XL : 1 jour → refaire 36\n"
+    "Court : 4 produits maximum, phrases courtes, pas de # ni de tableaux.")
+WA_STOCK_WORDS = {"stock", "ok", "rapport", "etat", "état", "alerte", "alertes", "urgent",
+                  "ruptures", "rupture", "detail", "détail"}
+WA_SIZE_ORDER = {"XS": 0, "S": 1, "M": 2, "L": 3, "XL": 4, "XXL": 5, "XXXL": 6}
+
+
+def _wa_days(r):
+    if r["status"] == "rupture":
+        return "rupture"
+    d = r.get("days_left")
+    if d is None:
+        return "?"
+    d = round(d)
+    return "moins d'1 jour" if d < 1 else ("1 jour" if d == 1 else f"{d} jours")
+
+
+WA_BATCH = 5                      # product+colour cards per WhatsApp batch
+WA_MORE_WORDS = {"plus", "encore", "suite", "next", "zid", "nzid", "baqi", "ba9i", "+"}
+WA_PAGE_TTL = 6 * 3600
+
+
+def _wa_base_url():
+    import os
+    from .views import _cfg
+    return (_cfg("PUBLIC_BASE_URL", "") or os.environ.get("PUBLIC_BASE_URL", "")
+            or "https://app.barats.tn").rstrip("/")
+
+
+def _wa_photo(variant_id):
+    """Public URL of the colour's photo (this variant, else another size/variant of
+    the same product and colour). None when there is no photo."""
+    from .models import ProductVariant
+    v = ProductVariant.objects.filter(id=variant_id).select_related("product").first()
+    if v is None:
+        return None
+    if not v.image:
+        v = (ProductVariant.objects.filter(product=v.product, color_name=v.color_name)
+             .exclude(image="").exclude(image__isnull=True).first())
+    if v is None or not v.image:
+        return None
+    return _wa_base_url() + v.image.url
+
+
+def _wa_card(product, colour, rows):
+    """Caption under the photo: product + colour in bold, one line per size."""
+    icon = "⛔" if any(r["status"] == "rupture" for r in rows) else (
+        "🔴" if any(r["status"] == "rouge" for r in rows) else "🟠")
+    lines = [f"{icon} *{product} – {str(colour).capitalize()}*"]
+    for r in sorted(rows, key=lambda r: WA_SIZE_ORDER.get(str(r["size"]).upper(), 9)):
+        refaire = f" → refaire {r['reorder_units']}" if r.get("reorder_units") else ""
+        lines.append(f"   {r['size']} : {_wa_days(r)}{refaire}")
+    return "\n".join(lines)
+
+
+def wa_stock_groups(items=None, query=""):
+    """Cards to send, most important first: [{product, colour, variant_id, caption}].
+    No query = urgent items (selling + rupture/red). With a product name = every
+    alert (rupture/red/orange) of that product."""
+    items = items if items is not None else compute_stock()["items"]
+    q = _words(query) - WA_STOCK_WORDS - WA_MORE_WORDS
+    q = {w for w in q if len(w) >= 3}
+    if q:
+        rows = [r for r in items if r["status"] in ("rupture", "rouge", "orange")
+                and q & _words(r["product"])]
+    else:
+        rows = [r for r in items if r["important"] and r["status"] in ("rupture", "rouge")]
+    groups = {}
+    for r in rows:
+        groups.setdefault((r["product"], r["colour"]), []).append(r)
+    return [{"product": pr, "colour": co, "variant_id": rs[0].get("variant_id"),
+             "caption": _wa_card(pr, co, rs)} for (pr, co), rs in groups.items()]
+
+
+def _wa_send(payload):
+    """Raw WhatsApp Cloud API send; True on 200. Never raises."""
+    import urllib.request
+    from .views import _cfg
+    token, pnid = _cfg("WHATSAPP_TOKEN", "").strip(), _cfg("WHATSAPP_PHONE_NUMBER_ID", "").strip()
+    if not token or not pnid:
+        return False
+    req = urllib.request.Request(f"https://graph.facebook.com/v21.0/{pnid}/messages",
+                                 data=json.dumps({"messaging_product": "whatsapp", **payload}).encode("utf-8"),
+                                 method="POST")
+    req.add_header("Content-Type", "application/json")
+    req.add_header("Authorization", "Bearer " + token)
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
+
+
+def wa_send_batch(wa_id, cards, title=""):
+    """Send the next WhatsApp batch: one photo (caption = details) per card, then a
+    footer telling how many are left. The rest waits for "plus". Returns the text
+    kept in the conversation history."""
+    from django.core.cache import cache
+    batch, rest = cards[:WA_BATCH], cards[WA_BATCH:]
+    if title:
+        _wa_send({"to": wa_id, "type": "text", "text": {"body": title}})
+    for c in batch:
+        url = _wa_photo(c["variant_id"]) if c.get("variant_id") else None
+        sent = url and _wa_send({"to": wa_id, "type": "image",
+                                 "image": {"link": url, "caption": c["caption"]}})
+        if not sent:
+            _wa_send({"to": wa_id, "type": "text", "text": {"body": c["caption"]}})
+    if rest:
+        n = len(rest)
+        footer = (f"➕ Encore {n} produit{'s' if n > 1 else ''} en alerte.\n"
+                  f"Écrivez *plus* pour les {min(n, WA_BATCH)} suivants.")
+        cache.set("salma_wa_page:" + wa_id, rest, WA_PAGE_TTL)
+    else:
+        footer = "✅ C'est tout."
+        cache.delete("salma_wa_page:" + wa_id)
+    _wa_send({"to": wa_id, "type": "text", "text": {"body": footer}})
+    return "\n\n".join([title] + [c["caption"] for c in batch] + [footer]).strip()
 
 
 def salma_numbers():
@@ -1710,6 +1826,34 @@ def whatsapp_reply(wa_id, text):
         if emp is None:
             return False
         conv = _wa_conversation(emp, wa_id)
+        from django.core.cache import cache
+        t = text.strip().lower().strip("!?. ")
+        sent_text = None
+        if t in WA_MORE_WORDS:
+            rest = cache.get("salma_wa_page:" + wa_id)
+            sent_text = (wa_send_batch(wa_id, rest) if rest else
+                         wa_send_batch(wa_id, [], "Rien de plus 👍 Écrivez *stock* pour tout revoir."))
+        elif t in WA_STOCK_WORDS:
+            # "stock", "OK" after an alert: urgent products, 5 photos at a time.
+            cards = wa_stock_groups()
+            date = timezone.localdate().strftime("%d/%m")
+            title = (f"📦 *Stock urgent – {date}* : {len(cards)} produits en alerte"
+                     if cards else f"📦 *Stock – {date}*\n✅ Rien d'urgent.")
+            sent_text = wa_send_batch(wa_id, cards, title)
+        else:
+            try:
+                cards = wa_stock_groups(query=text)
+            except Exception:
+                cards = []
+            if cards:   # a product name: that product's alerts with photos
+                sent_text = wa_send_batch(wa_id, cards, f"🔎 *{text.strip()[:40]}*")
+        if sent_text is not None:
+            now = timezone.now().isoformat()
+            conv.messages = list(conv.messages or []) + [
+                {"role": "user", "text": text, "at": now},
+                {"role": "assistant", "text": sent_text, "at": now}]
+            conv.save()
+            return True
         reply, err = chat(emp, conv, text, extra_system=SALMA_WA_SYSTEM)
         return _whatsapp_send_text(wa_id, reply or "سامحني، ما نجمتش نجاوب توة. عاود بعد شوية 🙏")
     except Exception:

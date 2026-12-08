@@ -312,6 +312,18 @@ def api_whatsapp_test(request):
         out["salma_history"] = [{"wa_id": c.wa_id[-4:], "messages": c.messages[-10:]}
                                 for c in AIConversation.objects.exclude(wa_id="")
                                 .order_by("-updated_at")[:3]]
+    if body.get("salma_demo"):
+        # Owner-only: run Salma's WhatsApp answer for one of HER numbers, e.g. "stock".
+        demo_to = _wa_to(body.get("salma_demo_to") or "")
+        if demo_to and demo_to in ai_office.salma_numbers():
+            cards = ai_office.wa_stock_groups()
+            out["salma_demo"] = {"cards": len(cards),
+                                 "photos": sum(1 for c in cards[:5] if c.get("variant_id")
+                                               and ai_office._wa_photo(c["variant_id"])),
+                                 "first_photo": next((ai_office._wa_photo(c["variant_id"]) for c in cards[:5]
+                                                       if c.get("variant_id") and ai_office._wa_photo(c["variant_id"])), None)}
+            if body.get("send"):
+                out["salma_demo"]["sent"] = ai_office.whatsapp_reply(demo_to, str(body.get("salma_demo")))
     if body.get("alert_dry_run"):
         out["alert_dry_run"] = ai_office.urgent_stock_alert(send=False)
     to = _wa_to(body.get("to") or "")

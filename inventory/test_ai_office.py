@@ -819,7 +819,7 @@ class SalmaWhatsAppTests(TestCase):
         with patch("inventory.views._openai_generate", return_value="Ferrari noir: M rupture"), \
                 patch("inventory.ai_office.compute_stock", side_effect=Exception("x")), \
                 patch("inventory.views._whatsapp_send_text", return_value=True) as send:
-            self.assertTrue(ai_office.whatsapp_reply("21697159750", "stock?"))
+            self.assertTrue(ai_office.whatsapp_reply("21697159750", "chnowa a7wel el ventes lyoum?"))
         send.assert_called_once_with("21697159750", "Ferrari noir: M rupture")
         conv = AIConversation.objects.get(wa_id="21697159750")
         self.assertEqual([m["role"] for m in conv.messages], ["user", "assistant"])
@@ -852,3 +852,43 @@ class SalmaWhatsAppTests(TestCase):
         p = ai_office.alert_template_payload()
         self.assertEqual((p["category"], p["language"]), ("UTILITY", "fr"))
         self.assertEqual(len(p["components"][0]["example"]["body_text"][0]), 4)
+
+
+class SalmaWhatsAppPhotoTests(TestCase):
+    """'stock' -> 5 photo cards, then 'plus' for the next ones; a product name filters."""
+
+    def setUp(self):
+        AIEmployee.objects.update(is_active=True)
+        from django.core.cache import cache
+        cache.clear()
+        self.items = []
+        for i in range(7):
+            self.items.append({"product": f"Veste {i}", "colour": "BLACK", "size": "M",
+                               "status": "rupture", "important": True, "days_left": 0,
+                               "reorder_units": 10 + i, "variant_id": None})
+        self.items.append({"product": "Veste Ferrari", "colour": "RED", "size": "XL",
+                           "status": "orange", "important": True, "days_left": 18,
+                           "reorder_units": 5, "variant_id": None})
+
+    def test_cards_layout_and_filter(self):
+        cards = ai_office.wa_stock_groups(self.items)
+        self.assertEqual(len(cards), 7)                       # orange not urgent
+        self.assertEqual(cards[0]["caption"], "⛔ *Veste 0 – Black*\n   M : rupture → refaire 10")
+        ferrari = ai_office.wa_stock_groups(self.items, query="ferrari ?")
+        self.assertEqual([c["product"] for c in ferrari], ["Veste Ferrari"])
+        self.assertIn("XL : 18 jours", ferrari[0]["caption"])
+
+    def test_batches_of_five_then_plus(self):
+        sent = []
+        with patch("inventory.ai_office.compute_stock", return_value={"items": self.items}), \
+                patch("inventory.ai_office._wa_send", side_effect=lambda p: sent.append(p) or True):
+            ai_office.whatsapp_reply("21697159750", "Stock")
+            first = list(sent)
+            sent.clear()
+            ai_office.whatsapp_reply("21697159750", "plus")
+        # title + 5 cards (text: no photo) + footer
+        self.assertEqual(len(first), 7)
+        self.assertIn("7 produits en alerte", first[0]["text"]["body"])
+        self.assertIn("Encore 2 produits", first[-1]["text"]["body"])
+        self.assertEqual(len(sent), 3)                       # 2 cards + "C'est tout"
+        self.assertIn("C'est tout", sent[-1]["text"]["body"])
