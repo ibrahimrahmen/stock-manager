@@ -13,6 +13,36 @@ class InventoryConfig(AppConfig):
         # Start the background Messenger poller (in-app, no external scheduler).
         # Controlled by env var MESSENGER_POLL_INTERVAL (seconds); 0/unset = off.
         self._maybe_start_messenger_poller()
+        # Reply watchdog: re-runs luna on customer messages left unanswered
+        # (e.g. a reply thread killed by a redeploy). ON by default;
+        # REPLY_WATCHDOG=0 turns it off.
+        self._maybe_start_reply_watchdog()
+
+    def _maybe_start_reply_watchdog(self):
+        import os
+        import sys
+        import threading
+        import time
+
+        argv = " ".join(sys.argv)
+        if any(cmd in argv for cmd in ("migrate", "makemigrations", "collectstatic",
+                                       "shell", "createsuperuser", "poll_messenger",
+                                       "test", "check")):
+            return
+        if os.environ.get("REPLY_WATCHDOG", "1").strip() in ("0", "off", "false"):
+            return
+
+        def _loop():
+            time.sleep(90)  # let the app boot and normal replies go first
+            while True:
+                try:
+                    from .views import _reply_watchdog
+                    _reply_watchdog()
+                except Exception:
+                    pass
+                time.sleep(60)
+
+        threading.Thread(target=_loop, daemon=True, name="reply-watchdog").start()
 
     def _maybe_start_messenger_poller(self):
         import os

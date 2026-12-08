@@ -3477,12 +3477,80 @@ def _brain_outcome(conv_id, text):
     silent + why) — shown on /api/debug-conv/ as `luna_last_outcome`, so « why
     didn't she answer? » has a real answer instead of a guess."""
     try:
+        import time as _tm
         from django.core.cache import cache as _cc
         from django.utils import timezone as _tz
         _cc.set("brain_out:%s" % conv_id, "%s — %s" % (
             _tz.localtime(_tz.now()).strftime("%d/%m %H:%M:%S"), text), 7 * 86400)
+        _cc.set("brain_out_ts:%s" % conv_id, _tm.time(), 7 * 86400)
     except Exception:
         pass
+
+
+def _reply_watchdog(max_convs=15):
+    """SAFETY NET (owner 2026-12-08, Bou Zayen: « N7el mahou lcolier 9bal ? » got
+    NO reply and luna left no trace — her waiting background thread was most
+    likely killed by a redeploy/restart). Runs about once a minute: a Barats
+    customer message that is 4–60 min old, still UNANSWERED, and that luna never
+    handled since -> run luna libre on it once. She answers, or leaves it on the
+    wall with a summary (same rules as always). Returns how many were relaunched.
+    One run per minute across all server processes; one retry per message."""
+    import time as _tm
+    from django.core.cache import cache as _cc
+    from django.utils import timezone as _tz
+    from datetime import timedelta as _td
+    from .models import MessengerConversation as _MC
+    if not _cc.add("reply_watchdog_tick", 1, 50):
+        return 0
+    pids = _barats_page_ids()
+    if not pids:
+        return 0
+    now = _tm.time()
+    n = 0
+    qs = (_MC.objects.filter(page_id__in=pids,
+                             updated_at__gte=_tz.now() - _td(minutes=70))
+          .exclude(status=_MC.IGNORED).order_by("-updated_at")[:80])
+    for c in qs:
+        if n >= max_convs:
+            break
+        try:
+            msgs = c.messages or []
+            _wd = getattr(c, "wall_done_uc", 0) or 0
+            if _wd and _customer_msg_count(msgs) <= _wd:
+                continue  # staff marked it « Fait »
+            li = _latest_client_index(msgs)
+            if li < 0:
+                continue
+            m = msgs[li]
+            mts = _parse_msg_ts(m.get("ts"))
+            if mts is None or not (240 <= now - mts <= 3600):
+                continue
+            _prior = set(" ".join((x.get("text") or "").split())
+                         for x in msgs[:li + 1]
+                         if x.get("from") == "page" and (x.get("text") or "").strip())
+            if _answered_after(msgs, li, _prior):
+                continue
+            _lt = (m.get("text") or "").strip()
+            # a closing « ok / merci / ❤️ » after our answer needs nothing more
+            if _lt and (_is_bare_ack(_lt) or _is_bare_thanks(_lt)) \
+                    and _warm_acked_before(c):
+                continue
+            # luna already handled it (sent / held on the wall / chose silence)
+            _bts = _cc.get("brain_out_ts:%s" % c.pk)
+            if _bts and _bts >= mts:
+                continue
+            _key = "watchdog:%s:%s" % (c.pk, (m.get("mid") or li))
+            if not _cc.add(_key, 1, 6 * 3600):
+                continue  # already relaunched once for this message
+            _plat = "instagram" if c.platform == "instagram" else "messenger"
+            _delayed_brain_autoreply(c.pk, c.page_id, c.sender_id, _plat,
+                                     free=True, delay=0)
+            _brain_outcome(c.pk, "🐕 relancé par le chien de garde (message "
+                           "sans réponse depuis %d min)" % int((now - mts) // 60))
+            n += 1
+        except Exception:
+            continue
+    return n
 
 
 # Clothes sizes the shop actually stocks (S..XXL — no XXXL). Sneakers 40..44.
