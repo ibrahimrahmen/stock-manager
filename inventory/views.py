@@ -2930,6 +2930,17 @@ def _answered_after(msgs, li, exclude_texts=None):
     return False
 
 
+# Questions about delivering OUTSIDE Tunisia (owner rule 2026-12-08: Tunisia only,
+# suggest ordering to a relative's address) — always handled by luna libre.
+_ABROAD_KWS = (
+    "étranger", "etranger", "l'étranger", "kharej", "5arej", "kherej",
+    "france", "fransa", "europe", "allemagne", "italie", "belgique", "canada",
+    "libye", "libya", "lybie", "algérie", "algerie", "dzayer", "maroc",
+    "international", "abroad", "outside tunisia", "hors tunisie",
+    "خارج", "فرنسا", "ليبيا", "الجزائر", "أوروبا", "اوروبا",
+)
+
+
 # Marker stored as the text of a customer message whose attachment Meta sent us
 # but we can't read (unknown type / « unsupported ») — so it's never lost.
 _UNREADABLE_MARKER = "📎 Contenu partagé illisible (publication / lien / Marketplace)"
@@ -13403,6 +13414,16 @@ def _ai_fallback_brain(conv, page=None, model=None, free=False):
         "extra, PAS qu'il annule : la commande du produit principal tient. Dans ce "
         "cas, résume ce qu'il COMMANDE (produit + taille + couleur + adresse) et "
         "mets needs_human=true pour confirmer. "
+        "LIVRAISON À L'ÉTRANGER (règle du patron, 2026-12-08) : on livre "
+        "UNIQUEMENT en Tunisie. Si le client demande la France, l'Europe, la "
+        "Libye, l'Algérie… réponds toi-même (needs_human=false), gentiment : on "
+        "ne livre qu'en Tunisie, MAIS il peut commander à l'adresse d'un proche "
+        "ou d'un ami en Tunisie (paiement à la livraison) qui le lui fera "
+        "parvenir. Ex FR : « Désolé, on livre uniquement en Tunisie 🤍 mais vous "
+        "pouvez commander à l'adresse d'un proche en Tunisie, il paie à la "
+        "livraison et vous l'envoie. » ; tunisien : « Ma nwaslouch lel kharej, "
+        "ken fi Tounes barka 🤍 ama tnajem t3addi el commande 3al adresse wa7ed "
+        "men 3ayltek wala sa7bek fi Tounes, ykhalles ki touslou w yeb3athhalek. » "
         "RÈGLE ABSOLUE : n'invente JAMAIS un prix, une date de livraison précise, "
         "ni une promotion — aucun chiffre de ta part. DÉLAI DE LIVRAISON : si le "
         "contexte te donne une ligne « DÉLAI LIVRAISON », tu PEUX répondre à "
@@ -30729,6 +30750,16 @@ def api_messenger_webhook(request):
                         try:
                             if (_price_only_on and _dint != "order"
                                     and _not_understood(text)):
+                                _dint = "other"
+                        except Exception:
+                            pass
+                        # Delivery ABROAD (« livrer à l'étranger », « l France »,
+                        # « الخارج ») -> luna libre, who knows the owner's rule
+                        # (Tunisia only + order to a relative's address); never
+                        # the Tunisian delivery-window promise.
+                        try:
+                            _lta = (text or "").lower()
+                            if _price_only_on and any(k in _lta for k in _ABROAD_KWS):
                                 _dint = "other"
                         except Exception:
                             pass
