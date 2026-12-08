@@ -32127,18 +32127,70 @@ def _extract_order_from_conversation(conv):
     if not convo_text.strip():
         return None
     prompt = "Conversation:\n" + convo_text + "\n\nRéponds avec le JSON:"
-    raw = _claude_generate(prompt, max_tokens=800, temperature=0.0,
-                           system=EXTRACT_SYSTEM)
-    data = _parse_extraction_json(raw)
+    # LUNA EXTRACTS THE ORDER (owner 2026-12-09, after the side-by-side test on
+    # 226 real orders: governorate right 51/58 vs Haiku 38/58, phone 54/59 vs
+    # 52/59, catches orders Haiku called « not an order », never puts the
+    # greeting « Salem » as the name). Capped at 20s (this runs inside the
+    # webhook); on a failure / timeout Haiku takes over, so an order is never
+    # lost. Config EXTRACT_MODEL = "haiku" switches back.
+    data, used = None, ""
+    _luna = _extract_primary_luna()
+    if _luna:
+        data = _extract_with_luna(prompt, _luna)
+        if data is not None:
+            used = "luna"
+    if data is None:
+        raw = _claude_generate(prompt, max_tokens=800, temperature=0.0,
+                               system=EXTRACT_SYSTEM)
+        data = _parse_extraction_json(raw)
+        if data is not None:
+            used = "haiku"
     if data is None:
         return None
-    # TEST: luna reads the SAME chat in the background; both results are stored
-    # for /extraction-compare/. Never changes `data` or the order.
+    # Keep comparing for a while: the OTHER model reads the same chat in the
+    # background (/extraction-compare/). Never changes `data` or the order.
     try:
-        _shadow_extract_luna(conv, convo_text, prompt, data)
+        _shadow_extract_luna(conv, convo_text, prompt, data, primary=used)
     except Exception:
         pass
     return data
+
+
+def _extract_primary_luna():
+    """luna model for the order extraction, or '' to use Haiku. Config
+    EXTRACT_MODEL: empty/« luna » -> luna (needs the OpenAI key); « haiku » ->
+    back to Claude Haiku."""
+    v = (_cfg("EXTRACT_MODEL", "") or "").strip().lower()
+    if v in ("haiku", "claude", "off"):
+        return ""
+    if not _cfg("OPENAI_API_KEY", "").strip():
+        return ""
+    return "gpt-6-luna"
+
+
+def _extract_with_luna(prompt, model, wait=20):
+    """Run the extraction on luna with a hard wait cap; None on failure,
+    timeout, an unreadable answer, or a silent fallback to Claude (we then call
+    Haiku ourselves, explicitly)."""
+    from concurrent.futures import ThreadPoolExecutor, TimeoutError as _TO
+    _used = []
+
+    def _call():
+        return _claude_generate(prompt, max_tokens=800, temperature=0.0,
+                                system=EXTRACT_SYSTEM, model=model,
+                                usedbox=_used, timeout=45)
+    ex = ThreadPoolExecutor(max_workers=1)
+    try:
+        raw = ex.submit(_call).result(timeout=wait)
+    except _TO:
+        return None
+    except Exception:
+        return None
+    finally:
+        ex.shutdown(wait=False)
+    if not _used or not _is_openai_model(_used[-1]):
+        return None
+    return _parse_extraction_json(raw)
 
 
 def _extraction_convo_text(conv):
@@ -32214,17 +32266,54 @@ def _extract_shadow_model():
     return v or "gpt-6-luna"
 
 
-def _shadow_extract_luna(conv, convo_text, prompt, haiku_data):
-    """Run luna on the same extraction prompt in a background thread and store
-    Haiku's + luna's results side by side (ExtractionShadow). Once per (chat,
-    exact text) — the extractor re-runs on every new message, and an unchanged
-    chat must not be paid twice. If OpenAI fails and the call silently falls
-    back to Claude, luna's result is recorded as an ERROR, never as luna."""
+def _shadow_extract_luna(conv, convo_text, prompt, primary_data, primary="haiku"):
+    """Run the OTHER model on the same extraction prompt in a background thread
+    and store Haiku's + luna's results side by side (ExtractionShadow), for
+    /extraction-compare/. primary = the model whose result created the order:
+    'luna' (default since 2026-12-09) -> Haiku runs as the comparison;
+    'haiku' (luna failed / EXTRACT_MODEL=haiku) -> luna runs as the test.
+    Once per (chat, exact text). A silent fallback to Claude is recorded as a
+    luna ERROR, never as luna."""
     import hashlib
     import threading
     import time as _t
+    if not getattr(conv, "pk", None):
+        return
+    if primary == "luna":
+        _h = hashlib.md5(convo_text.encode("utf-8", "ignore")).hexdigest()
+        try:
+            from django.core.cache import cache as _cc
+            if not _cc.add("xshadow:%s:%s" % (conv.pk, _h), 1, 6 * 3600):
+                return
+        except Exception:
+            pass
+        _cid = conv.pk
+
+        def _hw():
+            try:
+                from django.db import close_old_connections
+                from .models import ExtractionShadow
+                if ExtractionShadow.objects.filter(conversation_id=_cid,
+                                                   convo_hash=_h).exists():
+                    return
+                _hk = _parse_extraction_json(_claude_generate(
+                    prompt, max_tokens=800, temperature=0.0, system=EXTRACT_SYSTEM))
+                ExtractionShadow.objects.create(
+                    conversation_id=_cid, convo_hash=_h,
+                    convo_text=convo_text[:20000], haiku=_hk, luna=primary_data,
+                    luna_model="gpt-6-luna · utilisé", luna_ms=0, luna_error="")
+            except Exception:
+                pass
+            finally:
+                try:
+                    close_old_connections()
+                except Exception:
+                    pass
+        threading.Thread(target=_hw, daemon=True).start()
+        return
+    haiku_data = primary_data
     _model = _extract_shadow_model()
-    if not _model or not getattr(conv, "pk", None):
+    if not _model:
         return
     _h = hashlib.md5(convo_text.encode("utf-8", "ignore")).hexdigest()
     try:
@@ -32258,7 +32347,7 @@ def _shadow_extract_luna(conv, convo_text, prompt, haiku_data):
             ExtractionShadow.objects.create(
                 conversation_id=_conv_id, convo_hash=_h,
                 convo_text=convo_text[:20000], haiku=haiku_data, luna=_luna,
-                luna_model=(_used[-1] if _used else _model)[:60],
+                luna_model=("%s · test" % (_used[-1] if _used else _model))[:60],
                 luna_ms=_ms, luna_error=_e)
         except Exception:
             pass
@@ -32296,6 +32385,8 @@ def _xc_color(s):
 
 def _xc_size(s):
     n = _xc_norm(s).upper().replace(" ", "")
+    # orders store clothes sizes as codes 1..6 -> compare as letters
+    n = _SIZE_CODE_TO_LETTER.get(n, n)
     return {"SMALL": "S", "MEDIUM": "M", "LARGE": "L", "2XL": "XXL",
             "3XL": "XXXL"}.get(n, n)
 
@@ -32382,7 +32473,7 @@ def extraction_compare(request):
     TRUTH_FIELDS = ("phone", "city", "sizes", "colors")
     agree = {f: 0 for f, _ in FIELDS}
     vs_truth = {f: {"haiku": 0, "luna": 0, "n": 0} for f in TRUTH_FIELDS}
-    n_ok = n_err = 0
+    n_ok = n_err = n_timed = 0
     ms_total = 0
     rows = []
     for s in latest:
@@ -32411,7 +32502,9 @@ def extraction_compare(request):
             lf = None
         else:
             n_ok += 1
-            ms_total += s.luna_ms or 0
+            if s.luna_ms:
+                ms_total += s.luna_ms
+                n_timed += 1
             lf = _xc_fields(s.luna)
         cells, n_diff = [], 0
         for f, label in FIELDS:
@@ -32446,6 +32539,7 @@ def extraction_compare(request):
         if only_diff and n_diff == 0 and lf is not None:
             continue
         rows.append({
+            "luna_used": "utilisé" in (s.luna_model or ""),
             "s": s, "conv": conv, "order": order, "truth": bool(truth),
             "cells": cells, "n_diff": n_diff, "err": s.luna_error,
             "name": (conv.sender_name if conv else "") or "—",
@@ -32462,7 +32556,7 @@ def extraction_compare(request):
     return render(request, "inventory/extraction_compare.html", {
         "rows": rows, "days": days, "only_diff": only_diff,
         "n_total": len(latest), "n_ok": n_ok, "n_err": n_err,
-        "avg_s": (round(ms_total / 1000.0 / n_ok, 1) if n_ok else None),
+        "avg_s": (round(ms_total / 1000.0 / n_timed, 1) if n_timed else None),
         "summary": summary, "truth_summary": truth_summary,
         "model": _extract_shadow_model() or "désactivé",
     })

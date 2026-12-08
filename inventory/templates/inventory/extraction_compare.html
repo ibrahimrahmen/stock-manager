@@ -61,9 +61,10 @@ a.lk{color:var(--blue);text-decoration:none;}
 <div class="container">
   <div class="title">Haiku vs luna — lecture des commandes</div>
   <p class="sub">
-    Pour chaque commande prise dans un chat, <b>luna</b> ({{ model }}) lit la même conversation que
-    <b>Haiku</b>. C'est <b>Haiku qui crée la commande</b> : luna est seulement comparée, rien n'est changé.
-    Quand l'équipe a déjà traité la commande, ses vraies valeurs servent de <b>vérité</b> (colonne « Commande »).
+    Depuis le 09/12, c'est <b>luna qui crée les commandes</b> (Haiku prend le relais si luna échoue).
+    L'autre modèle relit la même conversation en arrière-plan pour comparer — chaque carte indique
+    lequel a été <b>utilisé ✅</b>. Quand l'équipe a déjà traité la commande, ses vraies valeurs servent
+    de <b>vérité</b> (colonne « Commande »).
   </p>
 
   <div class="filters">
@@ -124,7 +125,7 @@ a.lk{color:var(--blue);text-decoration:none;}
     {% if r.err %}<div class="m ko" style="font-size:12px;margin-bottom:6px;">{{ r.err }}</div>{% endif %}
     <div style="overflow-x:auto;">
     <table>
-      <tr><th>Champ</th><th>Haiku (utilisé)</th><th>luna (test)</th>{% if r.truth %}<th>Commande</th>{% endif %}</tr>
+      <tr><th>Champ</th>{% if r.luna_used %}<th>Haiku (comparaison)</th><th>luna ✅ (utilisé)</th>{% else %}<th>Haiku ✅ (utilisé)</th><th>luna (test)</th>{% endif %}{% if r.truth %}<th>Commande</th>{% endif %}</tr>
       {% for c in r.cells %}
       <tr class="{% if not c.same and not r.err %}d{% endif %}">
         <td>{{ c.label }}</td>
