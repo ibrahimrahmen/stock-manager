@@ -8006,6 +8006,28 @@ def _react_and_mark(conv, page_id, sender_id, mid, reaction="❤️",
     return ok, err
 
 
+def _not_understood(text):
+    """« I didn't understand » in Tunisian / French / Arabic (mfhmtich, ma
+    fhemtech, mafhemtch, pas compris, mich wadha7, ما فهمتش, مش واضح…)."""
+    import re as _re
+    t = " ".join((text or "").lower().split())
+    if not t:
+        return False
+    if _re.search(r"(?<![a-z])(m|ma|mé|me)\s?'?\s?f+h[ae]?m+[a-z]*?(t|ch)", t):
+        return True          # mfhmtich, ma fhemtech, mafhemtch, mafhemch
+    if _re.search(r"(mich|mech|mouch|mch)\s+(wadh|wdh|wath|wadhe|clair)", t):
+        return True          # mich wadha7 / mech clair
+    if any(k in t for k in ("pas compris", "pas clair", "j'ai pas compris",
+                            "je comprends pas", "je ne comprends pas",
+                            "didn't understand", "dont understand",
+                            "don't understand", "ما فهمت", "مافهمت",
+                            "مش واضح", "موش واضح", "ما فهمتش", "مافهمتش",
+                            "chnowa ya3ni", "chnoua ya3ni", "chneya ya3ni",
+                            "شنوة يعني", "شنية يعني")):
+        return True
+    return False
+
+
 def _closing_react_mid(conv):
     """When the customer's LAST message is a short CLOSING signal (bare ok/thanks,
     « wadha7/compris », or an emoji-only « ❤️ »/« 🍓 ») AND we've already replied
@@ -8034,6 +8056,11 @@ def _closing_react_mid(conv):
     if not _t:
         return None
     _low = _t.lower()
+    # « Mfhmtich 🤣 » = « I did NOT understand » — it contains « fhmt », so it
+    # was read as « understood » and only got a ❤️ (fadihaddeji 2026-12-08).
+    # A NOT-understood message is never a closing: it needs a clearer answer.
+    if _not_understood(_low):
+        return None
     # emoji / punctuation only (no letters or digits in any script) = a reaction.
     _emoji_only = not _re.search(r"[0-9a-z؀-ۿ]", _low)
     _understood = any(w in _low for w in (
@@ -13040,8 +13067,12 @@ _BRAIN_FREE_RULES = (
     "Tu PEUX reprendre un prix ou une info que NOUS avons DÉJÀ écrit plus haut "
     "dans la conversation (ce n'est pas inventer). Si le client demande de parler "
     "une autre langue ou dit qu'il n'a pas compris (« احكي عربي », « en français "
-    "svp », « ma fhemtch », « ما فهمتش »), réponds DANS la langue demandée en "
-    "redisant clairement notre dernier message utile (ex: le prix déjà donné). "
+    "svp », « ma fhemtch », « mfhmtich », « ما فهمتش »), réponds DANS la langue "
+    "demandée en redisant notre dernier message utile AUTREMENT, avec des mots "
+    "plus simples et en expliquant concrètement ce qu'on attend de lui (ex: au "
+    "lieu de « ab3athelna taswira mte3 el article », dis « ab3athli capture "
+    "mte3 el 7weyej elli 3jbek mel page w na3tik prix-ha 🤍 »). Ce n'est PAS un "
+    "cas needs_human : réponds-lui toi-même. "
     "NE RÉPÈTE JAMAIS une phrase que NOUS avons déjà envoyée dans la "
     "conversation : réponds à ce que le client dit DE NOUVEAU. Si le client "
     "s'impatiente ou se plaint (« 3leh nfs el message », « ma jawbtounich », "
@@ -14240,7 +14271,9 @@ def api_conversations_live(request):
         if waiting:
             try:
                 _airw = _ai_intent_from_cache(c)
-                if (_airw and _airw[0] == "react") or _closing_react_mid(c):
+                _ltw = ((last or {}).get("text") or "")
+                if ((_airw and _airw[0] == "react") or _closing_react_mid(c)) \
+                        and not _not_understood(_ltw):
                     waiting = False
             except Exception:
                 pass
@@ -30335,6 +30368,15 @@ def api_messenger_webhook(request):
                     if (not _external_agent and not is_echo and not _reply_dup
                             and ((text or "").strip() or images)):
                         _dint = _classify_intent(conv)[0]
+                        # « Mfhmtich / ma fhemtch / ما فهمتش » = he didn't get our
+                        # last message: luna libre re-explains it more simply
+                        # (never a ❤️, never the same canned line again).
+                        try:
+                            if (_price_only_on and _dint != "order"
+                                    and _not_understood(text)):
+                                _dint = "other"
+                        except Exception:
+                            pass
                         _lang = _customer_lang(conv)
                         _ans = ""
                         # ORDER ALREADY CAPTURED + a new text from the customer:
