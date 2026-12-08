@@ -297,6 +297,10 @@ def api_whatsapp_test(request):
     out["number"] = _wa_graph("GET", pnid + "?fields=display_phone_number,verified_name,"
                               "name_status,code_verification_status,quality_rating,"
                               "platform_type,status,account_mode")
+    waba = _cfg("WHATSAPP_WABA_ID", "").strip()
+    if body.get("templates") and waba:
+        out["templates"] = _wa_graph("GET", waba + "/message_templates?fields=name,status,"
+                                     "category,language,components&limit=50")
     to = _wa_to(body.get("to") or "")
     if to:
         text = (body.get("text") or "").strip() or "Salam ! C'est Salma (stock Barats). Test WhatsApp ✅"
