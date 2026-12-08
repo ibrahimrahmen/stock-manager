@@ -149,6 +149,19 @@ def _campaign_offer_name(campaign_name):
     return ""
 
 
+def _extract_tn_phone2(text, first=""):
+    """A SECOND valid Tunisian mobile in the text (« 29324220 / 99299964 »),
+    different from `first` — saved as the customer's phone2 (sent to Navex as
+    tel2) so the livreur can reach him on either number. '' if none."""
+    import re as _r
+    first = first or _extract_tn_phone(text)
+    for _d in _r.findall(r"(?<!\d)([24579]\d{7})(?!\d)",
+                         _r.sub(r"(?<=\d)[\s.]+(?=\d)", "", text or "")):
+        if _d != first and _d != "26200219":
+            return _d
+    return ""
+
+
 def _extract_tn_phone(text):
     """Extract a valid Tunisian mobile (8 digits) from free text.
 
@@ -190,6 +203,20 @@ def _extract_tn_phone(text):
     # anything that isn't a real 8-digit mobile, so a price like "99.000" (5 digits)
     # can't be mistaken for a phone.
     candidates = _r.findall(r"(?<!\d)(?:\+?216[\s.\-/]?)?(\d[\d\s.\-/]{6,}\d)(?!\d)", cleaned)
+    # Pass 0: TWO numbers on one line — « 29324220 / 99299964 » was read as ONE
+    # 16-digit run and rejected, so the order was never created (Bou Zayen
+    # 2026-12-08). Split on « / », « , », « - » between full numbers, or cut a
+    # 16-digit run into two 8-digit numbers; the FIRST valid one is the phone.
+    for raw in candidates:
+        _parts = _r.split(r"\s*[/,|]\s*|\s+-\s+|\s{2,}", raw)
+        if len(_parts) >= 2:
+            for _p in _parts:
+                _d = _r.sub(r"\D", "", _p)
+                if len(_d) == 8 and _d[0] in _VALID_PREFIX:
+                    return _d
+        _d = _r.sub(r"\D", "", raw)
+        if len(_d) == 16 and _d[0] in _VALID_PREFIX and _d[8] in _VALID_PREFIX:
+            return _d[:8]
     # Pass 1: groups that are exactly a phone number.
     for raw in candidates:
         digits = _r.sub(r"\D", "", raw)
@@ -33444,6 +33471,19 @@ def _try_extract_and_create_pending(conv, skip_gemini=False, pre_data=None):
             if order.customer and conv.sender_id and not order.customer.customer_psid:
                 order.customer.customer_psid = conv.sender_id
                 order.customer.save(update_fields=["customer_psid"])
+            # A SECOND number in the chat (« 29324220 / 99299964 ») -> phone2,
+            # sent to Navex as tel2 so the livreur can reach him on either.
+            try:
+                if order.customer and not (order.customer.phone2 or "").strip():
+                    _utxt = " ".join((m.get("text") or "")
+                                     for m in (conv.messages or [])
+                                     if m.get("from") == "user")
+                    _p2 = _extract_tn_phone2(_utxt, shaped.get("phone") or "")
+                    if _p2 and _p2 != (order.customer.phone or ""):
+                        order.customer.phone2 = _p2
+                        order.customer.save(update_fields=["phone2"])
+            except Exception:
+                pass
             conv.pending_order = order
             conv.status = MessengerConversation.EXTRACTED
             # Gemini-independent: match offers directly from the chat text so a
