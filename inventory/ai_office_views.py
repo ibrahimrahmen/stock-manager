@@ -174,7 +174,7 @@ def api_chat(request, slug):
     """GET: the current conversation. POST {"message": str} -> reply;
     POST {"new": true} -> start a fresh conversation."""
     emp = get_object_or_404(AIEmployee, slug=slug, is_active=True)
-    conv = emp.conversations.first()
+    conv = emp.conversations.filter(wa_id="").first()   # WhatsApp chats stay apart
     if request.method == "GET":
         return JsonResponse(_conversation_json(conv))
     if request.method != "POST":
@@ -305,6 +305,11 @@ def api_whatsapp_test(request):
     if body.get("templates") and waba:
         out["templates"] = _wa_graph("GET", waba + "/message_templates?fields=name,status,"
                                      "category,language,components&limit=50")
+    if body.get("create_alert_template") and waba:
+        out["create_alert_template"] = _wa_graph("POST", waba + "/message_templates",
+                                                 ai_office.alert_template_payload())
+    if body.get("alert_dry_run"):
+        out["alert_dry_run"] = ai_office.urgent_stock_alert(send=False)
     to = _wa_to(body.get("to") or "")
     if to:
         text = (body.get("text") or "").strip() or "Salam ! C'est Salma (stock Barats). Test WhatsApp ✅"
@@ -316,3 +321,13 @@ def api_whatsapp_test(request):
                 "messaging_product": "whatsapp", "to": to, "type": "template",
                 "template": {"name": "hello_world", "language": {"code": "en_US"}}})
     return JsonResponse(out)
+
+
+@csrf_exempt
+def cron_salma_urgent(request):
+    """Railway cron (a few times a day): Salma writes on WhatsApp ONLY if a product
+    that sells is newly in rupture / red. Pure code + one template: no AI cost."""
+    try:
+        return JsonResponse(ai_office.urgent_stock_alert())
+    except Exception as exc:
+        return JsonResponse({"error": f"{type(exc).__name__}: {exc}"[:300]}, status=500)

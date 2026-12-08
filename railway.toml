@@ -27,6 +27,13 @@ command = "curl https://web-production-1391c5.up.railway.app/cron/refresh-tokens
 schedule = "0 4 * * *"
 command = "curl https://web-production-1391c5.up.railway.app/cron/drive-sync/"
 
+# Salma (stock) writes on WhatsApp ONLY when a product that sells is newly in
+# rupture / red (9h, 13h, 17h Tunis). Pure code, no AI cost; one WhatsApp
+# template per alert, the same item is not repeated for 3 days.
+[[crons]]
+schedule = "0 8,12,16 * * *"
+command = "curl https://web-production-1391c5.up.railway.app/cron/salma-urgent/"
+
 # AI office daily reports DISABLED (2026-11-28) — the daily Claude runs for
 # Sami (finance) + Nour (marketing) were costing ~$10/day in API. The office
 # still works on demand (chat); it just no longer runs itself every morning.

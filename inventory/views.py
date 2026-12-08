@@ -2070,6 +2070,8 @@ _CONFIG_SECTIONS = [
         ("WHATSAPP_TOKEN", "Token d'accès permanent WhatsApp", True),
         ("WHATSAPP_VERIFY_TOKEN", "Token de vérification du webhook (inventez-en un, puis collez le même dans Meta)", True),
         ("WHATSAPP_WABA_ID", "ID du compte WhatsApp Business (WABA — optionnel)", False),
+        ("SALMA_WHATSAPP_NUMBERS", "Numéros qui parlent à Salma (stock) — séparés par des virgules, ex: 97159750", False),
+        ("SALMA_ALERT_TEMPLATE", "Modèle des alertes stock urgentes de Salma (déf. alerte_stock)", False),
         ("WHATSAPP_TEMPLATE_NAME", "Nom du modèle 'commande en route' approuvé par Meta (ex: commande_en_route)", False),
         ("WHATSAPP_TEMPLATE_LANG", "Langue du modèle (déf. fr)", False),
         ("WHATSAPP_NOTIFY_ENABLED", "Envoyer la notif WhatsApp 'commande en route' (1 = oui / 0 = non). Laissez 0 tant que le modèle n'est pas approuvé.", False),
@@ -29922,6 +29924,18 @@ def api_whatsapp_webhook(request):
                         text = f"[{mtype}]"
                     if not text:
                         text = f"[{mtype}]"
+
+                    # The owner / a colleague talking to Salma (stock agent):
+                    # she answers in the background; not a customer chat.
+                    try:
+                        from . import ai_office as _aio
+                        if sender_id in _aio.salma_numbers() and not text.startswith("["):
+                            import threading as _th
+                            _th.Thread(target=_aio.whatsapp_reply, args=(sender_id, text),
+                                       daemon=True).start()
+                            continue
+                    except Exception:
+                        pass
 
                     # Reuse the most recent whatsapp conversation from this sender
                     # within 48h — same rule as Messenger — else open a new one.

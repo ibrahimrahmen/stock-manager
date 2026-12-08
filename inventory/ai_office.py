@@ -1355,7 +1355,7 @@ def _chat_system(employee):
     return "\n".join(parts)
 
 
-def chat(employee, conversation, text):
+def chat(employee, conversation, text, extra_system=""):
     """Add the owner's message, get the employee's reply, save both.
     Returns (reply_text or None, error)."""
     from .views import _cfg
@@ -1374,7 +1374,7 @@ def chat(employee, conversation, text):
             ("PATRON : " if m["role"] == "user" else "TOI : ") + m["content"] for m in history)
         reply, _ = _luna("Conversation jusqu'ici :" + chr(10) + transcript + chr(10) * 2
                          + "Réponds au dernier message du PATRON.",
-                         _chat_system(employee), errbox)
+                         _chat_system(employee) + (extra_system or ""), errbox)
         reply = (reply or "").strip() or None
     else:
         model = (_cfg("AI_OFFICE_MODEL", "") or DEFAULT_MODEL).strip()
@@ -1663,3 +1663,138 @@ def create_live_session(employee, sdp, errbox=None):
     answer = chr(13) + chr(10)
     answer = answer.join(lines) + answer
     return answer, (out.get("session") or {}).get("id") or out.get("id")
+
+
+# ---------------------------------------------------------------------------
+# Salma on WhatsApp (owner, 2026-12-08): she answers when the owner (or a
+# colleague) writes to the Barats WhatsApp number, and writes FIRST only when
+# a product that sells is in rupture / red. Never a daily report.
+# Writing first needs an approved template (no 24h limit); replies are free text.
+# ---------------------------------------------------------------------------
+SALMA_ALERT_TEMPLATE_DEFAULT = "alerte_stock"
+SALMA_ALERT_REPEAT_DAYS = 3      # same product/colour/size/status re-alerted at most every 3 days
+SALMA_WA_THREAD_HOURS = 48       # a WhatsApp chat older than this starts fresh
+SALMA_WA_SYSTEM = (
+    "\n--- CANAL : WHATSAPP ---\n"
+    "Cette fois tu réponds par MESSAGE WHATSAPP ÉCRIT (pas de voix). Darija tunisienne en "
+    "lettres arabes, mots français habituels gardés en français. Court : 10 lignes maximum, "
+    "une ligne par produit + couleur avec ses tailles. Pas de markdown (pas de ** ni #). "
+    "Si le patron dit juste « OK » après une alerte, donne-lui le détail complet des "
+    "ruptures et des rouges, avec combien en refaire.")
+
+
+def salma_numbers():
+    """WhatsApp ids (216XXXXXXXX) allowed to talk to Salma, from the config."""
+    from .views import _cfg, _wa_to
+    raw = _cfg("SALMA_WHATSAPP_NUMBERS", "") or ""
+    return {n for n in (_wa_to(x) for x in raw.replace(";", ",").split(",")) if n}
+
+
+def _salma():
+    return AIEmployee.objects.filter(role=AIEmployee.ROLE_STOCK, is_active=True).first()
+
+
+def _wa_conversation(emp, wa_id):
+    cutoff = timezone.now() - timedelta(hours=SALMA_WA_THREAD_HOURS)
+    conv = (AIConversation.objects.filter(employee=emp, wa_id=wa_id, updated_at__gte=cutoff)
+            .order_by("-updated_at").first())
+    return conv or AIConversation.objects.create(employee=emp, wa_id=wa_id)
+
+
+def whatsapp_reply(wa_id, text):
+    """The owner wrote to Salma on WhatsApp: get her answer and send it back.
+    Runs in a background thread (luna can take ~30 s). Never raises."""
+    from .views import _whatsapp_send_text
+    try:
+        emp = _salma()
+        if emp is None:
+            return False
+        conv = _wa_conversation(emp, wa_id)
+        reply, err = chat(emp, conv, text, extra_system=SALMA_WA_SYSTEM)
+        return _whatsapp_send_text(wa_id, reply or "سامحني، ما نجمتش نجاوب توة. عاود بعد شوية 🙏")
+    except Exception:
+        return False
+
+
+def _alert_line(product, colour, rows):
+    """'Veste Ferrari - noir : M, XXL rupture · XL 2 j · refaire ~72' (one line, no newline)."""
+    rup = [r["size"] for r in rows if r["status"] == "rupture"]
+    red = [f'{r["size"]} {round(r["days_left"] or 0)} j' for r in rows if r["status"] == "rouge"]
+    parts = []
+    if rup:
+        parts.append(", ".join(rup) + " rupture")
+    if red:
+        parts.append(", ".join(red))
+    total = sum(r.get("reorder_units") or 0 for r in rows)
+    if total:
+        parts.append(f"refaire ~{total}")
+    line = f"{product} - {colour} : " + " · ".join(parts)
+    return " ".join(line.split())[:180]
+
+
+def urgent_stock_alert(send=True, now_items=None):
+    """Find NEW urgent items (sold well + rupture/red, not alerted for the same
+    status in the last 3 days); if any, send the template to Salma's numbers.
+    Pure code + a WhatsApp template: no AI cost. Returns a summary dict."""
+    from django.core.cache import cache
+    from .views import _cfg, _whatsapp_send_template
+    items = now_items if now_items is not None else compute_stock()["items"]
+    urgent = [r for r in items if r["important"] and r["status"] in ("rupture", "rouge")]
+
+    def ck(r):
+        return "salma_alerted:" + _compact(f'{r["product"]}|{r["colour"]}|{r["size"]}|{r["status"]}')
+    new = [r for r in urgent if not cache.get(ck(r))]
+    out = {"urgent": len(urgent), "new": len(new), "sent_to": []}
+    if not new:
+        return out
+    groups = {}
+    for r in new:      # items are already sorted: biggest sellers first
+        groups.setdefault((r["product"], r["colour"]), []).append(r)
+    lines = [_alert_line(p, c, rows) for (p, c), rows in groups.items()]
+    shown = lines[:3]
+    if len(lines) > 3:
+        shown[2] = (shown[2] + f" (+{len(lines) - 3} autres)")[:200]
+    while len(shown) < 3:
+        shown.append("-")
+    out["lines"] = lines
+    if not send:
+        return out
+    numbers = sorted(salma_numbers())
+    if not numbers:
+        out["error"] = "SALMA_WHATSAPP_NUMBERS vide"
+        return out
+    template = (_cfg("SALMA_ALERT_TEMPLATE", "") or SALMA_ALERT_TEMPLATE_DEFAULT).strip()
+    date = timezone.localdate().strftime("%d/%m")
+    emp = _salma()
+    for wa_id in numbers:
+        if _whatsapp_send_template(wa_id, template, "fr", [date] + shown):
+            out["sent_to"].append(wa_id)
+            if emp is not None:   # so an "OK" reply has the alert as context
+                conv = _wa_conversation(emp, wa_id)
+                conv.messages = list(conv.messages or []) + [{
+                    "role": "assistant", "at": timezone.now().isoformat(),
+                    "text": "⚠️ Stock urgent - " + date + "\n" + "\n".join("🔴 " + x for x in lines)}]
+                conv.save()
+    if out["sent_to"]:
+        for r in new:
+            cache.set(ck(r), 1, SALMA_ALERT_REPEAT_DAYS * 86400)
+    return out
+
+
+ALERT_TEMPLATE_BODY = ("⚠️ Stock urgent - {{1}}\n🔴 {{2}}\n🔴 {{3}}\n🔴 {{4}}\n"
+                       "Répondez OK pour le détail.")
+
+
+def alert_template_payload(name=SALMA_ALERT_TEMPLATE_DEFAULT):
+    """The WhatsApp template Salma uses to write first (create once via the API)."""
+    return {
+        "name": name, "language": "fr", "category": "UTILITY",
+        "components": [
+            {"type": "BODY", "text": ALERT_TEMPLATE_BODY,
+             "example": {"body_text": [[
+                 "08/12", "Veste Ferrari - noir : M, XXL rupture · refaire ~50",
+                 "Gillet capuche nk - gris : L 3 j · refaire ~30",
+                 "Ensemble Velour - marron : XL 5 j · refaire ~20"]]}},
+            {"type": "BUTTONS", "buttons": [{"type": "QUICK_REPLY", "text": "OK"}]},
+        ],
+    }

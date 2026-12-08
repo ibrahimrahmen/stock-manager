@@ -783,3 +783,72 @@ class AdsByOfferTests(MarketingFiguresTests):
         self.assertEqual(d["unmatched_campaigns"], [{"campaign": "Arrow | tenue Adds", "spend": 25.0}])
         self.assertEqual(d["totals"]["ad_spend"], 225.0)
         json.dumps(d)
+
+
+class SalmaWhatsAppTests(TestCase):
+    """Salma answers the owner on WhatsApp and writes first only when urgent."""
+
+    def setUp(self):
+        AIEmployee.objects.update(is_active=True)
+        from .models import set_setting
+        set_setting("SALMA_WHATSAPP_NUMBERS", "97159750, +216 22 333 444")
+
+    def _item(self, product, colour, size, status, days=None, reorder=10, important=True):
+        return {"product": product, "colour": colour, "size": size, "status": status,
+                "important": important, "days_left": days, "reorder_units": reorder}
+
+    def test_numbers_normalised(self):
+        self.assertEqual(ai_office.salma_numbers(), {"21697159750", "21622333444"})
+
+    def test_owner_message_goes_to_salma_not_inbox(self):
+        from .models import MessengerConversation
+        payload = {"entry": [{"changes": [{"value": {
+            "messaging_product": "whatsapp", "metadata": {"phone_number_id": "1"},
+            "messages": [{"id": "wamid.T1", "from": "21697159750", "type": "text",
+                          "text": {"body": "stock ferrari?"}}]}}]}]}
+        with patch("inventory.ai_office.whatsapp_reply") as rep, \
+                patch("threading.Thread") as th:
+            th.side_effect = lambda target, args, daemon: type("T", (), {"start": lambda s: target(*args)})()
+            r = self.client.post("/webhooks/whatsapp/", json.dumps(payload),
+                                 content_type="application/json")
+        self.assertEqual(r.status_code, 200)
+        rep.assert_called_once_with("21697159750", "stock ferrari?")
+        self.assertFalse(MessengerConversation.objects.filter(platform="whatsapp").exists())
+
+    def test_reply_sent_and_kept_apart_from_bureau(self):
+        with patch("inventory.views._openai_generate", return_value="Ferrari noir: M rupture"), \
+                patch("inventory.ai_office.compute_stock", side_effect=Exception("x")), \
+                patch("inventory.views._whatsapp_send_text", return_value=True) as send:
+            self.assertTrue(ai_office.whatsapp_reply("21697159750", "stock?"))
+        send.assert_called_once_with("21697159750", "Ferrari noir: M rupture")
+        conv = AIConversation.objects.get(wa_id="21697159750")
+        self.assertEqual([m["role"] for m in conv.messages], ["user", "assistant"])
+
+    def test_urgent_alert_only_new_items_and_template(self):
+        from django.core.cache import cache
+        cache.clear()
+        items = [self._item("Veste Ferrari", "noir", "M", "rupture", reorder=30),
+                 self._item("Veste Ferrari", "noir", "XL", "rouge", days=2.4, reorder=20),
+                 self._item("Gillet", "gris", "L", "rouge", days=5),
+                 self._item("Polo", "blanc", "S", "orange", days=18),           # not urgent
+                 self._item("Pull", "vert", "M", "rupture", important=False)]   # small seller
+        sent = []
+        with patch("inventory.views._whatsapp_send_template",
+                   side_effect=lambda to, name, lang, params: sent.append((to, name, params)) or True):
+            out = ai_office.urgent_stock_alert(now_items=items)
+            again = ai_office.urgent_stock_alert(now_items=items)
+        self.assertEqual((out["urgent"], out["new"]), (3, 3))
+        self.assertEqual(len(sent), 2)                          # both numbers
+        to, name, params = sent[0]
+        self.assertEqual(name, "alerte_stock")
+        self.assertEqual(len(params), 4)
+        self.assertEqual(params[1], "Veste Ferrari - noir : M rupture · XL 2 j · refaire ~50")
+        self.assertEqual(params[3], "-")
+        self.assertTrue(all("\n" not in p for p in params))     # Meta refuses newlines
+        self.assertEqual(again["new"], 0)                       # no repeat within 3 days
+        self.assertEqual(len(sent), 2)
+
+    def test_template_payload(self):
+        p = ai_office.alert_template_payload()
+        self.assertEqual((p["category"], p["language"]), ("UTILITY", "fr"))
+        self.assertEqual(len(p["components"][0]["example"]["body_text"][0]), 4)

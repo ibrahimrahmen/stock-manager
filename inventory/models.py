@@ -2283,6 +2283,8 @@ class AIConversation(models.Model):
     row. messages = [{"role": "user"|"assistant", "text": str, "at": iso}]."""
     employee   = models.ForeignKey(AIEmployee, on_delete=models.CASCADE, related_name="conversations")
     messages   = models.JSONField(default=list, blank=True)
+    # WhatsApp id (216XXXXXXXX) when the chat happens on WhatsApp; "" = Bureau IA.
+    wa_id      = models.CharField(max_length=32, blank=True, default="", db_index=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
