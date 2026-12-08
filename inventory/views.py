@@ -6764,7 +6764,12 @@ _THANKS_ROOTS = (
     "3aychkom", "ya3tik", "ya3tek", "ya3tikom", "chokran", "choukran",
     "shukran", "chukran", "thank", "yberek", "yebarek", "barak allah",
     "raby ykhalik", "rabi ykhalik", "raby y3inkom", "sa7it", "sahit",
-    "شكرا", "يعيشك", "يعطيك", "بارك", "صحيت",
+    # Tunisian spellings with digits / short forms (« Ok rabi y5alik » got
+    # silence — ell____yakoubi 2026-12-08)
+    "y5alik", "y5alek", "y5lik", "ykhalek", "ykhlik", "yekhlik", "yikhlik",
+    "ykhallik", "yaatik", "yaatek", "ya3tik", "3ayechek", "aaychek", "yaychek",
+    "mrc", "mrci", "thx", "tnx", "rabi y3inek", "y3ayshek",
+    "شكرا", "يعيشك", "يعطيك", "بارك", "صحيت", "يخليك", "مرسي", "يعطيكم",
 )
 # A bare thanks must NOT also carry a real request — these words mean it's a
 # question/order ("merci de vérifier la taille"), not a closing thanks.
@@ -8163,9 +8168,8 @@ def _closing_react_mid(conv):
         for m in msgs[:_idx])
     if not _we_replied:
         return None
-    # « understood / wadha7 / d'accord » needs NO text at all -> react.
-    if _understood:
-        return mid
+    # « wadha7 / d'accord / ok / thanks / emoji » all follow the SAME rule now
+    # (owner 2026-12-08): a warm text the first time, a ❤️ only on a repeat.
     # A thanks / ok / emoji reacts only when we've ALREADY sent a warm ack
     # (marhbé / 3aychek / raby ykhalik / rabi ybarek) — i.e. it's a REPEAT, so a
     # second « marhbé » would be spam. The FIRST thanks still gets a warm text.
@@ -8179,6 +8183,32 @@ def _closing_react_mid(conv):
     if _we_acked:
         return mid
     return None
+
+
+def _warm_acked_before(conv):
+    """True when WE already sent a warm closing (marhbé / 3aychek / rabi ykhalik)
+    earlier in the chat — then the next nice word gets a ❤️, not more text."""
+    for m in (conv.messages or []):
+        if m.get("from") == "page" and any(
+                w in (m.get("text") or "").lower() for w in (
+                    "marhb", "3aychek", "3aychik", "3ichek", "raby ykhalik",
+                    "rabi ykhalik", "raby ykhallik", "ybarek", "ybarklek",
+                    "avec plaisir", "merci à vous", "مرحب", "عيشك", "يبارك",
+                    "يخليك")):
+            return True
+    return False
+
+
+def _warm_closing_text(text):
+    """The FIRST answer to a nice closing (owner's rule 2026-12-08): a thanks ->
+    « 3aychek, raby ykhalik 🤍 »; ok / emoji / wadha7 -> « Marhbé 🤍 ». Only a
+    REPEAT gets the ❤️ reaction. (Localised later by _localize_canned_reply.)"""
+    try:
+        if _is_bare_thanks(text):
+            return _faq_answer(text, None) or "3aychek, raby ykhalik 🤍"
+    except Exception:
+        pass
+    return "Marhbé 🤍"
 
 
 def _last_user_mid_if_replied(conv):
@@ -30615,32 +30645,28 @@ def api_messenger_webhook(request):
                                     r"[0-9a-z؀-ۿ]", _lt.lower())))
                             if (not has_phone_now) or _closing_now:
                                 if _dint == "react":
-                                    # Owner's rule: the FIRST warm/thanks word gets a
-                                    # warm TEXT (marhbé / rabi ykhalik), NOT a
-                                    # reaction — we only REACT when it's a REPEAT
-                                    # (we've already sent a warm ack). So on a THANKS
-                                    # defer to the ack-gated _closing_react_mid, and
-                                    # if it says "not yet", send the warm thanks line
-                                    # instead of reacting. A non-thanks closing
-                                    # (emoji / « wadha7 »/understood) still reacts on
-                                    # luna's read.
-                                    if _last_user_is_thanks(conv):
-                                        _react_mid = _closing_react_mid(conv)
-                                        if not _react_mid:
-                                            _ans = (_faq_answer(text, None)
-                                                    or "3aychek, raby ykhalik 🤍")
+                                    # Owner's rule (re-stated 2026-12-08): EVERY nice
+                                    # closing — thanks, ok, emoji, wadha7 — gets a
+                                    # warm TEXT the FIRST time (« 3aychek, raby
+                                    # ykhalik 🤍 » / « Marhbé 🤍 »); only a REPEAT,
+                                    # once we've already sent a warm word, gets the
+                                    # ❤️ reaction. (Before, ok/emoji/wadha7 reacted
+                                    # straight away and « rabi y5alik » got nothing.)
+                                    if _warm_acked_before(conv):
+                                        _react_mid = (_closing_react_mid(conv)
+                                                      or _last_user_mid_if_replied(conv))
                                     else:
-                                        _react_mid = _last_user_mid_if_replied(conv)
+                                        _ans = _warm_closing_text(text)
                                 else:
                                     # keyword fallback (AI off / over cap) — also the
                                     # path for a bare closing when the decider didn't
                                     # label it 'react'.
                                     _react_mid = _closing_react_mid(conv)
                                     if (not _react_mid) and _closing_now \
-                                            and _last_user_is_thanks(conv):
-                                        # repeat-thanks not yet acked? send warm text
-                                        _ans = (_faq_answer(text, None)
-                                                or "3aychek, raby ykhalik 🤍")
+                                            and _last_user_mid_if_replied(conv):
+                                        # nice closing not yet acked -> warm text
+                                        # first (thanks / ok / emoji alike)
+                                        _ans = _warm_closing_text(text)
                         except Exception:
                             _react_mid = None
                         # « 3andkomch modelet okhrin / des pull ? » -> OFFER
