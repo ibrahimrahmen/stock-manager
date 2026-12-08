@@ -3063,6 +3063,22 @@ def _delayed_price_autoreply(conv_id, page_id, sender_id, platform=""):
                     # spawn a worker, and both used to send (yassin___soui).
                     if not _price_claim(conv_id, msgs, _lu):
                         return
+                    # SAME PRICE ALREADY GIVEN in this chat (« Veste w serwel w
+                    # pull 99 ? » after « Ensemble 3pcs NK 99 Dt ») -> it's a
+                    # follow-up question, not a new price ask: luna libre answers
+                    # it from the product's real data instead of the same line.
+                    try:
+                        _core = _norm_reply(_tr.get("reply") or "")[:60]
+                        if _core and any(
+                                _core in _norm_reply(_pm.get("text") or "")
+                                for _pm in msgs[-40:]
+                                if _pm.get("from") == "page"
+                                and _thread_msg_flag(_pm) != "system"):
+                            _delayed_brain_autoreply(conv_id, page_id, sender_id,
+                                                     platform, free=True, delay=0)
+                            return
+                    except Exception:
+                        pass
                     if _messenger_send_text(page_id, sender_id, _ans, platform):
                         mm = _c.messages or []
                         mm.append({"from": "page", "text": _ans, "ts": "",
@@ -8315,6 +8331,16 @@ _BROWSE_OTHER_KWS = (
     "chnowa mawjoud", "اخرين", "أخرين", "آخرين", "اخرى", "أخرى", "موديلات",
     "شنوة عندكم", "شنية عندكم", "شنوا عندكم", "شنوة فما", "شنية فما",
 )
+# Wording that really asks to SEE / browse a category (« 3andkomch des pull »,
+# « famma vestes ? », « warini el pantalonet »). Without one of these, a
+# category word alone is about the product he's already discussing.
+_BROWSE_ASK_WORDS = (
+    "3andkom", "3andkom", "3andek", "3andkoum", "andkom", "famma", "fama ",
+    "fema", "fammech", "famech", "warini", "warrini", "war8ini", "nchouf",
+    "des ", "les autres", "vous avez", "avez-vous", "il y a", "chnowa", "chnia",
+    "chneya", "chnoua", "عندكم", "عندك", "فما", "وريني", "نشوف", "شنوة",
+    "شنية", "شنوا",
+)
 _BROWSE_MODEL_WORDS = ("model", "modèle", "modele", "موديل", "nmoudej", "نموذج",
                        "chkel", "شكل", "collection")
 _BROWSE_COLOUR_WORDS = ("loun", "lawn", "elwen", "couleur", "color", "colour",
@@ -8421,6 +8447,18 @@ def _browse_request(conv):
     ctx_cat = (getattr(ctx, "category", "") or "") if ctx else ""
     if cat and cat == ctx_cat and not other:
         return None  # talking about the product he came for
+    if cat and not other:
+        # « Veste w serwel w pull 99 ? » (Ahmed Cherif 2026-12-08, about the
+        # Ensemble 3pcs NK) = what the SET includes, not « show me pulls » —
+        # it got a pull carousel. Several categories named at once = a set's
+        # pieces; and a lone category word WITHOUT any browse wording
+        # (3andkom / famma / warini / des …) is a question about his product.
+        _cats = {k for k, ws in _OFFER_CAT_WORDS.items()
+                 if any(_re.search(r"(?<![a-z])" + _re.escape(w), low) for w in ws)}
+        if len(_cats) >= 2:
+            return None
+        if not any(k in low for k in _BROWSE_ASK_WORDS):
+            return None
     mode ="category" if (cat and cat != ctx_cat) else "other"
     category = cat or ctx_cat or None
     if any(w in low for w in _SEASON_SUMMER_WORDS):
@@ -14952,7 +14990,11 @@ def api_debug_conv(request):
                    % (_host, _base, c.sender_id, _platq,
                       _ug.quote(_tok or "", safe="")))
             with _ug.urlopen(_gu, timeout=15) as _gr:
-                data["graph_raw"] = _jg.loads(_gr.read().decode())
+                import re as _rg
+                # Meta's paging links embed the page ACCESS TOKEN — never show it.
+                _raw = _rg.sub(r"access_token=[^&\"\\]+", "access_token=***",
+                               _gr.read().decode())
+                data["graph_raw"] = _jg.loads(_raw)
         except Exception as _ge:
             _es = str(_ge)
             try:
