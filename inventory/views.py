@@ -376,7 +376,7 @@ def _reel_id_for_conv(conv):
     ref = str(getattr(conv, "source_ad_ref", "") or "")
     if ref.startswith("story:"):
         return ref.split(":", 1)[1].strip()
-    for m in (getattr(conv, "messages", None) or []):
+    for m in reversed(getattr(conv, "messages", None) or []):  # latest share
         if m.get("kind") == "shared_post_caption" and m.get("media_id"):
             return str(m["media_id"])
     for m in (getattr(conv, "messages", None) or []):
@@ -482,7 +482,7 @@ def _ad_info_for_conv(conv, allow_fetch=True):
                     return _t2
         # SHARED POST/REEL (attachment path): the webhook stored the caption as a
         # hidden note. Free to read (already captured), so it works on the wall.
-        for m in (getattr(conv, "messages", None) or []):
+        for m in reversed(getattr(conv, "messages", None) or []):  # latest share
             if (m.get("kind") == "shared_post_caption"
                     and (m.get("text") or "").strip()):
                 return _clean_ad_text(m["text"])
@@ -30192,6 +30192,7 @@ def api_messenger_webhook(request):
                 _video = []   # video clips
                 _files = []   # other file attachments (pdf, etc.)
                 _unknown_att = []  # attachment types we couldn't read
+                _reel_shared = False  # customer shared an Instagram reel
                 _has_sticker = bool(msg.get("sticker_id"))
                 _sticker_photo = False  # a CUSTOM (photo) sticker, read like a photo
                 # The classic Messenger "like" (thumbs-up) sticker ids — a pure
@@ -30272,6 +30273,29 @@ def api_messenger_webhook(request):
                         _u = _pl.get("url")
                         if _u:
                             _video.append(_u)
+                    elif _atype in ("ig_reel", "reel"):
+                        # A shared INSTAGRAM REEL (ghazi_alibi123 2026-12-08 got
+                        # « ma dhaharlnech »: ig_reel wasn't a known type). Meta
+                        # sends {reel_video_id, title = the reel's caption, url =
+                        # the VIDEO}. Read the caption like a shared post's; never
+                        # treat the video URL as a photo.
+                        _shared_raw.append(att)
+                        _reel_shared = True
+                        _pl = att.get("payload") or {}
+                        _ptitle = (_pl.get("title") or "").strip()
+                        if _ptitle and not _shared_caption:
+                            _shared_caption = _ptitle
+                        _rid = str(_pl.get("reel_video_id") or _pl.get("id") or "")
+                        _shared_post_media = _shared_post_media or _rid
+                        if _rid and not _shared_caption:
+                            _pm = _fetch_ig_post_media(page_id, _rid)
+                            if _pm:
+                                _cap = (_pm.get("caption") or "").strip()
+                                if _cap:
+                                    _shared_caption = _cap
+                                _th = _pm.get("thumbnail_url") or ""
+                                if _th:
+                                    images.append(_th)
                     elif _atype == "template":
                         # A shared FACEBOOK POST / catalogue PRODUCT arrives as a
                         # template: product.elements[] or elements[] with a title
@@ -30356,6 +30380,12 @@ def api_messenger_webhook(request):
                 # items, some FB post shares): NEVER drop it silently. A visible
                 # marker lands on the wall and luna asks for a screenshot,
                 # acknowledging that he DID send something.
+                # A shared REEL is a product inquiry even with no text/photo: give
+                # it a visible line and mark it like the other reel shares, so the
+                # decider/price agent treat it as « which product is this? ».
+                if _reel_shared and not (text or "").strip() and not images:
+                    text = "🎬 Reel partagé"
+                    _media_extra["kind"] = "shared_reel"
                 if ((_unknown_att or msg.get("is_unsupported"))
                         and not (text or "").strip() and not images
                         and not _audio and not _video and not _files):
@@ -30408,7 +30438,14 @@ def api_messenger_webhook(request):
                 # answered from the publication's own description.
                 if _shared_caption and not is_echo:
                     _m0 = conv.messages or []
-                    if not any(m.get("kind") == "shared_post_caption" for m in _m0):
+                    # Keep EVERY different shared post/reel (a customer often
+                    # shares a 2nd product later — ghazi_alibi123: a Bomber post,
+                    # then a reel). Readers take the MOST RECENT one. Only an
+                    # identical caption is skipped.
+                    _capn = " ".join(_shared_caption.split())
+                    if not any(m.get("kind") == "shared_post_caption"
+                               and " ".join((m.get("text") or "").split()) == _capn
+                               for m in _m0):
                         _m0.append({
                             "from": "system", "kind": "shared_post_caption",
                             "text": _shared_caption, "images": [],
@@ -30427,7 +30464,10 @@ def api_messenger_webhook(request):
                 # can see why a caption didn't resolve.
                 if _shared_raw and not is_echo:
                     _m1 = conv.messages or []
-                    if not any(m.get("kind") == "shared_attachment_raw" for m in _m1):
+                    if (not any(m.get("kind") == "shared_attachment_raw"
+                                and m.get("raw") == _shared_raw for m in _m1)
+                            and sum(1 for m in _m1
+                                    if m.get("kind") == "shared_attachment_raw") < 6):
                         _m1.append({
                             "from": "system", "kind": "shared_attachment_raw",
                             "text": "", "images": [],
