@@ -3818,10 +3818,15 @@ def _find_order_for_conv(conv):
                                Order.INJOIGNABLE, Order.RAPPELER]
                     _q = _cust.orders.all()
                     _qp = _q.filter(sales_page_id=sp_id)
+                    # ACTIVE orders first, whatever the page: an EXCHANGE order in
+                    # progress must win over the old, already-paid original
+                    # (Mokhtar Jmal 2026-12-08: « makalamnich l livreur ?? » about
+                    # his exchange -> the agent found the PAID original and went
+                    # silent). Finished orders only when nothing is active.
                     order = (
                         _qp.filter(status__in=_active).order_by("-created_at").first()
-                        or _qp.order_by("-created_at").first()
                         or _q.filter(status__in=_active).order_by("-created_at").first()
+                        or _qp.order_by("-created_at").first()
                         or _q.order_by("-created_at").first())
             except Exception:
                 order = None
@@ -4689,7 +4694,32 @@ def _delivery_agent(conv, date_check="cache", write_note=False):
     else:
         # livree / injoignable / annulee / payee / pas_serieux / … -> a human
         out.update(reply="", mode="silent")
+    # An EXCHANGE order: say « your exchange », not « your order ».
+    try:
+        if getattr(order, "exchange_of_id", None) and out.get("reply"):
+            out["reply"] = _exchange_wording(out["reply"], lang)
+            out["exchange"] = True
+    except Exception:
+        pass
     return out
+
+
+def _exchange_wording(reply, lang):
+    """« Commandtek … » -> « L'échange mte3ek … » (and fr / ar equivalents)."""
+    r = reply or ""
+    if lang == "fr":
+        return (r.replace("Votre commande est confirmée ✅ on la prépare",
+                          "Votre échange est confirmé ✅ on le prépare")
+                 .replace("Votre commande est confirmée", "Votre échange est confirmé")
+                 .replace("Votre commande est en route", "Votre échange est en route")
+                 .replace("Votre commande", "Votre échange"))
+    if lang == "ar":
+        return (r.replace("طلبك مأكّد", "الأشونج متاعك مأكّد")
+                 .replace("طلبك في الطريق", "الأشونج متاعك في الطريق")
+                 .replace("طلبك", "الأشونج متاعك"))
+    return (r.replace("Commandtek confirmée", "L'échange mte3ek confirmé")
+             .replace("Commandtek fi tri9", "L'échange mte3ek fi tri9")
+             .replace("Commandtek", "L'échange mte3ek"))
 
 
 # Sent once when a customer writes but hasn't given a phone number yet — invites
@@ -12600,7 +12630,16 @@ def _customer_memory(conv):
                     if _nv and o.status not in (Order.NON_CONFIRMEE, Order.ANNULEE):
                         _st += " (livreur : %s)" % _nv
                     _gov = o.region.name if o.region_id else (o.ville or "")
-                    rows.append("- commande du %s : %s — %s%s%s" % (
+                    _kind = "commande"
+                    try:
+                        if o.exchange_of_id:
+                            _orig = o.exchange_of
+                            _kind = "ÉCHANGE (de la commande du %s)" % (
+                                _tz.localtime(_orig.created_at).strftime("%d/%m")
+                                if _orig is not None else "?")
+                    except Exception:
+                        pass
+                    rows.append("- " + _kind + " du %s : %s — %s%s%s" % (
                         _tz.localtime(o.created_at).strftime("%d/%m"),
                         _art or "articles pas encore choisis par l'équipe",
                         _st, (" — " + _gov) if _gov else "",
