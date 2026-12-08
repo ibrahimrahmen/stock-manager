@@ -2554,6 +2554,42 @@ def _order_reassure_tn(lang="tn"):
             "ykalmek 9rib bech nconfirmiw. 3aychek 🙏")
 
 
+def _order_summary_label(conv):
+    """Short « product, taille X » for what this chat ordered: the team's chosen
+    articles first, else luna's photo identification, else the extraction."""
+    po = getattr(conv, "pending_order", None)
+    try:
+        _art = (po.article_summary or "").strip() if po is not None else ""
+        if _art.strip("—- "):
+            return _art[:80]
+    except Exception:
+        pass
+    ex = getattr(conv, "extracted", None) or {}
+    it = next((i for i in (ex.get("items") or []) if isinstance(i, dict)), {})
+    prod = ((getattr(conv, "identified_offer", "") or "").strip()
+            or (it.get("product") or "").strip())
+    size = (it.get("size") or "").strip()
+    bits = [b for b in (prod, ("taille " + size) if size else "") if b]
+    return ", ".join(bits)
+
+
+def _order_reassure_line(conv, lang):
+    """« Behi 🤍 commandtek msajla (ka3ba, taille L), fari9na bech ykalmek ghodwa
+    bech nconfirmiw. » — for a customer who repeats « 3adili » after his order
+    is complete (ell____yakoubi 2026-12-08 got silence)."""
+    lbl = _order_summary_label(conv)
+    when = _team_calls_when(lang)
+    if lang == "fr":
+        return ("C'est noté 🤍 votre commande est bien enregistrée%s, notre équipe "
+                "vous appelle %s pour confirmer." % ((" (%s)" % lbl) if lbl else "",
+                                                     when))
+    if lang == "ar":
+        return ("باهي 🤍 الكوموند متاعك مسجّلة%s، الفريق باش يكلّمك %s باش نأكّدو."
+                % ((" (%s)" % lbl) if lbl else "", when))
+    return ("Behi 🤍 commandtek msajla%s, fari9na bech ykalmek %s bech "
+            "nconfirmiw." % ((" (%s)" % lbl) if lbl else "", when))
+
+
 def _is_real_size(s):
     """True only when `s` is an actual CLOTHING size — a letter size (S..XXXXL)
     or a shoe size 34-46. Rejects the age/weight/random numbers the AI extraction
@@ -13779,6 +13815,76 @@ def _delayed_postorder_followup(conv_id, page_id, sender_id, platform="", ack=Tr
                            "faq": _ans})
                 _c.messages = mm
                 _c.save(update_fields=["messages", "updated_at"])
+        except Exception:
+            pass
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+def _delayed_postorder_photo_identify(conv_id):
+    """A customer whose ORDER HAS NO PRODUCT YET sends a photo (ell____yakoubi
+    2026-12-08: ordered « ka3ba » from a story, then sent a screenshot of the
+    « 1 BOMBER, 2 LOOKS » post). luna identifies the photo (fingerprint, then
+    Vision) and writes a « 🧠 Produit probable » note on the order for the team
+    to confirm. Sends NOTHING to the customer. If the chat came from a STORY, the
+    story -> product is remembered so the next replies to it get the price."""
+    import threading
+    import time as _t
+
+    def _worker():
+        try:
+            from django.core.cache import cache as _cc
+            from .models import (MessengerConversation as _MC, SalesPage as _SP,
+                                 Order as _O, Offer as _Of)
+            _t.sleep(MESSENGER_AUTOREPLY_DELAY + 5)
+            _c = _MC.objects.filter(pk=conv_id).first()
+            if not _c or not getattr(_c, "pending_order_id", None):
+                return
+            order = _c.pending_order
+            if order is None or order.status not in (
+                    _O.NON_CONFIRMEE, _O.CONFIRMEE, _O.INJOIGNABLE, _O.RAPPELER):
+                return
+            if order.order_offers.exists() or order.lines.exists():
+                return  # the team already picked the product
+            msgs = _c.messages or []
+            _li = _latest_client_index(msgs)
+            _mid = (msgs[_li].get("mid") if 0 <= _li < len(msgs) else "") or str(_li)
+            if not _cc.add("pophoto:%s:%s" % (conv_id, _mid), 1, 3600):
+                return
+            sp_id = MESSENGER_PAGE_TO_SALESPAGE.get(
+                str(_c.page_id or ""), MESSENGER_DEFAULT_SALESPAGE)
+            _pg = _SP.objects.filter(pk=sp_id).first()
+            _tr = _price_agent_trace(_c, _pg, allow_vision=True,
+                                     allow_photo_tiers=True, force_price=True)
+            _name = (_tr.get("identified_product") or "").strip()
+            _by = _tr.get("resolved_by")
+            _sc = _tr.get("vision_score")
+            if not _name:
+                return
+            if _by == "vision" and (_sc or 0) < 80:
+                return  # not sure enough even for a « probable » note
+            _c.identified_offer = _name[:120]
+            _c.save(update_fields=["identified_offer", "updated_at"])
+            _why = ("photo identique (empreinte)" if _by == "fingerprint"
+                    else "analyse photo %s%%" % int(_sc) if _sc is not None
+                    else "photo du client")
+            _write_luna_note_on_order(
+                order,
+                "🧠 Produit probable : « %s » — d'après la photo envoyée par le "
+                "client (%s). À vérifier avant de confirmer." % (_name, _why),
+                by="🤖 luna · produit")
+            # Story reply: remember « this story = this product + price ».
+            try:
+                _ref = str(getattr(_c, "source_ad_ref", "") or "")
+                if _ref.startswith("story:"):
+                    _o = _Of.objects.filter(name__iexact=_name).first()
+                    if _o is not None:
+                        _p = _o.price_for_page(_pg) if _pg else _o.bundle_price
+                        _remember_reel_caption(_ref.split(":", 1)[1].strip(),
+                                               "%s — %s DT" % (_o.name,
+                                                               _fmt_price_dt(_p)))
+            except Exception:
+                pass
         except Exception:
             pass
 
@@ -30061,8 +30167,11 @@ def api_messenger_webhook(request):
                                 (_el.get("subtitle") or "").strip()) if x)
                             if _tt and not _shared_caption:
                                 _shared_caption = _tt
-                        if not _els:
-                            _unknown_att.append("template")
+                        # An EMPTY template (generic.elements = []) is an
+                        # Instagram artifact glued to a normal message (story
+                        # reply / link preview) — NOT content the customer sent.
+                        # Flagging it made us say « your article didn't come
+                        # through » to ell____yakoubi (2026-12-08). Ignore it.
                     elif _atype in ("file", "fallback"):
                         _pl = att.get("payload") or {}
                         _u = _pl.get("url")
@@ -30475,6 +30584,14 @@ def api_messenger_webhook(request):
                                     ack=_price_only_on)
                         except Exception:
                             pass
+                        # ORDER WITHOUT A PRODUCT + a PHOTO -> luna identifies it
+                        # and leaves a « 🧠 Produit probable » note (sends nothing).
+                        try:
+                            if (_price_only_on and images
+                                    and getattr(conv, "pending_order_id", None)):
+                                _delayed_postorder_photo_identify(conv.id)
+                        except Exception:
+                            pass
                         # CLOSING ack ("ok / merci / ❤️ / wadha7") after we've
                         # already replied -> REACT ❤️ to it instead of texting
                         # again, so we don't spam « marhbé » and the client isn't
@@ -30705,6 +30822,22 @@ def api_messenger_webhook(request):
                             # phone (a pure buying signal with no data yet).
                             if has_phone_now:
                                 _ans = ""
+                                # ORDER ALREADY COMPLETE + CONFIRMATION ALREADY SENT,
+                                # and he says « 3adili ka3ba » again (no new phone
+                                # in this message): reassure him ONCE instead of
+                                # silence (ell____yakoubi 2026-12-08). Same 24h
+                                # once-only key as the confirmation worker's
+                                # reassurance, so the two never both fire.
+                                try:
+                                    from django.core.cache import cache as _ccr
+                                    if (_price_only_on and conv.auto_replied
+                                            and not _extract_tn_phone(text or "")
+                                            and _order_is_complete(conv)
+                                            and _ccr.add("reassure_sent:%s" % conv.pk,
+                                                         1, 86400)):
+                                        _ans = _order_reassure_line(conv, _lang)
+                                except Exception:
+                                    _ans = ""
                             else:
                                 _ans = _order_agent_line(conv) or ""
                         elif _dint == "availability":
