@@ -308,6 +308,10 @@ def api_whatsapp_test(request):
     if body.get("create_alert_template") and waba:
         out["create_alert_template"] = _wa_graph("POST", waba + "/message_templates",
                                                  ai_office.alert_template_payload())
+    if body.get("salma_history"):
+        out["salma_history"] = [{"wa_id": c.wa_id[-4:], "messages": c.messages[-10:]}
+                                for c in AIConversation.objects.exclude(wa_id="")
+                                .order_by("-updated_at")[:3]]
     if body.get("alert_dry_run"):
         out["alert_dry_run"] = ai_office.urgent_stock_alert(send=False)
     to = _wa_to(body.get("to") or "")
