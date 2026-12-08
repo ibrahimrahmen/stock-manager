@@ -89,6 +89,7 @@ a.back{color:var(--blue);font-size:13px;text-decoration:none;}
   </div>
 
   <h2 style="font-size:15px;margin-bottom:10px;">Comptes connectés ({{ tokens|length }})</h2>
+  <p style="color:var(--muted);font-size:12px;margin:-4px 0 10px;">L'état est vérifié en direct auprès de Facebook / Instagram à chaque ouverture de cette page.</p>
   {% if tokens %}
   <table>
     <thead><tr>
@@ -101,8 +102,11 @@ a.back{color:var(--blue);font-size:13px;text-decoration:none;}
         <td>{{ t.get_platform_display }}</td>
         <td style="color:var(--muted);">{{ t.account_id }}</td>
         <td>
-          {% if t.is_active and not t.last_error %}
-            <span class="pill ok">actif</span>
+          {% if t.live_ok == False %}
+            <span class="pill bad" title="{{ t.live_error }}">❌ déconnecté</span>
+            <div style="color:var(--red);font-size:11px;margin-top:3px;max-width:260px;">{{ t.live_error|truncatechars:110 }} — reconnectez ci-dessus</div>
+          {% elif t.is_active and not t.last_error %}
+            <span class="pill ok">{% if t.live_ok %}✅ actif (vérifié){% else %}actif{% endif %}</span>
           {% else %}
             <span class="pill bad" title="{{ t.last_error }}">problème</span>
           {% endif %}

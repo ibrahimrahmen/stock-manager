@@ -2235,6 +2235,43 @@ def connect_home(request):
     fb_id, fb_sec = _oauth_app_creds("facebook")
     ig_id, ig_sec = _oauth_app_creds("instagram")
     tokens = list(MetaToken.objects.order_by("platform", "name", "account_id"))
+    # LIVE check (owner 2026-12-08: every Facebook page said « actif » while
+    # Facebook had cancelled them all after a password change). The stored
+    # flag only means « saved »; ask Meta for real, all accounts in parallel.
+    try:
+        import json as _jl
+        import urllib.request as _ul
+        import urllib.parse as _up
+        from concurrent.futures import ThreadPoolExecutor
+
+        def _live(t):
+            tok = _messenger_page_token(t.account_id)
+            if not tok:
+                return (False, "aucun jeton")
+            host = ("graph.instagram.com" if t.platform == "instagram"
+                    else "graph.facebook.com")
+            try:
+                with _ul.urlopen("https://%s/v21.0/me?fields=id&access_token=%s"
+                                 % (host, _up.quote(tok, safe="")), timeout=6) as r:
+                    _jl.loads(r.read().decode("utf-8", "ignore"))
+                return (True, "")
+            except Exception as e:
+                msg = str(e)[:60]
+                try:
+                    if hasattr(e, "read"):
+                        _b = _jl.loads(e.read().decode("utf-8", "replace"))
+                        msg = ((_b.get("error") or {}).get("message") or msg)[:160]
+                except Exception:
+                    pass
+                return (False, msg)
+
+        with ThreadPoolExecutor(max_workers=10) as _ex:
+            _res = list(_ex.map(_live, tokens))
+        for t, (ok, err) in zip(tokens, _res):
+            t.live_ok, t.live_error = ok, err
+    except Exception:
+        for t in tokens:
+            t.live_ok, t.live_error = None, ""
     return render(request, "inventory/connect.html", {
         "tokens": tokens,
         "fb_ready": bool(fb_id and fb_sec),
