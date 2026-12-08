@@ -8865,7 +8865,12 @@ def _offer_stock_facts(offer):
                     sizes = out.setdefault(col, set())
                     for u in v.units.all():
                         if u.status in (ProductUnit.IN_STOCK, ProductUnit.RETURNED) and u.size:
-                            sizes.add(str(u.size).strip().upper())
+                            # Stock stores clothes sizes as CODES 1..6 — the
+                            # customer must see S/M/L/XL/XXL/XXXL, never
+                            # « tailles 2, 3, 4 w 5 » (Ayoub Maâdi 2026-12-08).
+                            # Shoe sizes (40, 41…) stay as they are.
+                            _sz = str(u.size).strip().upper()
+                            sizes.add(_SIZE_CODE_TO_LETTER.get(_sz, _sz))
     except Exception:
         return []
     res = []
@@ -13440,6 +13445,10 @@ def _ai_fallback_brain(conv, page=None, model=None, free=False):
         "politique sans rien promettre : « el quality mte3na top 🤍, tnajem ta7el "
         "w tetfa9ed el colis 9bal ma tkhalles, ken ma3jbekch ma tekhdhouch » "
         "(qualité top, tu ouvres et vérifies le colis avant de payer). "
+        "TAILLES EN LETTRES : écris TOUJOURS les tailles de vêtements en lettres "
+        "(S, M, L, XL, XXL, XXXL), JAMAIS en codes chiffres — si une donnée dit "
+        "1/2/3/4/5/6, c'est 1=S, 2=M, 3=L, 4=XL, 5=XXL, 6=XXXL. Seules les "
+        "pointures de chaussures (40, 41…) restent en chiffres. "
         "TAILLES / DISPONIBILITÉ (TRÈS IMPORTANT, tu CONNAIS ça) : on a TOUTES les "
         "tailles de S à XXL pour les vêtements, et du 40 au 44 pour les sneakers/"
         "chaussures. Donc si le client demande si une taille précise est dispo "
