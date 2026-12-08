@@ -1768,9 +1768,30 @@ def _wa_send(payload):
     req.add_header("Authorization", "Bearer " + token)
     try:
         with urllib.request.urlopen(req, timeout=20) as resp:
-            return resp.status == 200
-    except Exception:
+            ok = resp.status == 200
+            _wa_log(payload, resp.status, "")
+            return ok
+    except Exception as e:
+        detail = str(e)[:200]
+        try:
+            if hasattr(e, "read"):
+                detail = e.read().decode("utf-8", "replace")[:400]
+        except Exception:
+            pass
+        _wa_log(payload, getattr(e, "code", 0), detail)
         return False
+
+
+def _wa_log(payload, status, detail):
+    """Keep the last 20 WhatsApp sends (type, status, Meta error) for the owner's check."""
+    try:
+        from django.core.cache import cache
+        log = cache.get("salma_wa_log") or []
+        log.append({"at": timezone.now().isoformat()[11:19], "type": payload.get("type"),
+                    "to": str(payload.get("to", ""))[-4:], "status": status, "error": detail})
+        cache.set("salma_wa_log", log[-20:], 86400)
+    except Exception:
+        pass
 
 
 def wa_send_batch(wa_id, cards, title=""):
