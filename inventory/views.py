@@ -1186,6 +1186,21 @@ def _price_agent_trace_raw(conv, page, allow_vision=True, allow_photo_tiers=True
         local_imgs, img_urls = [], []
     has_photo = bool(local_imgs or img_urls)
     trace["has_photo"] = has_photo
+    # A VIDEO the customer just sent (often a screen recording of another shop's
+    # ad) shows a product we can't analyse. With no photo to read, never answer
+    # with the AD's price — hand it to a human (Morsel Baloudi 2026-12-08).
+    try:
+        _bph, _bvd = _burst_new_media(conv)
+    except Exception:
+        _bph, _bvd = False, False
+    if _bvd and not has_photo:
+        trace["steps"].append({"tier": 2, "name": "Vidéo du client", "tried": True,
+                               "found": False, "cost": "0",
+                               "why": "vidéo envoyée — produit inconnu, un humain "
+                                      "vérifie (jamais le prix de la pub)"})
+        trace["reply"] = ""
+        trace["resolved_by"] = "need_human"
+        return trace
     # The actual customer photo URL(s), so the wall can SHOW what the client sent
     # right next to the AI's comparison (the operator checks it by eye).
     try:
@@ -2961,6 +2976,29 @@ def _unreadable_reply(lang):
             "(taswira) mte3ou w na3tiwek el prix taw.")
 
 
+def _burst_new_media(conv):
+    """The customer's latest burst (after our last reply) contains a PHOTO or a
+    VIDEO -> (has_photo, has_video). Morsel Baloudi (2026-12-08) sent a video +
+    « هذي قدش » + a screenshot of ANOTHER shop's ad (white turtleneck) and luna
+    answered our TNF price « هي بـ119 د »."""
+    try:
+        msgs = _clean_conversation_messages(conv.messages or [])
+    except Exception:
+        msgs = list(conv.messages or [])
+    ph = vd = False
+    for m in reversed(msgs):
+        if m.get("from") == "page" and _thread_msg_flag(m) != "system" \
+                and (m.get("text") or "").strip():
+            break
+        if m.get("from") != "user":
+            continue
+        if [u for u in (m.get("images") or []) if u and u != "local"]:
+            ph = True
+        if m.get("video"):
+            vd = True
+    return ph, vd
+
+
 def _norm_reply(t):
     import re as _re
     t = " ".join((t or "").lower().split())
@@ -3145,7 +3183,9 @@ def _delayed_price_autoreply(conv_id, page_id, sender_id, platform=""):
                     # it from the product's real data instead of the same line.
                     try:
                         _core = _norm_reply(_tr.get("reply") or "")[:60]
-                        if _core and any(
+                        # Not when he just sent a PHOTO/VIDEO: luna can't see it
+                        # and would just confirm the old price for another item.
+                        if _core and not any(_burst_new_media(_c)) and any(
                                 _core in _norm_reply(_pm.get("text") or "")
                                 for _pm in msgs[-40:]
                                 if _pm.get("from") == "page"
@@ -3467,6 +3507,16 @@ def _delayed_brain_autoreply(conv_id, page_id, sender_id, platform="", free=Fals
                 if _already_sent_reply(_m2, _ans):
                     _brain_outcome(conv_id, "laissé au mur : luna allait répéter "
                                    "une phrase déjà envoyée — %s" % _ans[:120])
+                    return
+                # luna can't SEE images: after a NEW photo/video she must never
+                # state a price (she'd assume it's the ad's product — Morsel
+                # Baloudi got our TNF price for another shop's turtleneck).
+                import re as _rpb
+                if any(_burst_new_media(_c)) and _rpb.search(
+                        r"\d{2,4}\s*(dt|dinar|د|tnd)|بـ\s*\d{2,4}", _ans.lower()):
+                    _brain_outcome(conv_id, "laissé au mur : photo/vidéo non "
+                                   "identifiée, luna ne donne pas de prix — %s"
+                                   % _ans[:100])
                     return
             except Exception:
                 pass
@@ -4080,13 +4130,22 @@ def _conv_test_product(conv, order=None):
             for fid in _re.findall(r"\d{12,}", blob):
                 if fid in _fb:
                     return _fb[fid]
-    # 4) product named in the campaign
+    # 4) product named in the campaign — only tests of THIS chat's page, and a
+    #    real product that also matches the name WINS (Morsel Baloudi
+    #    2026-12-08: Barats ad « Barats | tnf » matched the ARROW test « VESTE
+    #    TNF » over Barats' in-stock « Bombers Double Face TNF » -> pre-order).
     camp = ((getattr(conv, "source_campaign_name", "") or "")
             or (getattr(conv, "source_campaign", "") or "")).strip()
     if camp:
         pname = _campaign_offer_name(camp) or camp
+        _sp_conv = MESSENGER_PAGE_TO_SALESPAGE.get(
+            str(getattr(conv, "page_id", "") or ""), MESSENGER_DEFAULT_SALESPAGE)
+        _tests_here = [t for t in tests
+                       if not getattr(t, "sales_page_id", None)
+                       or t.sales_page_id == _sp_conv]
         try:
-            best_t, st, conf_t = _fuzzy_offer_match(pname, tests)
+            best_t, st, conf_t = (_fuzzy_offer_match(pname, _tests_here)
+                                  if _tests_here else (None, 0.0, False))
         except Exception:
             best_t, st, conf_t = None, 0.0, False
         if best_t is not None and conf_t:
@@ -4095,7 +4154,7 @@ def _conv_test_product(conv, order=None):
                 best_o, so, conf_o = _fuzzy_offer_match(pname, _offers)
             except Exception:
                 best_o, so, conf_o = None, 0.0, False
-            if best_o is None or not conf_o or st > so:
+            if best_o is None or not conf_o:
                 return best_t
     return None
 
@@ -13329,6 +13388,10 @@ _BRAIN_FREE_RULES = (
     "lieu de « ab3athelna taswira mte3 el article », dis « ab3athli capture "
     "mte3 el 7weyej elli 3jbek mel page w na3tik prix-ha 🤍 »). Ce n'est PAS un "
     "cas needs_human : réponds-lui toi-même. "
+    "PHOTO / VIDÉO : tu ne vois PAS les images ni les vidéos ([photo], 🎥). Si "
+    "le client en envoie une et demande « hedhi / هذي / c'est combien », tu ne "
+    "sais PAS quel produit c'est (souvent la pub d'une AUTRE boutique) : ne "
+    "donne JAMAIS de prix, mets needs_human=true. "
     "NE RÉPÈTE JAMAIS une phrase que NOUS avons déjà envoyée dans la "
     "conversation : réponds à ce que le client dit DE NOUVEAU. Si le client "
     "s'impatiente ou se plaint (« 3leh nfs el message », « ma jawbtounich », "
