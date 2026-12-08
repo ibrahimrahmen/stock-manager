@@ -297,7 +297,11 @@ def api_whatsapp_test(request):
     out["number"] = _wa_graph("GET", pnid + "?fields=display_phone_number,verified_name,"
                               "name_status,code_verification_status,quality_rating,"
                               "platform_type,status,account_mode")
-    waba = _cfg("WHATSAPP_WABA_ID", "").strip()
+    waba = str(body.get("waba") or "").strip() or _cfg("WHATSAPP_WABA_ID", "").strip()
+    if waba and not waba.isdigit():
+        return JsonResponse({"error": "waba invalide"}, status=400)
+    if body.get("subscribed") and waba:
+        out["subscribed_apps"] = _wa_graph("GET", waba + "/subscribed_apps")
     if body.get("templates") and waba:
         out["templates"] = _wa_graph("GET", waba + "/message_templates?fields=name,status,"
                                      "category,language,components&limit=50")
