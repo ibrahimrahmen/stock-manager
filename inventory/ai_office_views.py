@@ -254,3 +254,57 @@ def api_live_tool(request, slug):
     except Exception as exc:
         out = {"error": f"{type(exc).__name__}: {exc}"[:300]}
     return JsonResponse({"output": out})
+
+
+def _wa_graph(method, path, payload=None):
+    """Raw WhatsApp Cloud API call; returns (http_status, json). Token stays server-side."""
+    import urllib.request
+    from .views import _cfg
+    token = _cfg("WHATSAPP_TOKEN", "").strip()
+    req = urllib.request.Request("https://graph.facebook.com/v21.0/" + path,
+                                 data=json.dumps(payload).encode("utf-8") if payload else None,
+                                 method=method)
+    req.add_header("Authorization", "Bearer " + token)
+    if payload:
+        req.add_header("Content-Type", "application/json")
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except Exception as e:
+        body = {}
+        try:
+            body = json.loads(e.read().decode("utf-8", "replace"))
+        except Exception:
+            body = {"error": str(e)[:300]}
+        return getattr(e, "code", 0), body
+
+
+@_owner_only
+@require_POST
+def api_whatsapp_test(request):
+    """Owner-only WhatsApp check: number status, then a test message to `to`.
+    Free text works only if `to` wrote to the number in the last 24h; otherwise
+    falls back to Meta's default 'hello_world' template. Returns Meta's raw answers."""
+    from .views import _cfg, _wa_to
+    try:
+        body = json.loads(request.body or b"{}")
+    except ValueError:
+        body = {}
+    pnid = _cfg("WHATSAPP_PHONE_NUMBER_ID", "").strip()
+    if not pnid or not _cfg("WHATSAPP_TOKEN", "").strip():
+        return JsonResponse({"error": "WHATSAPP_TOKEN / WHATSAPP_PHONE_NUMBER_ID manquant"}, status=400)
+    out = {"phone_number_id": pnid}
+    out["number"] = _wa_graph("GET", pnid + "?fields=display_phone_number,verified_name,"
+                              "name_status,code_verification_status,quality_rating,"
+                              "platform_type,status,account_mode")
+    to = _wa_to(body.get("to") or "")
+    if to:
+        text = (body.get("text") or "").strip() or "Salam ! C'est Salma (stock Barats). Test WhatsApp ✅"
+        out["to"] = to
+        out["text_send"] = _wa_graph("POST", pnid + "/messages", {
+            "messaging_product": "whatsapp", "to": to, "type": "text", "text": {"body": text}})
+        if out["text_send"][0] != 200:
+            out["template_send"] = _wa_graph("POST", pnid + "/messages", {
+                "messaging_product": "whatsapp", "to": to, "type": "template",
+                "template": {"name": "hello_world", "language": {"code": "en_US"}}})
+    return JsonResponse(out)
