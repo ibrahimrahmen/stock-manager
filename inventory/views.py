@@ -5398,15 +5398,20 @@ def _build_catalog_for_conv(conv, limit=60):
         return ""
 
 
-def _offers_data_for_conv(conv, limit=60):
-    """Return structured offer data [{'name','price','desc'}] for matching."""
+def _offers_data_for_conv(conv, limit=400):
+    """Return structured offer data [{'name','price','desc'}] for matching.
+
+    The chat's OWN page offers first, then every other active offer. It used
+    to take the first 60 active offers of all pages in NO order — with 200+
+    offers, a product could simply be missing from the list, so the photo
+    matcher could never find it (ichra_fchacha 2026-12-09)."""
     out = []
     try:
         from .models import Offer, SalesPage
         sp_id = MESSENGER_PAGE_TO_SALESPAGE.get(
             str(getattr(conv, "page_id", "") or ""), MESSENGER_DEFAULT_SALESPAGE)
         page = SalesPage.objects.filter(pk=sp_id).first()
-        for o in Offer.objects.filter(is_active=True).distinct()[:limit]:
+        for o in _offers_page_first(page, limit):
             try:
                 price = o.price_for_page(page) if page else o.bundle_price
             except Exception:
@@ -5865,7 +5870,21 @@ def _capture_images_for_conv(conv):
     return local, urls
 
 
-def _capture_page_offers_data(sales_page, limit=120):
+def _offers_page_first(sales_page, limit=400):
+    """Every ACTIVE offer, this page's own offers FIRST, then the rest (newest
+    first). The whole catalogue stays matchable (products are filed under
+    several storefronts), but nothing is dropped at random by a slice."""
+    from .models import Offer
+    qs = Offer.objects.filter(is_active=True).distinct()
+    if sales_page is None:
+        return list(qs.order_by("-id")[:limit])
+    mine = list(qs.filter(sales_pages=sales_page).order_by("-id"))
+    seen = {o.id for o in mine}
+    rest = [o for o in qs.order_by("-id") if o.id not in seen]
+    return (mine + rest)[:limit]
+
+
+def _capture_page_offers_data(sales_page, limit=400):
     """Page-scoped version of _offers_data_for_conv: offers on THIS sales page
     PLUS "test" offers not yet assigned to any page, same tops-first shaping.
     Keyword-shortlisted + visually verified downstream, so a wide slice is safe."""
@@ -5880,8 +5899,11 @@ def _capture_page_offers_data(sales_page, limit=120):
         # verification against the real photo reject anything that doesn't actually
         # look the same, so a wide pool is safe. `sales_page` is still used only to
         # price each offer for this page (falls back to bundle_price).
-        qs = Offer.objects.filter(is_active=True)
-        for o in qs.distinct()[:limit]:
+        # ORDER MATTERS: the old unordered [:120] silently dropped part of the
+        # catalogue once there were more active offers than that (ichra_fchacha
+        # 2026-12-09: the Ensemble 3pcs NK never reached the candidates). THIS
+        # page's offers first, then every other active offer, newest first.
+        for o in _offers_page_first(sales_page, limit):
             try:
                 price = o.price_for_page(sales_page) if sales_page else o.bundle_price
             except Exception:
