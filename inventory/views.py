@@ -13785,7 +13785,11 @@ def _ai_fallback_brain(conv, page=None, model=None, free=False):
                 "produit, réponds UNIQUEMENT avec ces données : cite les couleurs "
                 "disponibles ; une couleur ou une taille absente de la liste n'est PAS "
                 "disponible maintenant (dis-le gentiment et propose ce qui existe). "
-                "Ne parle pas d'un autre produit comme si c'était celui-ci.\n\n"
+                "Ne parle pas d'un autre produit comme si c'était celui-ci. "
+                "PRIX JAMAIS DONNÉ : si NOUS n'avons encore écrit AUCUN prix dans "
+                "la conversation (le client a pu demander « prix » sans l'obtenir), "
+                "ajoute le prix de ce produit (et la livraison 7 DT) à ta réponse, "
+                "en plus de ce qu'il demande.\n\n"
                 % _offer_facts_line(_co, _pgb))
         except Exception:
             _prod = ""
