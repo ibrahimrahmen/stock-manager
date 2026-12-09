@@ -3199,9 +3199,17 @@ def _delayed_price_autoreply(conv_id, page_id, sender_id, platform=""):
                 # picker as a manual override either way.
                 if (_tr.get("price_options") and len(_tr["price_options"]) > 1
                         and (_vscore or 0) < VISION_ESCALATE_SCORE):
+                    _brain_outcome(conv_id, "prix : produits qui se ressemblent, "
+                                   "photo à %s%% (< 90) — au mur pour choisir le prix"
+                                   % (_vscore if _vscore is not None else "?"))
                     return
                 _is_price_ans = (_by in ("ad", "ad_text", "fingerprint", "text")
                                  or _vision_ok)
+                if _by == "vision" and not _vision_ok:
+                    _brain_outcome(conv_id, "prix : photo reconnue « %s » mais "
+                                   "seulement à %s%% (< 90) — pas envoyé"
+                                   % ((_tr.get("identified_product") or "?")[:60],
+                                      _vscore if _vscore is not None else "?"))
                 if _is_price_ans and _ans:
                     # AVAILABILITY lead-in (owner's rule 2026-12-03): if the
                     # customer ASKED « dispo ? / mawjoud ? / famma ? » and we have a
@@ -3250,7 +3258,13 @@ def _delayed_price_autoreply(conv_id, page_id, sender_id, platform=""):
                                    "mid": "", "faq": _ans})
                         _c.messages = mm
                         _c.save(update_fields=["messages", "updated_at"])
+                        _brain_outcome(conv_id, "prix envoyé (%s%s) : %s" % (
+                            _by, (" %s%%" % _vscore) if _vscore is not None else "",
+                            _ans[:120]))
                     return
+                if _by == "need_human" and _attempt == len(_waits) - 1:
+                    _brain_outcome(conv_id, "prix : produit pas identifié avec "
+                                   "certitude — au mur")
                 if _by == "ask_photo" and _ans and _attempt == len(_waits) - 1:
                     # Don't nag "envoie une photo" when the customer ALREADY sent
                     # one as a STICKER (a product sticker luna just couldn't
@@ -3674,10 +3688,19 @@ def _reply_watchdog(max_convs=15):
             if not _cc.add(_key, 1, 6 * 3600):
                 continue  # already relaunched once for this message
             _plat = "instagram" if c.platform == "instagram" else "messenger"
-            _delayed_brain_autoreply(c.pk, c.page_id, c.sender_id, _plat,
-                                     free=True, delay=0)
-            _brain_outcome(c.pk, "🐕 relancé par le chien de garde (message "
-                           "sans réponse depuis %d min)" % int((now - mts) // 60))
+            # A forgotten PHOTO (often after a redeploy killed the photo
+            # analysis — Ahmed Jouini 2026-12-10) needs the PRICE worker, which
+            # can read images; luna libre can't and would only park it.
+            _ph, _vd = _burst_new_media(c)
+            if _ph and not _vd:
+                _delayed_price_autoreply(c.pk, c.page_id, c.sender_id, _plat)
+                _what = "analyse photo relancée"
+            else:
+                _delayed_brain_autoreply(c.pk, c.page_id, c.sender_id, _plat,
+                                         free=True, delay=0)
+                _what = "luna relancée"
+            _brain_outcome(c.pk, "🐕 chien de garde : %s (message sans réponse "
+                           "depuis %d min)" % (_what, int((now - mts) // 60)))
             n += 1
         except Exception:
             continue
