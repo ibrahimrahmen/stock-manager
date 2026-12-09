@@ -2598,6 +2598,38 @@ def _order_reassure_tn(lang="tn"):
             "ykalmek 9rib bech nconfirmiw. 3aychek 🙏")
 
 
+def _conv_unidentified_photo(conv):
+    """True when the CUSTOMER sent his own photo (not the ad's creative / a
+    shared post) that luna never identified — then the product he wants may NOT
+    be the ad's (Est Est 2026-12-09: TNF ad, then a photo of a 69 DT article
+    the team priced by hand; we kept calling it « Bombers Double Face TNF »)."""
+    if (getattr(conv, "identified_offer", "") or "").strip():
+        return False
+    for m in (getattr(conv, "messages", None) or []):
+        if m.get("from") != "user" or m.get("kind"):
+            continue
+        if [u for u in (m.get("images") or []) if u and u != "local"]:
+            return True
+    return False
+
+
+def _team_price_in_chat(conv):
+    """The last price a HUMAN of the team wrote in the chat (« 69dt +7dt
+    livraison » -> '69'), or ''. Our own bot lines (flagged) are ignored."""
+    import re as _re
+    for m in reversed(getattr(conv, "messages", None) or []):
+        if m.get("from") != "page" or _thread_msg_flag(m) in ("system", "faq",
+                                                                "auto", "bot",
+                                                                "carousel"):
+            continue
+        if m.get("faq") or m.get("greeting") or m.get("autoreply") or m.get("bot"):
+            continue
+        _m = _re.search(r"(\d{2,4})\s*(?:dt|dinar|د|tnd)", (m.get("text") or "").lower())
+        if _m:
+            return _m.group(1)
+    return ""
+
+
 def _order_summary_label(conv):
     """Short « product, taille X » for what this chat ordered: the team's chosen
     articles first, else luna's photo identification, else the extraction."""
@@ -2612,6 +2644,14 @@ def _order_summary_label(conv):
     it = next((i for i in (ex.get("items") or []) if isinstance(i, dict)), {})
     prod = ((getattr(conv, "identified_offer", "") or "").strip()
             or (it.get("product") or "").strip())
+    # He showed ANOTHER article in a photo we never identified: the extracted
+    # product is probably just the ad's — never name it (size only).
+    if not (getattr(conv, "identified_offer", "") or "").strip():
+        try:
+            if _conv_unidentified_photo(conv):
+                prod = ""
+        except Exception:
+            pass
     size = (it.get("size") or "").strip()
     bits = [b for b in (prod, ("taille " + size) if size else "") if b]
     return ", ".join(bits)
@@ -13494,6 +13534,13 @@ def _ai_fallback_brain(conv, page=None, model=None, free=False):
         "livraison et vous l'envoie. » ; tunisien : « Ma nwaslouch lel kharej, "
         "ken fi Tounes barka 🤍 ama tnajem t3addi el commande 3al adresse wa7ed "
         "men 3ayltek wala sa7bek fi Tounes, ykhalles ki touslou w yeb3athhalek. » "
+        "PRIX DONNÉ PAR L'ÉQUIPE / MARCHANDAGE : si NOUS (un humain de "
+        "l'équipe) avons déjà écrit un prix dans la conversation, c'est CE prix "
+        "qui compte — ne le contredis JAMAIS (jamais « le prix correct est… ») : "
+        "le client a pu montrer un AUTRE article en photo. Si le client propose "
+        "un autre prix, négocie, ou cite un montant différent (« 65 dinars ? », "
+        "« ab9a chwaya »), ne réponds PAS toi-même : needs_human=true avec un "
+        "résumé (« propose 65 DT, l'équipe avait dit 69 DT »). "
         "RÈGLE ABSOLUE : n'invente JAMAIS un prix, une date de livraison précise, "
         "ni une promotion — aucun chiffre de ta part. DÉLAI DE LIVRAISON : si le "
         "contexte te donne une ligne « DÉLAI LIVRAISON », tu PEUX répondre à "
@@ -33790,6 +33837,24 @@ def _try_extract_and_create_pending(conv, skip_gemini=False, pre_data=None):
             if order.customer and conv.sender_id and not order.customer.customer_psid:
                 order.customer.customer_psid = conv.sender_id
                 order.customer.save(update_fields=["customer_psid"])
+            # He showed ANOTHER article in a photo we never identified -> warn
+            # the team the product may NOT be the ad's (Est Est 2026-12-09:
+            # TNF ad, photo of a 69 DT article priced by the team by hand).
+            try:
+                if _conv_unidentified_photo(conv):
+                    _tp = _team_price_in_chat(conv)
+                    _write_luna_note_on_order(
+                        order,
+                        "⚠️ Produit à vérifier : le client a envoyé la PHOTO d'un "
+                        "article (pas forcément celui de la pub « %s »)%s. "
+                        "Vérifiez la photo dans la conversation avant de confirmer."
+                        % ((conv.source_campaign_name or conv.source_campaign
+                            or "?")[:60],
+                           (" — prix annoncé par l'équipe : %s DT" % _tp)
+                           if _tp else ""),
+                        by="🤖 luna · produit")
+            except Exception:
+                pass
             # A SECOND number in the chat (« 29324220 / 99299964 ») -> phone2,
             # sent to Navex as tel2 so the livreur can reach him on either.
             try:
