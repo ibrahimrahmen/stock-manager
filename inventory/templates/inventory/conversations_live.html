@@ -35,6 +35,8 @@
   .dot{width:8px;height:8px;border-radius:50%;background:var(--red);flex:0 0 8px;}
   .badge{font-size:10px;padding:1px 7px;border-radius:999px;font-weight:600;}
   .b-ms{background:var(--bluebg);color:var(--blue);} .b-ig{background:var(--purplebg);color:var(--purple);}
+  .b-br{background:var(--bg2,rgba(127,127,127,.15));color:var(--muted,#888);border:0.5px solid var(--border);}
+  .b-arrow{background:rgba(245,166,35,.15);color:#c47f12;}
   .ib{font-size:10px;padding:1px 7px;border-radius:999px;font-weight:600;}
   .i-price{background:var(--greenbg);color:var(--green);}
   .i-availability{background:var(--bluebg);color:var(--blue);}
@@ -134,6 +136,11 @@
     <span class="count" id="count">…</span>
     <span class="score" id="score" title="Note du décideur (✅ corrects / total)">🧭 —</span>
     <div class="bar">
+      <select id="brand" class="toggle" title="Page" style="font-size:12px;padding:3px 6px;border-radius:8px;">
+        <option value="">Toutes les pages</option>
+        <option value="barats">Barats</option>
+        <option value="arrow">Arrow SportsWear</option>
+      </select>
       <label class="toggle"><input type="checkbox" id="showall"> Tout afficher</label>
       <label class="toggle" title="Toutes les conversations sans réponse, même anciennes (30 jours)"><input type="checkbox" id="waiting"> À répondre (tout)</label>
       <label class="toggle"><input type="checkbox" id="auto" checked> live</label>
@@ -477,9 +484,11 @@ function card(r){
   const pb=r.platform==='instagram'?'<span class="badge b-ig">IG</span>':'<span class="badge b-ms">Msg</span>';
   const ib=r.intent_label?('<span class="ib i-'+esc(r.intent)+'">'+esc(r.intent_label)+'</span>'):'';
   const d=r.waiting?'<span class="dot"></span>':'';
+  const bb=r.brand?('<span class="badge '+(r.brand==='Barats'?'b-br':'b-arrow')+'">'
+      +(r.brand==='Barats'?'Barats':'Arrow')+'</span>'):'';
   const _exp=(analyzed[r.id]||aiAnswers[r.id])?' exp':'';
   return '<div class="cv'+(r.waiting?' wait':'')+_exp+'" data-id="'+r.id+'">'
-    +'<div class="cvh">'+d+'<span class="nm">'+esc(r.name)+'</span>'+pb+ib+'<span class="mins">'+ago(r.mins_ago)+'</span></div>'
+    +'<div class="cvh">'+d+'<span class="nm">'+esc(r.name)+'</span>'+bb+pb+ib+'<span class="mins">'+ago(r.mins_ago)+'</span></div>'
     +(r.ad?('<div class="ad">📣 '+esc(r.ad)+'</div>'):'')
     +'<div class="cvm" data-id="'+r.id+'">'+bubbles(r.msgs)+'</div>'
     +'<div class="cvf">'+footer(r)+'</div>'+fbBar(r)+'</div>';
@@ -488,7 +497,9 @@ function card(r){
 async function load(){
   try{
     const _wait=document.getElementById('waiting').checked;
-    const _all = _wait ? '?waiting=1' : (document.getElementById('showall').checked?'?all=1':'');
+    let _all = _wait ? '?waiting=1' : (document.getElementById('showall').checked?'?all=1':'');
+    const _br=(document.getElementById('brand')||{}).value||'';
+    if(_br){ _all += (_all?'&':'?')+'brand='+encodeURIComponent(_br); }
     const r=await fetch('/api/conversations-live/'+_all,{credentials:'include'});
     const j=await r.json(); if(j.status!=='ok') return;
     document.getElementById('count').textContent=j.count+(_wait?' à répondre (tout)':(document.getElementById('showall').checked?' au total':' en attente'));
@@ -554,6 +565,7 @@ let timer=null;
 function schedule(){ if(timer)clearInterval(timer); if(document.getElementById('auto').checked){ timer=setInterval(load,10000);} }
 document.getElementById('auto').onchange=schedule;
 document.getElementById('showall').onchange=load;
+document.getElementById('brand').onchange=load;
 // Waiting view (30-day scan) is heavy — it's on-demand, not the 10s live loop.
 // Turning it on stops auto-refresh and loads once; turning it off resumes live.
 document.getElementById('waiting').onchange=function(){

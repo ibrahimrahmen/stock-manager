@@ -81,7 +81,10 @@ MESSENGER_DEFAULT_SALESPAGE = 3   # Barats (fallback for unmapped pages)
 # price from the ad on a price question; otherwise stay silent — no AI guess, no
 # welcome). Rolled out to Barats (SalesPage 3) FIRST. To enable on ALL pages,
 # set PRICE_ONLY_SALESPAGES = None (or add the other SalesPage ids).
-PRICE_ONLY_SALESPAGES = {3}   # {3} = Barats only; None = all pages
+# Pages where luna's automatic agents answer customers + that appear on the
+# /conversations wall. {3} = Barats; 2 = Arrow SportsWear added 2026-12-10
+# (owner: same rules as Barats, luna answers automatically). None = all pages.
+PRICE_ONLY_SALESPAGES = {3, 2}
 
 
 def _price_only_enabled(sp_id):
@@ -3270,11 +3273,12 @@ def _delayed_price_autoreply(conv_id, page_id, sender_id, platform=""):
     threading.Thread(target=_worker, daemon=True).start()
 
 
-def _greeting_line(lang):
+def _greeting_line(lang, brand="Barats"):
     """A warm hello that invites the customer to say what he wants — for a bare
     « Slm / Bonjour » with no product known."""
     if lang == "fr":
-        return "Bonjour 🤍 bienvenue chez Barats, comment pouvons-nous vous aider ?"
+        return ("Bonjour 🤍 bienvenue chez %s, comment pouvons-nous vous aider ?"
+                % (brand or "Barats"))
     if lang == "ar":
         return "سلام 🤍 مرحبا بيك، كيفاش نجمو نعاونوك ؟"
     return "Salem 🤍 marhbé bik, kifech najmou n3awnouk ?"
@@ -3335,7 +3339,7 @@ def _delayed_greeting_autoreply(conv_id, page_id, sender_id, platform=""):
                 if not _ans:
                     if _attempt < len(_waits) - 1:
                         continue  # the ad may still be attributing — wait
-                    _ans = _greeting_line(_lang)
+                    _ans = _greeting_line(_lang, _brand_for_conv(_c))
                 else:
                     try:
                         _ans = _warm_reply(_c, _ans)
@@ -12370,19 +12374,42 @@ def api_price_agent_test(request):
         return JsonResponse({"status": "error", "message": str(e)[:200]}, status=500)
 
 
-def _barats_page_ids():
-    """FB/IG page ids that belong to Barats (SalesPage 3)."""
+def _barats_page_ids(sales_pages=None):
+    """FB/IG page ids of the pages luna handles + shows on the wall — every
+    sales page in PRICE_ONLY_SALESPAGES (Barats 3 + Arrow SportsWear 2 since
+    2026-12-10). `sales_pages` narrows it (the wall's Barats / Arrow filter)."""
     ids = []
+    _want = set(sales_pages) if sales_pages else (
+        set(PRICE_ONLY_SALESPAGES) if PRICE_ONLY_SALESPAGES is not None else None)
     try:
         for pid, sp in MESSENGER_PAGE_TO_SALESPAGE.items():
             try:
-                if int(sp) == 3:
+                if _want is None or int(sp) in _want:
                     ids.append(str(pid))
             except Exception:
                 continue
     except Exception:
         pass
     return ids
+
+
+def _conv_sales_page(conv):
+    """The SalesPage a chat belongs to (Barats, Arrow SportsWear…)."""
+    from .models import SalesPage
+    sp_id = MESSENGER_PAGE_TO_SALESPAGE.get(
+        str(getattr(conv, "page_id", "") or ""), MESSENGER_DEFAULT_SALESPAGE)
+    return SalesPage.objects.filter(pk=sp_id).first()
+
+
+def _brand_for_conv(conv):
+    """The shop name luna speaks for in THIS chat: « Barats » or « Arrow
+    SportsWear » (same rules, different name — owner 2026-12-10)."""
+    try:
+        sp_id = int(MESSENGER_PAGE_TO_SALESPAGE.get(
+            str(getattr(conv, "page_id", "") or ""), MESSENGER_DEFAULT_SALESPAGE))
+    except Exception:
+        sp_id = 3
+    return {2: "Arrow SportsWear"}.get(sp_id, "Barats")
 
 
 def _thread_msg_flag(m):
@@ -13148,6 +13175,12 @@ def _classify_intent_ai(conv):
         system += _decider_lessons_text()
     except Exception:
         pass
+    try:
+        _bd = _brand_for_conv(conv)
+        if _bd != "Barats":
+            system = system.replace("Barats", _bd)  # Arrow SportsWear chats
+    except Exception:
+        pass
     _prompt = "\n".join(lines[-10:])
     # Returning customer: his orders from ANY chat, so « win wselt ? » / « badelli
     # el taille » / « n7eb zeda kabout » are read against what he already ordered.
@@ -13401,7 +13434,7 @@ def _decider_dispatch(conv, page=None):
                     return (_r, "greeting")
             except Exception:
                 pass
-            return (_greeting_line(_lang), "greeting")
+            return (_greeting_line(_lang, _brand_for_conv(conv)), "greeting")
         if not any(mm.get("greeting") for mm in (conv.messages or [])):
             _g = (MESSENGER_GREETING_FR if _lang == "fr"
                   else MESSENGER_GREETING_ARABIC if _lang == "ar"
@@ -13669,6 +13702,13 @@ def _ai_fallback_brain(conv, page=None, model=None, free=False):
         # « luna libre » (owner 2026-12-04): an uncategorised message — answer
         # freely, but hand it to the team when not sure / didn't understand.
         system += _BRAIN_FREE_RULES
+    # Arrow SportsWear chats: same rules, luna speaks for Arrow (2026-12-10).
+    try:
+        _bd = _brand_for_conv(conv)
+        if _bd != "Barats":
+            system = system.replace("Barats", _bd)
+    except Exception:
+        pass
     # Give luna the LIVE delivery delay (computed from the clock + the Navex
     # Sunday-skip schedule) as an AUTHORIZED phrase, so it can answer a « wa9tech
     # tousel ? » itself with the RIGHT days instead of dodging — without ever
@@ -13802,7 +13842,7 @@ def api_ai_fallback_on_conv(request, pk):
     conv = MessengerConversation.objects.filter(pk=pk).first()
     if not conv:
         return JsonResponse({"status": "error", "message": "introuvable"}, status=404)
-    page = SalesPage.objects.filter(pk=3).first()
+    page = _conv_sales_page(conv) or SalesPage.objects.filter(pk=3).first()
     # On-demand test defaults to a STRONGER model so the operator judges the best
     # quality; ?model=haiku uses the cheap one (what live auto would use).
     _m = (request.GET.get("model") or "").strip().lower()
@@ -14678,7 +14718,12 @@ def api_conversations_live(request):
     from django.utils import timezone as _tz
     from datetime import timedelta as _td
     page = SalesPage.objects.filter(pk=3).first()
-    pids = _barats_page_ids()
+    # Barats + Arrow SportsWear on ONE wall (owner 2026-12-10), with a filter:
+    # ?brand=barats | arrow (empty = both).
+    _brand_q = str(request.GET.get("brand") or "").strip().lower()
+    _brand_sp = {"barats": [3], "arrow": [2]}.get(_brand_q)
+    pids = _barats_page_ids(sales_pages=_brand_sp)
+    _sp_cache = {}
     hours = 6
     try:
         hours = max(1, min(48, int(request.GET.get("hours") or 6)))
@@ -14950,7 +14995,11 @@ def api_conversations_live(request):
             # when the price is actually known.
             _refc = str(getattr(c, "source_ad_ref", "") or "")
             _reel_fetch = _refc.startswith("share:")
-            tr = _price_agent_trace(c, page, allow_vision=False,
+            # price with THIS chat's page (Arrow chats -> Arrow prices)
+            _pk_c = str(c.page_id or "")
+            if _pk_c not in _sp_cache:
+                _sp_cache[_pk_c] = _conv_sales_page(c) or page
+            tr = _price_agent_trace(c, _sp_cache[_pk_c], allow_vision=False,
                                     allow_photo_tiers=False,
                                     allow_ad_fetch=_reel_fetch,
                                     force_price=(intk in ("price", "availability")))
@@ -14959,6 +15008,7 @@ def api_conversations_live(request):
         rows.append({
             "id": c.id,
             "name": (c.sender_name or c.sender_id or "?")[:40],
+            "brand": _brand_for_conv(c),
             "platform": c.platform or "messenger",
             "ad": (c.source_campaign_name or "")[:50],
             "last_text": (((last or {}).get("text") or "").strip()
@@ -15036,7 +15086,7 @@ def api_price_agent_on_conv(request, pk):
     conv = MessengerConversation.objects.filter(pk=pk).first()
     if not conv:
         return JsonResponse({"status": "error", "message": "Conversation introuvable."}, status=404)
-    page = SalesPage.objects.filter(pk=3).first()
+    page = _conv_sales_page(conv) or SalesPage.objects.filter(pk=3).first()
     try:
         # Trust the decider: if it classified price/availability, resolve even if
         # the keyword router would miss a misspelt price word ("ba9dch balhi").
