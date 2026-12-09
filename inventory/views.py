@@ -1781,6 +1781,7 @@ def _fetch_ig_story_origin(page_id, sender_id):
     _asset = ""
     _link = ""
     _att_img = ""
+    _story_img = ""
     try:
         with _ureq.urlopen(url, timeout=12) as resp:
             data = _json.loads(resp.read().decode())
@@ -1790,6 +1791,9 @@ def _fetch_ig_story_origin(page_id, sender_id):
                 rt = st.get("reply_to") or {}
                 if rt.get("id") and not _asset:
                     _asset = str(rt["id"])
+                    # the story IMAGE itself (CDN link) — used when the media
+                    # lookup below returns nothing (stories have no caption)
+                    _story_img = str(rt.get("link") or "")
                 sh = (m.get("shares") or {}).get("data") or []
                 if sh and not _link:
                     _link = str(sh[0].get("link") or "")
@@ -1818,6 +1822,8 @@ def _fetch_ig_story_origin(page_id, sender_id):
             out["media_url"] = md.get("media_url") or ""
         except Exception:
             pass
+        if not out["media_url"] and _story_img:
+            out["media_url"] = _story_img
         return out
     if _link:
         return {"kind": "share", "asset_id": "", "link": _link,
@@ -5444,6 +5450,8 @@ def _vision_model_strong():
     defaults to gpt-6.1-terra, configurable via OPENAI_VISION_STRONG_MODEL; on
     Claude it defaults to Sonnet (ANTHROPIC_VISION_STRONG_MODEL). Escalation is
     skipped automatically when this equals the base vision model."""
+    if _vision_test_override():
+        return _vision_test_override()  # test: same model -> no escalation
     if _agent_on():
         return (_cfg("OPENAI_VISION_STRONG_MODEL", "")
                 or "gpt-6.1-terra").strip()
@@ -9496,6 +9504,18 @@ def _transcribe_voice_note(audio_url, timeout=20):
         return ""
 
 
+import threading as _threading_vt
+# TEST-ONLY photo-model override, set for ONE request of /api/price-agent-test/
+# (?vision_model=gpt-4o-mini) so the owner can compare models on a real photo
+# WITHOUT changing the live configuration. Thread-local: never leaks to the
+# customer-facing workers.
+_VISION_TEST_OVERRIDE = _threading_vt.local()
+
+
+def _vision_test_override():
+    return (getattr(_VISION_TEST_OVERRIDE, "model", "") or "").strip()
+
+
 def _vision_model():
     """Model for the photo-identification steps (describe + pick + classify).
     When the agent runs on OpenAI (_agent_on) this returns a GPT vision model so
@@ -9503,6 +9523,8 @@ def _vision_model():
     OpenAI API automatically. Otherwise it stays on Claude (Haiku by default,
     or a stronger model via ANTHROPIC_VISION_MODEL for hard look-alike photos).
     Cost rises only on the few photo calls, not on every message."""
+    if _vision_test_override():
+        return _vision_test_override()
     if _agent_on():
         return _openai_vision_model()
     return (_cfg("ANTHROPIC_VISION_MODEL", "")
@@ -12281,7 +12303,19 @@ def api_price_agent_test(request):
         conv.source_campaign = ad_name
         conv.identified_offer = ""
         conv.identified_sig = ""
-        trace = _price_agent_trace(conv, page)
+        # Optional TEST-ONLY photo model (« vision_model »: "gpt-4o-mini" …) for
+        # this one request — the live configuration is not touched.
+        _vm = (data.get("vision_model") or "").strip()
+        if _vm and not _is_openai_model(_vm) and not _vm.startswith("claude"):
+            return JsonResponse({"status": "error",
+                                 "message": "Modèle inconnu : %s" % _vm[:40]},
+                                status=400)
+        _VISION_TEST_OVERRIDE.model = _vm
+        try:
+            trace = _price_agent_trace(conv, page)
+        finally:
+            _VISION_TEST_OVERRIDE.model = ""
+        trace["vision_model_tested"] = _vm or "(config en place)"
         try:
             _drep, _dagent = _decider_dispatch(conv, page)
         except Exception:
@@ -30494,6 +30528,20 @@ def api_messenger_webhook(request):
                         # never see it (Mohamed Ayedi 2026-12-06). Keep a trace.
                         _shared_raw.append(att)
                         _unknown_att.append(str(_atype or "inconnu"))
+                # REPLY TO ONE OF OUR STORIES (« Prix » on a story): Meta gives
+                # the story's IMAGE in message.reply_to.story.url, but we never
+                # read it — a story has no caption, so we asked « send a photo »
+                # (ichra_fchacha 2026-12-09, story of the Ensemble 3pcs NK).
+                # Attach the story image to his message so the photo tiers
+                # (fingerprint / Vision) identify the product and quote it.
+                _story_reply_id = ""
+                try:
+                    _rts = ((msg.get("reply_to") or {}).get("story") or {})
+                    if _rts.get("url") and not images and not is_echo:
+                        images.append(_rts["url"])
+                        _story_reply_id = str(_rts.get("id") or "story")
+                except Exception:
+                    pass
                 # A like/sticker with nothing else: record it as a 👍 so it reads
                 # as an acknowledgement (warm « marhbé »), never as a photo or an
                 # empty message the AI then over-interprets.
@@ -30534,6 +30582,8 @@ def api_messenger_webhook(request):
                 # items, some FB post shares): NEVER drop it silently. A visible
                 # marker lands on the wall and luna asks for a screenshot,
                 # acknowledging that he DID send something.
+                if _story_reply_id:
+                    _media_extra["story_reply"] = _story_reply_id
                 # A shared REEL is a product inquiry even with no text/photo: give
                 # it a visible line and mark it like the other reel shares, so the
                 # decider/price agent treat it as « which product is this? ».
