@@ -6997,6 +6997,22 @@ _ACK_WORDS = {
 }
 
 
+def _is_inchallah(text):
+    """« ان شاء الله / إن شاء الله / انشالله / inchallah / nchallah / inchlh »,
+    optionally with ok / ay / باهي — a closing, not a question (Fakher Salhi
+    2026-12-10: « ان شاء الله » after his order got nothing at all)."""
+    import re as _re
+    t = " ".join((text or "").lower().split())
+    t = _re.sub(r"[!.؟?…🤍❤️🙏👍]+", " ", t).strip()
+    t = _re.sub(r"^(ok|okey|oki|ay|ey|ayy|eyy|oui|behi|ايه|اي|باهي|اوكي|تمام)\s+",
+                "", t)
+    return bool(_re.fullmatch(
+        r"(in|n|en|i)?\s?(cha|sha|ch|sh)a?\s?'?\s?(allah|alla|lah|lh|lha|alah)"
+        r"|(ان|إن|أن)?\s?(شاء|شا)\s?(الله|الاه|اللة)|انشالله|نشالله|انشاالله|إنشاء الله"
+        r"|ان شاالله|inchlh|inchlha|nchlh",
+        t))
+
+
 def _is_bare_ack(text):
     """True for a throwaway acknowledgement — emoji/symbol only, or just a short
     'ok' / 'sahit' / 'باهي' / 'd'accord' (≤2 ack words, nothing else). The
@@ -7007,6 +7023,8 @@ def _is_bare_ack(text):
     if not t:
         return False
     if _is_trivial_ack(t):  # emoji / symbols only
+        return True
+    if _is_inchallah(t):     # « ان شاء الله », « ok inchallah »
         return True
     import re as _r
     core = _r.sub(r"[^\w]+", " ", t, flags=_r.UNICODE).strip().lower()
@@ -8465,6 +8483,13 @@ def _warm_closing_text(text):
     try:
         if _is_bare_thanks(text):
             return _faq_answer(text, None) or "3aychek, raby ykhalik 🤍"
+    except Exception:
+        pass
+    try:
+        if _is_inchallah(text):  # answer in his own script
+            import re as _ri
+            return ("إن شاء الله 🤍" if _ri.search(r"[؀-ۿ]", text or "")
+                    else "Inchallah 🤍")
     except Exception:
         pass
     return "Marhbé 🤍"
