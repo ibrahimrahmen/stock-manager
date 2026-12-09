@@ -3517,6 +3517,9 @@ def _delayed_brain_autoreply(conv_id, page_id, sender_id, platform="", free=Fals
                 except Exception:
                     _ans = ""
             if not _ans:
+                _brain_outcome(conv_id, "silence : luna n'a rien proposé et aucune "
+                               "réponse FAQ ne correspond (%s)"
+                               % ((_br or {}).get("error") or "réponse vide"))
                 return
             # SAFETY NET: the brain must NEVER collect order details (that's the
             # order agent's job, which asks only for what's missing / stays silent
@@ -3594,6 +3597,21 @@ def _brain_outcome(conv_id, text):
         _cc.set("brain_out_ts:%s" % conv_id, _tm.time(), 7 * 86400)
     except Exception:
         pass
+
+
+def _log_decision(conv_id, text, intent, has_phone=False):
+    """Keep the decider's choice for each of the last 15 customer messages of a
+    chat (owner 2026-12-10: « 3 pièce heya ? » got no reply and we couldn't see
+    which category it had been sent to). Shown on /api/debug-conv/ as
+    `decider_log`. Cache only, 7 days."""
+    from django.core.cache import cache as _cc
+    from django.utils import timezone as _tz
+    _k = "dint_log:%s" % conv_id
+    log = list(_cc.get(_k) or [])
+    log.append({"at": _tz.localtime(_tz.now()).strftime("%d/%m %H:%M:%S"),
+                "text": (text or "")[:80], "intent": intent,
+                "phone_given": bool(has_phone)})
+    _cc.set(_k, log[-15:], 7 * 86400)
 
 
 def _reply_watchdog(max_convs=15):
@@ -15476,6 +15494,7 @@ def api_debug_conv(request):
         from django.core.cache import cache as _ccd
         data["luna_last_outcome"] = (_ccd.get("brain_out:%s" % c.pk)
                                      or "(aucun passage enregistré)")
+        data["decider_log"] = _ccd.get("dint_log:%s" % c.pk) or []
     except Exception:
         pass
     # The customer memory luna's decider + brain receive (his orders, any chat).
@@ -30949,6 +30968,10 @@ def api_messenger_webhook(request):
                     if (not _external_agent and not is_echo and not _reply_dup
                             and ((text or "").strip() or images)):
                         _dint = _classify_intent(conv)[0]
+                        try:
+                            _log_decision(conv.pk, text, _dint, has_phone_now)
+                        except Exception:
+                            pass
                         # « Mfhmtich / ma fhemtch / ما فهمتش » = he didn't get our
                         # last message: luna libre re-explains it more simply
                         # (never a ❤️, never the same canned line again).
