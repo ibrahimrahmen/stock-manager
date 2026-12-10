@@ -5265,6 +5265,112 @@ def _team_msg_awaits_answer(text):
     return "?" in t or "؟" in t or any(k in t for k in _TEAM_CHOICE_WORDS)
 
 
+# --- PRODUCT KNOWLEDGE luna learns from the team (owner 2026-12-10) -----------
+# « Ensemble 3pcs NK : les sneakers sur la photo sont-elles incluses ? » — luna
+# didn't know; the team answered. luna now extracts such reusable product facts
+# from every TEAM answer and reads them next time for that product.
+
+_FACT_SYSTEM = (
+    "Tu aides une boutique de vêtements tunisienne à garder la MÉMOIRE de ses "
+    "produits. On te donne le produit, la question récente du client et la "
+    "RÉPONSE DE L'ÉQUIPE. Extrais UNIQUEMENT les faits RÉUTILISABLES sur le "
+    "PRODUIT lui-même, vrais pour n'importe quel client : ce que contient "
+    "l'ensemble / ce qui est inclus ou pas (ex. sneakers de la photo), matière / "
+    "tissu, épaisseur, chaleur, coupe (taille petit/normal/grand), doublure, "
+    "imperméable, entretien, détails visibles, qualité.\n"
+    "N'extrais JAMAIS : un prix, une promo, un délai ou une date de livraison, "
+    "le stock / une taille dispo, une info propre à CE client (sa commande, son "
+    "adresse, son appel), une salutation. Si la réponse de l'équipe ne contient "
+    "aucun fait produit réutilisable -> {\"facts\": []}.\n"
+    "Pour chaque fait : topic = 2 à 4 mots en français (RÉUTILISE exactement un "
+    "sujet existant s'il s'agit du même sujet), question = la question type, "
+    "answer = la réponse courte en français, fidèle à ce qu'a dit l'équipe.\n"
+    "Réponds UNIQUEMENT en JSON : {\"facts\": [{\"topic\": \"...\", "
+    "\"question\": \"...\", \"answer\": \"...\"}]}")
+
+
+def _learn_from_team_reply(conv_id, team_text, by_user=""):
+    """Background: if this TEAM answer holds a reusable fact about the
+    customer's product, store / update it (ProductFact). Never raises."""
+    import threading
+
+    def _w():
+        try:
+            import json as _json
+            from django.db import close_old_connections
+            from .models import MessengerConversation as _MC, ProductFact
+            try:
+                c = _MC.objects.filter(pk=conv_id).first()
+                if c is None or len((team_text or "").strip()) < 4:
+                    return
+                offer = _conv_context_offer(c)
+                if offer is None:
+                    return
+                ordered = _clean_conversation_messages(c.messages or [])
+                # the customer's messages just before this team answer
+                tt = " ".join((team_text or "").split())
+                idx = len(ordered)
+                for i in range(len(ordered) - 1, -1, -1):
+                    if " ".join((ordered[i].get("text") or "").split()) == tt:
+                        idx = i
+                        break
+                before = [m for m in ordered[:idx]
+                          if m.get("from") == "user" and (m.get("text") or "").strip()][-4:]
+                if not before:
+                    return
+                existing = list(ProductFact.objects.filter(offer=offer, active=True)
+                                .values_list("topic", flat=True))
+                prompt = (
+                    "PRODUIT : %s\nSUJETS DÉJÀ CONNUS : %s\n\nQUESTION(S) DU CLIENT :\n%s"
+                    "\n\nRÉPONSE DE L'ÉQUIPE :\n%s\n\nJSON :" % (
+                        offer.name, ", ".join(existing) or "aucun",
+                        "\n".join("- " + (m.get("text") or "")[:300] for m in before),
+                        (team_text or "")[:500]))
+                raw = _agent_generate(prompt, max_tokens=600, temperature=0.0,
+                                      system=_FACT_SYSTEM, timeout=60)
+                _t = (raw or "").strip()
+                _i, _j = _t.find("{"), _t.rfind("}")
+                data = _json.loads(_t[_i:_j + 1]) if _i >= 0 and _j > _i else {}
+                for f in (data.get("facts") or [])[:3]:
+                    topic = " ".join(str(f.get("topic") or "").split())[:120]
+                    answer = " ".join(str(f.get("answer") or "").split())[:1000]
+                    if not topic or not answer:
+                        continue
+                    pf = ProductFact.objects.filter(offer=offer,
+                                                    topic__iexact=topic).first()
+                    if pf is None:
+                        pf = ProductFact(offer=offer, topic=topic)
+                    pf.question = str(f.get("question") or "")[:300]
+                    pf.answer = answer
+                    pf.source = ProductFact.TEAM
+                    pf.conversation_id = c.pk
+                    pf.team_text = (team_text or "")[:500]
+                    pf.by_user = (by_user or "")[:120]
+                    pf.active = True
+                    pf.save()
+            finally:
+                close_old_connections()
+        except Exception:
+            pass
+
+    threading.Thread(target=_w, daemon=True).start()
+
+
+def _product_facts_block(offer):
+    """The facts the team taught luna about this product, for her prompt."""
+    try:
+        from .models import ProductFact
+        facts = list(ProductFact.objects.filter(offer=offer, active=True)
+                     .order_by("topic")[:25])
+    except Exception:
+        return ""
+    if not facts:
+        return ""
+    return ("CE QUE L'ÉQUIPE A DÉJÀ RÉPONDU SUR CE PRODUIT (vrai, à utiliser tel "
+            "quel si le client pose la même question) :\n"
+            + "\n".join("- %s : %s" % (f.topic, f.answer) for f in facts) + "\n\n")
+
+
 def _team_calls_when(lang):
     """« lyoum » during the team's calling hours (9h–17h Tunis), else « ghodwa »."""
     import datetime as _dt
@@ -14465,6 +14571,11 @@ def _ai_fallback_brain(conv, page=None, model=None, free=False):
                 % _offer_facts_line(_co, _pgb))
         except Exception:
             _prod = ""
+        # What the TEAM already answered about this product (learned facts).
+        try:
+            _prod += _product_facts_block(_co)
+        except Exception:
+            pass
     # THE PUBLICATION he came from (ad / shared post / reel caption), in FULL:
     # when he asks a DETAIL our product data doesn't hold (what the set
     # includes, an accessory, the material, a bundle offer…), luna looks it up
@@ -14482,10 +14593,11 @@ def _ai_fallback_brain(conv, page=None, model=None, free=False):
         _pub += (
             "DÉTAILS DU PRODUIT : si le client demande un DÉTAIL (ce que contient "
             "l'ensemble, un accessoire inclus ou pas, la matière, une offre, un "
-            "prix avec un article en plus…), CHERCHE la réponse dans le texte de la "
-            "publication ci-dessus et dans la description du produit, et réponds "
-            "avec ce qui y est écrit. Si ce détail n'y est PAS écrit clairement, "
-            "n'invente rien : needs_human=true (l'équipe répondra).\n\n")
+            "prix avec un article en plus…), CHERCHE la réponse d'abord dans « CE "
+            "QUE L'ÉQUIPE A DÉJÀ RÉPONDU », puis dans le texte de la publication et "
+            "la description du produit, et réponds avec ce qui y est écrit. Si ce "
+            "détail n'y est PAS écrit clairement, n'invente rien : needs_human=true "
+            "(l'équipe répondra).\n\n")
     # CUSTOMER MEMORY: his orders from ANY chat (a returning customer is
     # recognised; never re-ask what he already gave; « my order » = that one).
     _memb = ""
@@ -15877,6 +15989,8 @@ def api_send_proposed(request, pk):
         conv.save(update_fields=["messages", "updated_at"])
     except Exception:
         pass
+    _learn_from_team_reply(conv.pk, text,  # product facts, if any
+                           by_user=(getattr(request.user, "username", "") or ""))
     return JsonResponse({"status": "ok"})
 
 
@@ -16041,6 +16155,79 @@ def api_team_tasks(request):
                          "pages": _luna_page_list()})
 
 
+@login_required(login_url="/login/")
+def knowledge_page(request):
+    """« 🧠 Connaissances produits »: what luna learned from the team, per
+    product — the team can correct, delete or add facts (owner 2026-12-10)."""
+    if not _team_inbox_access(request):
+        return redirect("home")
+    return render(request, "inventory/knowledge.html", {})
+
+
+@login_required(login_url="/login/")
+def api_facts(request):
+    """GET: every active fact grouped by product + the offers list (for « add »)."""
+    if not _team_inbox_access(request):
+        return JsonResponse({"status": "error", "message": "Accès refusé."}, status=403)
+    from .models import ProductFact, Offer
+    groups = {}
+    for f in (ProductFact.objects.filter(active=True).select_related("offer")
+              .order_by("offer__name", "topic")):
+        g = groups.setdefault(f.offer_id, {"offer_id": f.offer_id,
+                                           "offer": f.offer.name, "facts": []})
+        g["facts"].append({
+            "id": f.id, "topic": f.topic, "question": f.question,
+            "answer": f.answer, "source": f.source, "team_text": f.team_text,
+            "by": f.by_user, "conv_id": f.conversation_id,
+            "updated": f.updated_at.strftime("%d/%m %H:%M")})
+    offers = [{"id": o.id, "name": o.name}
+              for o in Offer.objects.filter(is_active=True).order_by("name")]
+    return JsonResponse({"status": "ok", "groups": list(groups.values()),
+                         "offers": offers})
+
+
+@csrf_exempt
+@login_required(login_url="/login/")
+def api_fact_save(request):
+    """POST {id?, offer_id, topic, answer, question?} -> create / update;
+    POST {id, delete: true} -> delete."""
+    if not _team_inbox_access(request):
+        return JsonResponse({"status": "error", "message": "Accès refusé."}, status=403)
+    if request.method != "POST":
+        return JsonResponse({"status": "error", "message": "POST requis."}, status=405)
+    from .models import ProductFact, Offer
+    try:
+        d = json.loads(request.body.decode("utf-8") or "{}")
+    except Exception:
+        d = {}
+    _who = (getattr(request.user, "username", "") or "")[:120]
+    fid = d.get("id")
+    if fid and d.get("delete"):
+        ProductFact.objects.filter(pk=fid).delete()
+        return JsonResponse({"status": "ok", "deleted": True})
+    topic = " ".join(str(d.get("topic") or "").split())[:120]
+    answer = " ".join(str(d.get("answer") or "").split())[:1000]
+    if not topic or not answer:
+        return JsonResponse({"status": "error",
+                             "message": "Sujet et réponse obligatoires."}, status=400)
+    if fid:
+        f = ProductFact.objects.filter(pk=fid).first()
+        if f is None:
+            return JsonResponse({"status": "error", "message": "Introuvable."}, status=404)
+    else:
+        offer = Offer.objects.filter(pk=d.get("offer_id")).first()
+        if offer is None:
+            return JsonResponse({"status": "error", "message": "Choisissez un produit."},
+                                status=400)
+        f = (ProductFact.objects.filter(offer=offer, topic__iexact=topic).first()
+             or ProductFact(offer=offer))
+    f.topic, f.answer = topic, answer
+    f.question = str(d.get("question") or f.question or "")[:300]
+    f.source, f.by_user, f.active = ProductFact.MANUAL, _who, True
+    f.save()
+    return JsonResponse({"status": "ok", "id": f.id})
+
+
 @csrf_exempt
 @login_required(login_url="/login/")
 def api_team_task_action(request, pk, action):
@@ -16083,6 +16270,7 @@ def api_team_task_action(request, pk, action):
             c.save(update_fields=["messages", "updated_at"])
         except Exception:
             pass
+        _learn_from_team_reply(c.pk, text, by_user=_who)  # product facts
         t.done_action = "sent"
     elif action == "done":
         t.done_action = "done"
@@ -31720,6 +31908,7 @@ def api_messenger_webhook(request):
                 # (it's a sticker, not a failed photo); she stays friendly instead.
                 if _sticker_photo:
                     _media_extra["sticker"] = True
+                _team_echo_text = ""  # a HUMAN team message stored now (to learn from)
                 if text or images:
                     msgs = conv.messages or []
                     already = mid and any(m.get("mid") == mid for m in msgs)
@@ -31754,6 +31943,12 @@ def api_messenger_webhook(request):
                             _entry.update(_media_extra)
                         msgs.append(_entry)
                         conv.messages = msgs
+                        try:
+                            if (is_echo and (text or "").strip()
+                                    and _thread_msg_flag(_entry) == "human"):
+                                _team_echo_text = text
+                        except Exception:
+                            pass
                 # Store the SHARED POST's caption (product + price) once, as a
                 # hidden system note, so the price agent can read it like an ad
                 # caption — a customer sharing our reel then asking "Prix" gets
@@ -31803,6 +31998,15 @@ def api_messenger_webhook(request):
                 # extraction) is about the CUSTOMER's inbound messages. Skip it
                 # entirely for echoes (our own outgoing messages).
                 if is_echo:
+                    # …but a TEAM answer typed in Meta may teach luna a product
+                    # fact (sneakers included? fabric?) for next time.
+                    if _team_echo_text:
+                        try:
+                            if _price_only_enabled(MESSENGER_PAGE_TO_SALESPAGE.get(
+                                    str(page_id), MESSENGER_DEFAULT_SALESPAGE)):
+                                _learn_from_team_reply(conv.pk, _team_echo_text)
+                        except Exception:
+                            pass
                     continue
 
                 # Send the one-time Arabic auto-reply ONLY once the customer has

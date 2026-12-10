@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html lang="fr" data-theme="{{ user_theme|default:'dark' }}">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Connaissances produits — Barats</title>
+<link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0;}
+:root{--bg:#18191a;--panel:#242526;--hover:#3a3b3c;--border:rgba(255,255,255,.08);--text:#e4e6eb;
+  --muted:#b0b3b8;--accent:#7b5cff;--input:#3a3b3c;--green:#31a24c;--red:#f02849;--chip:#2d3f5c;--surface:#242526;--surface2:#3a3b3c;}
+html[data-theme="light"]{--bg:#f0f2f5;--panel:#ffffff;--hover:#f2f2f2;--border:rgba(0,0,0,.09);--text:#050505;
+  --muted:#65676b;--accent:#6a4cf0;--input:#f0f2f5;--chip:#e7f3ff;--surface:#ffffff;--surface2:#f0f2f5;}
+body{background:var(--bg);color:var(--text);font-family:'DM Sans',system-ui,sans-serif;font-size:15px;}
+button,input,select,textarea{font:inherit;}
+.topbar{display:flex;align-items:center;gap:10px;padding:12px max(16px,env(safe-area-inset-left,0px));
+  background:var(--panel);border-bottom:1px solid var(--border);position:sticky;top:0;z-index:5;}
+.topbar h1{font-size:18px;font-weight:700;}
+.topbar-right{margin-left:auto;display:flex;gap:8px;align-items:center;}
+.topbar-right a{color:var(--muted);text-decoration:none;font-size:13px;padding:6px 11px;border:1px solid var(--border);border-radius:20px;}
+.wrap{max-width:900px;margin:0 auto;padding:16px max(16px,env(safe-area-inset-left,0px)) 60px;display:flex;flex-direction:column;gap:14px;}
+.intro{color:var(--muted);font-size:13.5px;line-height:1.5;}
+.tools{display:flex;gap:8px;flex-wrap:wrap;}
+.tools input{flex:1;min-width:180px;background:var(--panel);border:1px solid var(--border);color:var(--text);border-radius:20px;padding:9px 14px;}
+.btn{border:none;border-radius:10px;padding:9px 14px;font-weight:600;cursor:pointer;background:var(--accent);color:#fff;}
+.btn.ghost{background:var(--hover);color:var(--text);}
+.btn.danger{background:transparent;color:var(--red);border:1px solid var(--border);}
+.card{background:var(--panel);border:1px solid var(--border);border-radius:14px;overflow:hidden;}
+.card h2{font-size:15.5px;padding:12px 14px;border-bottom:1px solid var(--border);display:flex;gap:8px;align-items:center;}
+.card h2 .n{font-size:12px;color:var(--muted);font-weight:500;}
+.fact{padding:11px 14px;border-bottom:1px solid var(--border);display:flex;gap:12px;align-items:flex-start;}
+.fact:last-child{border-bottom:none;}
+.fact .b{flex:1;min-width:0;}
+.topic{font-weight:700;font-size:14px;}
+.ans{margin-top:3px;line-height:1.45;}
+.meta{margin-top:4px;font-size:12px;color:var(--muted);line-height:1.4;}
+.src{display:inline-block;font-size:11px;font-weight:600;padding:1px 7px;border-radius:999px;background:var(--chip);color:var(--accent);margin-right:4px;}
+.fact .acts{display:flex;gap:6px;flex-shrink:0;}
+.fact .acts button{font-size:12.5px;padding:6px 10px;border-radius:8px;border:1px solid var(--border);background:transparent;color:var(--muted);cursor:pointer;}
+.fact .acts button:hover{color:var(--text);}
+.empty{text-align:center;color:var(--muted);padding:50px 10px;line-height:1.6;}
+#modal{position:fixed;inset:0;background:rgba(0,0,0,.55);display:none;align-items:center;justify-content:center;padding:16px;z-index:50;}
+#modal.show{display:flex;}
+.box{background:var(--panel);border-radius:14px;padding:18px;width:100%;max-width:460px;display:flex;flex-direction:column;gap:10px;}
+.box h3{font-size:17px;}
+.box label{font-size:12.5px;color:var(--muted);}
+.box input,.box select,.box textarea{width:100%;background:var(--input);border:1px solid var(--border);color:var(--text);border-radius:10px;padding:9px 11px;}
+.box textarea{min-height:80px;resize:vertical;}
+.row{display:flex;gap:8px;justify-content:flex-end;margin-top:4px;}
+.err{color:var(--red);font-size:12.5px;}
+@media (max-width:600px){.fact{flex-direction:column;}.fact .acts{align-self:flex-end;}}
+</style>
+{% include "inventory/_tp_chrome.html" %}
+</head>
+<body>
+<div class="topbar">
+  <h1>🧠 Connaissances produits</h1>
+  <div class="topbar-right"><a href="/equipe/">✦ Messages luna</a><a href="/dashboard/">🏠 Dashboard</a></div>
+</div>
+<div class="wrap">
+  <p class="intro">Ce que luna a appris des <b>réponses de l'équipe</b> (sneakers incluses ou pas, type de tissu,
+    coupe…). Quand un client pose la même question sur le même produit, luna répond avec ça. Corrigez ou supprimez
+    ce qui est faux, ou ajoutez vous-même une info.</p>
+  <div class="tools">
+    <input id="q" type="search" placeholder="🔍 Chercher un produit ou un sujet">
+    <button class="btn" id="add">＋ Ajouter une info</button>
+  </div>
+  <div id="list"><div class="empty">Chargement…</div></div>
+</div>
+
+<div id="modal" onclick="if(event.target===this)closeM()">
+  <div class="box" role="dialog" aria-modal="true" aria-labelledby="m-title">
+    <h3 id="m-title">Ajouter une info</h3>
+    <div id="m-offer-wrap"><label for="m-offer">Produit</label><select id="m-offer"></select></div>
+    <div><label for="m-topic">Sujet (ex. « Sneakers incluses », « Tissu »)</label><input id="m-topic" maxlength="120"></div>
+    <div><label for="m-answer">Réponse que luna donnera</label><textarea id="m-answer" maxlength="1000"></textarea></div>
+    <div class="err" id="m-err"></div>
+    <div class="row"><button class="btn ghost" type="button" onclick="closeM()">Annuler</button>
+      <button class="btn" type="button" id="m-save">Enregistrer</button></div>
+  </div>
+</div>
+
+<script>
+let DATA = {groups: [], offers: []}, editing = null;
+const esc = s => String(s == null ? '' : s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+async function load(){
+  const r = await fetch('/api/facts/', {credentials: 'include'}); const j = await r.json();
+  if (j.status !== 'ok') return; DATA = j; render();
+}
+function render(){
+  const q = document.getElementById('q').value.trim().toLowerCase();
+  const gs = DATA.groups.map(g => ({...g, facts: g.facts.filter(f => !q || g.offer.toLowerCase().includes(q)
+    || f.topic.toLowerCase().includes(q) || f.answer.toLowerCase().includes(q))})).filter(g => g.facts.length);
+  const list = document.getElementById('list');
+  if (!gs.length) { list.innerHTML = '<div class="empty">' + (DATA.groups.length ? 'Rien ne correspond.'
+      : 'luna n\'a encore rien appris.<br>Dès que l\'équipe répond à une question sur un produit, l\'info apparaît ici.') + '</div>'; return; }
+  list.innerHTML = gs.map(g => '<div class="card"><h2>' + esc(g.offer) + ' <span class="n">' + g.facts.length + ' info(s)</span></h2>'
+    + g.facts.map(f => '<div class="fact"><div class="b"><div class="topic">' + esc(f.topic) + '</div>'
+      + '<div class="ans">' + esc(f.answer) + '</div><div class="meta"><span class="src">'
+      + (f.source === 'manual' ? '✍️ ajouté à la main' : '🧑 appris de l\'équipe') + '</span>'
+      + (f.team_text ? '« ' + esc(f.team_text.slice(0, 140)) + ' » · ' : '') + esc(f.by ? f.by + ' · ' : '') + f.updated + '</div></div>'
+      + '<div class="acts"><button type="button" data-edit="' + f.id + '">✏️ Modifier</button>'
+      + '<button type="button" data-del="' + f.id + '">🗑️</button></div></div>').join('') + '</div>').join('');
+}
+function findFact(id){ for (const g of DATA.groups) for (const f of g.facts) if (f.id === id) return [g, f]; return [null, null]; }
+function openM(fact, group){
+  editing = fact ? fact.id : null;
+  document.getElementById('m-title').textContent = fact ? 'Modifier — ' + group.offer : 'Ajouter une info';
+  document.getElementById('m-offer-wrap').style.display = fact ? 'none' : '';
+  document.getElementById('m-offer').innerHTML = '<option value="">— Choisir le produit —</option>'
+    + DATA.offers.map(o => '<option value="' + o.id + '">' + esc(o.name) + '</option>').join('');
+  document.getElementById('m-topic').value = fact ? fact.topic : '';
+  document.getElementById('m-answer').value = fact ? fact.answer : '';
+  document.getElementById('m-err').textContent = '';
+  document.getElementById('modal').classList.add('show');
+}
+function closeM(){ document.getElementById('modal').classList.remove('show'); }
+async function post(body){
+  const r = await fetch('/api/facts/save/', {method: 'POST', credentials: 'include',
+    headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
+  return r.json();
+}
+document.getElementById('m-save').onclick = async () => {
+  const body = {id: editing, topic: document.getElementById('m-topic').value,
+    answer: document.getElementById('m-answer').value, offer_id: document.getElementById('m-offer').value};
+  const j = await post(body);
+  if (j.status === 'ok') { closeM(); load(); } else document.getElementById('m-err').textContent = j.message || 'Erreur';
+};
+document.getElementById('add').onclick = () => openM(null, null);
+document.getElementById('q').oninput = render;
+let pendingDel = null;
+document.getElementById('list').addEventListener('click', async e => {
+  const ed = e.target.closest('[data-edit]'), dl = e.target.closest('[data-del]');
+  if (ed) { const [g, f] = findFact(+ed.dataset.edit); if (f) openM(f, g); }
+  if (dl) {
+    if (pendingDel !== dl) { pendingDel = dl; dl.textContent = 'Confirmer ?'; setTimeout(() => { if (pendingDel === dl) { dl.textContent = '🗑️'; pendingDel = null; } }, 3000); return; }
+    pendingDel = null; await post({id: +dl.dataset.del, delete: true}); load();
+  }
+});
+load();
+</script>
+</body>
+</html>

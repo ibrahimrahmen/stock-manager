@@ -221,6 +221,10 @@ urlpatterns = [
     path("conversations/", views.conversations_live_page, name="conversations_live_page"),
     # Team inbox: messages luna handed to the team (owner 2026-12-10)
     path("equipe/", views.team_inbox_page, name="team_inbox_page"),
+    # Product knowledge luna learns from the team (owner 2026-12-10)
+    path("connaissances/", views.knowledge_page, name="knowledge_page"),
+    path("api/facts/", views.api_facts, name="api_facts"),
+    path("api/facts/save/", views.api_fact_save, name="api_fact_save"),
     path("api/team-tasks/", views.api_team_tasks, name="api_team_tasks"),
     path("api/team-tasks/<int:pk>/<str:action>/", views.api_team_task_action,
          name="api_team_task_action"),

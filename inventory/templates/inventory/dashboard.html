@@ -683,6 +683,15 @@
       </div>
       <div class="bubble-arrow">→</div>
     </a>
+    <!-- CONNAISSANCES PRODUITS (ce que luna apprend de l'équipe) -->
+    <a href="{% url 'knowledge_page' %}" class="bubble bubble-shipping" style="border-color:rgba(123,92,255,0.25);">
+      <div class="bubble-icon" style="background:rgba(123,92,255,0.10);font-size:20px;">🧠</div>
+      <div>
+        <div class="bubble-title">Connaissances produits</div>
+        <div class="bubble-sub">Ce que luna a appris de l'équipe (tissu, inclus…)</div>
+      </div>
+      <div class="bubble-arrow">→</div>
+    </a>
     <script>
     fetch('/api/team-tasks/', {credentials: 'include'}).then(r => r.json()).then(j => {
       const el = document.getElementById('luna-cnt');

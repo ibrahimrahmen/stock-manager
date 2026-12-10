@@ -2333,6 +2333,35 @@ class DeciderFeedback(models.Model):
         return f"{self.sender_name or self.conv_id}: {self.intent} → {self.verdict}"
 
 
+class ProductFact(models.Model):
+    """A reusable FACT about a product that luna learned from the TEAM's answer
+    to a customer (« les sneakers ne sont pas incluses », « tissu molleton ») —
+    or that the owner typed in. luna reads them for that product before
+    answering, so the next customer asking the same thing gets the answer
+    (owner 2026-12-10). One row per (offer, topic); a newer team answer on the
+    same topic replaces the old one."""
+    TEAM = "team"
+    MANUAL = "manual"
+    offer = models.ForeignKey("Offer", on_delete=models.CASCADE,
+                              related_name="facts")
+    topic = models.CharField(max_length=120)
+    question = models.CharField(max_length=300, blank=True, default="")
+    answer = models.TextField()
+    source = models.CharField(max_length=20, default=TEAM)
+    conversation_id = models.IntegerField(null=True, blank=True)
+    team_text = models.CharField(max_length=500, blank=True, default="")
+    by_user = models.CharField(max_length=120, blank=True, default="")
+    active = models.BooleanField(default=True, db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["offer_id", "topic"]
+
+    def __str__(self):
+        return f"{self.offer_id} · {self.topic}: {self.answer[:40]}"
+
+
 class TeamTask(models.Model):
     """A customer message luna handed to the TEAM (not sure, didn't understand,
     unidentified photo, look-alike prices, haggling, delivery to check,
