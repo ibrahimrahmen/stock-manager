@@ -2607,6 +2607,17 @@ def _order_reassure_tn(lang="tn"):
             "ykalmek 9rib bech nconfirmiw. 3aychek 🙏")
 
 
+def _size_codes_to_letters(text):
+    """« VESTE NORTH FACE (BLACK, 2) » -> « VESTE NORTH FACE (BLACK, M) »: the
+    order summary shows stock size CODES 1..6; customers (and luna) need
+    S/M/L/XL/XXL/XXXL (Adem Boubaker 2026-12-10)."""
+    import re as _re
+    return _re.sub(r"(\(|, )([1-6])\)",
+                   lambda m: m.group(1) + _SIZE_CODE_TO_LETTER.get(m.group(2),
+                                                                   m.group(2)) + ")",
+                   text or "")
+
+
 def _conv_unidentified_photo(conv):
     """True when the CUSTOMER sent his own photo (not the ad's creative / a
     shared post) that luna never identified — then the product he wants may NOT
@@ -2646,7 +2657,7 @@ def _order_summary_label(conv):
     try:
         _art = (po.article_summary or "").strip() if po is not None else ""
         if _art.strip("—- "):
-            return _art[:80]
+            return _size_codes_to_letters(_art)[:80]
     except Exception:
         pass
     ex = getattr(conv, "extracted", None) or {}
@@ -4830,6 +4841,50 @@ def _delivery_date_note(wanted):
                " ou le ".join(d.strftime("%d/%m") for d in days)))
 
 
+# A HUMAN of the team already spoke about WHEN it arrives / stock (« aw
+# chnaadilk lyoum je stock », « ghodwe wela baaed ghodwe ») — then no canned
+# delivery / pre-order line may answer instead of the team (Adem Boubaker
+# 2026-12-10: team promised « tomorrow », luna said « new model, ~2 weeks »).
+_TEAM_TIMING_WORDS = (
+    "lyoum", "lyom", "ghodwa", "ghodwe", "8odwa", "ba3d ghodwa", "baaed ghodwe",
+    "baad ghodwa", "je stock", "jé stock", "ja stock", "wsel", "wosel", "touselek",
+    "tosel", "nb3athou", "nab3thou", "chnaadilk", "chna3adilek", "n3adilek",
+    "demain", "aujourd'hui", "après-demain", "jeudi", "vendredi", "samedi",
+    "lundi", "mardi", "mercredi", "dimanche", "khmis", "jom3a", "sebt",
+    "اليوم", "غدوة", "بعد غدوة", "وصل", "توصلك", "نبعثو",
+)
+
+
+def _team_spoke_about_timing(conv, days=10):
+    """True when a HUMAN team message (not one of our automatic lines) in the
+    chat already talks about delivery timing or stock arrival."""
+    import time as _tm
+    now = _tm.time()
+    _msgs = getattr(conv, "messages", None) or []
+    # Meta echoes our OWN automatic lines back without their flag: never count
+    # those as « the team spoke ».
+    _ours = {" ".join((m.get("text") or "").split()) for m in _msgs
+             if m.get("from") == "page" and (m.get("faq") or m.get("greeting")
+                                              or m.get("autoreply") or m.get("bot"))}
+    for m in reversed(_msgs):
+        if m.get("from") != "page":
+            continue
+        if (m.get("faq") or m.get("greeting") or m.get("autoreply") or m.get("bot")
+                or m.get("reaction") or m.get("carousel")):
+            continue
+        if " ".join((m.get("text") or "").split()) in _ours:
+            continue
+        if _thread_msg_flag(m) in ("system", "faq", "auto", "bot", "carousel"):
+            continue
+        _ts = _parse_msg_ts(m.get("ts"))
+        if _ts is not None and now - _ts > days * 86400:
+            continue
+        t = (m.get("text") or "").lower()
+        if t and any(k in t for k in _TEAM_TIMING_WORDS):
+            return True
+    return False
+
+
 def _team_calls_when(lang):
     """« lyoum » during the team's calling hours (9h–17h Tunis), else « ghodwa »."""
     import datetime as _dt
@@ -4893,6 +4948,18 @@ def _delivery_agent(conv, date_check="cache", write_note=False):
 
     order = _find_order_for_conv(conv)
     st = getattr(order, "status", None) if order is not None else None
+
+    # --- The TEAM already gave a date / said the stock arrived -------------
+    # Never answer over them with a canned line (pre-order « ~2 weeks » or the
+    # generic window) — that contradicted the team and made Adem Boubaker
+    # threaten to cancel (2026-12-10). A human continues the thread.
+    try:
+        if _team_spoke_about_timing(conv):
+            out.update(reply="", mode="propose", status=st or "none",
+                       order_id=getattr(order, "id", None), team_timing=True)
+            return out
+    except Exception:
+        pass
 
     # --- TEST / PRODUCTION product = pre-order -----------------------------
     # Not shipped yet and the product doesn't exist in stock: never promise a
@@ -7020,6 +7087,21 @@ _ACK_WORDS = {
 }
 
 
+def _is_nudge(text):
+    """« ? », « ?? », « ؟ », « ...? », « allo ? », « réponse ? » = the customer
+    is CHASING an unanswered question — never a closing / emoji ack (ryn_sa33
+    2026-12-10: a bare « ? » got « Marhbé 🤍 »)."""
+    import re as _re
+    t = " ".join((text or "").lower().split())
+    if not t:
+        return False
+    if _re.fullmatch(r"[\s.…!]*[?؟][\s?؟!.…]*", t):
+        return True
+    return bool(_re.fullmatch(
+        r"(allo+|alo+|hello+|ya3tik|khoya|5oya|ya khoya|réponse|reponse|"
+        r"rodou|joubouni|جاوبوني|ردو|الو)\s*[?؟!]+", t))
+
+
 def _is_inchallah(text):
     """« ان شاء الله / إن شاء الله / انشالله / inchallah / nchallah / inchlh »,
     optionally with ok / ay / باهي — a closing, not a question (Fakher Salhi
@@ -7044,6 +7126,8 @@ def _is_bare_ack(text):
     'merci' is deliberately NOT here — it already gets the thanks FAQ reply."""
     t = (text or "").strip()
     if not t:
+        return False
+    if _is_nudge(t):         # « ? » = chasing an answer, NOT an ack
         return False
     if _is_trivial_ack(t):  # emoji / symbols only
         return True
@@ -8447,6 +8531,8 @@ def _closing_react_mid(conv):
     # was read as « understood » and only got a ❤️ (fadihaddeji 2026-12-08).
     # A NOT-understood message is never a closing: it needs a clearer answer.
     if _not_understood(_low):
+        return None
+    if _is_nudge(_low):      # « ? » = he's chasing an answer, never a ❤️
         return None
     # emoji / punctuation only (no letters or digits in any script) = a reaction.
     _emoji_only = not _re.search(r"[0-9a-z؀-ۿ]", _low)
@@ -13052,6 +13138,7 @@ def _customer_memory(conv):
                         _art = ""
                     if _art.strip("—- ") == "":
                         _art = ""
+                    _art = _size_codes_to_letters(_art)
                     _st = o.get_status_display()
                     _nv = (getattr(o, "navex_last_status", "") or "").strip()
                     if _nv and o.status not in (Order.NON_CONFIRMEE, Order.ANNULEE):
@@ -13587,6 +13674,11 @@ _BRAIN_FREE_RULES = (
     "le client en envoie une et demande « hedhi / هذي / c'est combien », tu ne "
     "sais PAS quel produit c'est (souvent la pub d'une AUTRE boutique) : ne "
     "donne JAMAIS de prix, mets needs_human=true. "
+    "RELANCE : un message qui n'est QUE « ? », « ?? », « allo ? » veut dire « vous "
+    "ne m'avez pas répondu » — réponds à sa DERNIÈRE demande restée sans "
+    "réponse (pas « marhbé »). Une demande de PHOTO RÉELLE : on n'en envoie pas, "
+    "réponds notre politique (qualité top, il peut ouvrir et vérifier le colis "
+    "avant de payer, s'il n'aime pas il ne le prend pas). "
     "NE RÉPÈTE JAMAIS une phrase que NOUS avons déjà envoyée dans la "
     "conversation : réponds à ce que le client dit DE NOUVEAU. Si le client "
     "s'impatiente ou se plaint (« 3leh nfs el message », « ma jawbtounich », "
@@ -13689,6 +13781,12 @@ def _ai_fallback_brain(conv, page=None, model=None, free=False):
         "livraison et vous l'envoie. » ; tunisien : « Ma nwaslouch lel kharej, "
         "ken fi Tounes barka 🤍 ama tnajem t3addi el commande 3al adresse wa7ed "
         "men 3ayltek wala sa7bek fi Tounes, ykhalles ki touslou w yeb3athhalek. » "
+        "DÉLAI DONNÉ PAR L'ÉQUIPE : si un humain de l'équipe a déjà annoncé "
+        "QUAND ça arrive (« lyoum », « ghodwa wela ba3d ghodwa », « je stock »…), "
+        "ne contredis JAMAIS ce délai (jamais « nouveau modèle », « 2 semaines ») : "
+        "si le client relance, s'impatiente ou menace d'annuler, mets "
+        "needs_human=true avec un résumé (« l'équipe avait promis demain, il "
+        "menace d'annuler »). "
         "PRIX DONNÉ PAR L'ÉQUIPE / MARCHANDAGE : si NOUS (un humain de "
         "l'équipe) avons déjà écrit un prix dans la conversation, c'est CE prix "
         "qui compte — ne le contredis JAMAIS (jamais « le prix correct est… ») : "
@@ -31079,8 +31177,8 @@ def api_messenger_webhook(request):
                         # (never a ❤️, never the same canned line again).
                         try:
                             if (_price_only_on and _dint != "order"
-                                    and _not_understood(text)):
-                                _dint = "other"
+                                    and (_not_understood(text) or _is_nudge(text))):
+                                _dint = "other"  # luna libre re-answers
                         except Exception:
                             pass
                         # Delivery ABROAD (« livrer à l'étranger », « l France »,
@@ -31139,6 +31237,8 @@ def api_messenger_webhook(request):
                                 _is_bare_ack(_lt) or _is_bare_thanks(_lt)
                                 or (_lt and not _re_cl.search(
                                     r"[0-9a-z؀-ۿ]", _lt.lower())))
+                            if _is_nudge(_lt):  # « ? » is chasing, not closing
+                                _closing_now = False
                             if (not has_phone_now) or _closing_now:
                                 if _dint == "react":
                                     # Owner's rule (re-stated 2026-12-08): EVERY nice
