@@ -6640,9 +6640,12 @@ def _images_same_product(local_images, url_images, ad_image_url):
             "Est-ce le MÊME produit (même type de vêtement, même motif, mêmes "
             "couleurs) ? Réponds UNIQUEMENT par: 'oui,sur', 'oui,pasur', "
             "'non,sur' ou 'non,pasur' (sur = certain, pasur = tu hésites).")
+        # Same photo model as the rest of photo matching (luna on OpenAI) —
+        # this check used to stay on Claude Haiku (owner 2026-12-10).
         ans = _claude_generate(prompt, max_tokens=10, temperature=0.0,
                                image_urls=urls or None,
-                               local_images=local_images or None, max_images=3)
+                               local_images=local_images or None, max_images=3,
+                               model=_vision_model())
         ans = (ans or "").strip().lower()
         if not ans:
             return (False, False)
@@ -6666,7 +6669,7 @@ def _count_pieces_in_image(local_images, url_images):
             "3 pièces = 3). Réponds UNIQUEMENT par un chiffre.",
             max_tokens=5, temperature=0.0,
             image_urls=url_images or None, local_images=local_images or None,
-            max_images=1)
+            max_images=1, model=_vision_model())
         import re as _re
         m = _re.search(r"\d+", ans or "")
         return int(m.group()) if m else 0
@@ -12624,19 +12627,26 @@ def product_test_scan_spending(request, pk):
     )
     # Use a STRONG, valid vision model for receipts (handwriting). The config
     # strong model wins unless it's the known-bad bare default.
-    scan_model = (_cfg("ANTHROPIC_VISION_STRONG_MODEL", "").strip()
-                  or "claude-sonnet-4-5-20250929")
-    if scan_model in ("claude-sonnet-5", "claude-sonnet-5-5"):
-        scan_model = "claude-sonnet-4-5-20250929"
+    # On OpenAI (owner 2026-12-10): luna reads the receipt (the photo model);
+    # the fallback below then tries the stronger OpenAI photo model.
+    if _agent_on():
+        scan_model = _vision_model()
+    else:
+        scan_model = (_cfg("ANTHROPIC_VISION_STRONG_MODEL", "").strip()
+                      or "claude-sonnet-4-5-20250929")
+        if scan_model in ("claude-sonnet-5", "claude-sonnet-5-5"):
+            scan_model = "claude-sonnet-4-5-20250929"
     errbox = []
     raw = None
     try:
         raw = _claude_generate(prompt, max_tokens=300, temperature=0.0,
                                local_images=[tmp_path], model=scan_model,
                                errbox=errbox)
-        if not raw:   # strong model unavailable -> fall back to base (Haiku)
+        if not raw:   # first model gave nothing -> the other photo model
             raw = _claude_generate(prompt, max_tokens=300, temperature=0.0,
-                                   local_images=[tmp_path], model=_vision_model(),
+                                   local_images=[tmp_path],
+                                   model=(_vision_model_strong() if _agent_on()
+                                          else _vision_model()),
                                    errbox=errbox)
     except Exception as _e:
         errbox.append(str(_e)[:200])
@@ -25037,6 +25047,12 @@ def _create_order_from_shopify_shaped_payload(payload, source="shopify", externa
             "Si une partie est déjà en latin, garde-la telle quelle.\n\n"
             f"Texte : {text}"
         )
+        # luna (OpenAI) when the agent runs on OpenAI — was Claude Haiku on
+        # every order with Arabic text (owner 2026-12-10). Claude stays only as
+        # the automatic safety net inside _openai_generate.
+        if _agent_on():
+            return _agent_generate(prompt, max_tokens=256, temperature=0.0,
+                                   timeout=40)
         if _cfg("ANTHROPIC_API_KEY", "").strip():
             return _claude_generate(prompt, max_tokens=256, temperature=0.0)
         return _gemini_transliterate_legacy(text)
@@ -33452,6 +33468,11 @@ def _shadow_extract_luna(conv, convo_text, prompt, primary_data, primary="haiku"
     import time as _t
     if not getattr(conv, "pk", None):
         return
+    # The comparison is DONE (luna 369/369, 0 failures over 7 days): Haiku no
+    # longer re-reads every order chat in the background — it was pure Claude
+    # cost (owner 2026-12-10). Config « extract_shadow » = "on" brings it back.
+    if str(_cfg("extract_shadow", "off")).strip().lower() not in ("on", "1", "yes"):
+        return
     if primary == "luna":
         _h = hashlib.md5(convo_text.encode("utf-8", "ignore")).hexdigest()
         try:
@@ -33754,8 +33775,21 @@ def _web_resolve_tn_locality(text, all_regions, all_delegations, norm_fn):
         "Le gouvernorat DOIT être l'un de ceux-ci : " + region_names + "\n"
         "Aucune explication, aucune analyse, juste la ligne."
     )
-    resp = _claude_web_search(prompt, max_tokens=1500)
+    # luna's own knowledge of Tunisian geography replaces the paid Claude
+    # Sonnet + web search (owner 2026-12-10). Not sure -> INCONNU -> no match
+    # (the order stays for the team, as when the search found nothing).
+    if _agent_on():
+        resp = _agent_generate(
+            prompt.replace(
+                "Cherche sur le web à quel GOUVERNORAT",
+                "D'après ta connaissance de la Tunisie, trouve à quel GOUVERNORAT")
+            + "\nSi tu n'es PAS SÛR, réponds exactement : GOUVERNORAT: INCONNU",
+            max_tokens=1500, temperature=0.0, timeout=40)
+    else:
+        resp = _claude_web_search(prompt, max_tokens=1500)
     if not resp:
+        return None, None
+    if "INCONNU" in resp.upper():
         return None, None
     gm = _re.search(r"GOUVERNORAT\s*[:\-]?\s*([^\|\n]+)", resp, _re.IGNORECASE)
     dm = _re.search(r"DELEGATION\s*[:\-]?\s*([^\|\n]+)", resp, _re.IGNORECASE)
@@ -33923,8 +33957,10 @@ def _resolve_region_for_order(order, conv=None, force=False):
             "Réponds UNIQUEMENT avec le nom EXACT de la délégation tel qu'il "
             "figure dans la liste, ou 'NONE'."
         )
-        pick = (_claude_generate(hit_prompt, max_tokens=120, temperature=0.0,
-                                 cached_prefix=cached_list) or "").strip()
+        # luna (OpenAI) reads the delegation list — was Claude Haiku on every
+        # order (owner 2026-12-10). The list rides as a cached prefix on both.
+        pick = (_agent_generate(hit_prompt, max_tokens=120, temperature=0.0,
+                                cached_prefix=cached_list, timeout=40) or "").strip()
         # Claude sometimes replies verbosely ("En analysant... **Cherarda**")
         # despite instructions. Don't just take the first line — scan the whole
         # reply for any delegation name from our list (longest match wins).

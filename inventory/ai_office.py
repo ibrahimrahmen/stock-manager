@@ -1139,6 +1139,19 @@ WORKERS = {
 LUNA_ROLES = {AIEmployee.ROLE_STOCK, AIEmployee.ROLE_MARKETING}
 
 
+def _uses_luna(role):
+    """Every employee runs on luna when OpenAI is set up (owner 2026-12-10:
+    no more Claude Sonnet for the finance employee either). Claude only when
+    the agent is switched back to Claude / no OpenAI key."""
+    if role in LUNA_ROLES:
+        return True
+    try:
+        from .views import _agent_on
+        return bool(_agent_on())
+    except Exception:
+        return False
+
+
 def _luna_model():
     from .views import _cfg, _openai_model
     return (_cfg("AI_OFFICE_STOCK_MODEL", "") or _openai_model() or "gpt-6-luna").strip()
@@ -1173,7 +1186,7 @@ def run_task(task):
         task.save(update_fields=["result_data"])
 
         errbox = []
-        if task.employee.role in LUNA_ROLES:
+        if _uses_luna(task.employee.role):
             text, answered_by = _luna(build_prompt(task, data),
                                       task.employee.job_description, errbox)
             task.result_data = {**data, "answered_by": answered_by}
@@ -1278,7 +1291,7 @@ def _chat_system(employee):
              "puffer jacket ; « retours » -> returns). Les noms de marque (Nike, "
              "Ferrari, Barats, Arrow) restent tels quels.",
              f"Nous sommes le {timezone.localdate()}."]
-    if employee.role in LUNA_ROLES:
+    if _uses_luna(employee.role):
         # luna employees are read by the natural OpenAI voice, which speaks
         # Arabic well -> talk Tunisian like a colleague instead of English.
         parts = [employee.job_description or "",
@@ -1368,7 +1381,7 @@ def chat(employee, conversation, text, extra_system=""):
     if history[0]["role"] != "user":       # the API needs to start with a user turn
         history = history[1:]
     errbox = []
-    if employee.role in LUNA_ROLES:
+    if _uses_luna(employee.role):
         # Chat Completions takes the history as one conversation transcript.
         transcript = chr(10).join(
             ("PATRON : " if m["role"] == "user" else "TOI : ") + m["content"] for m in history)
