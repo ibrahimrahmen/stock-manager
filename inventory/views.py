@@ -4623,10 +4623,67 @@ def _exchange_agent(conv):
         out["reply"] = _exchange_reply(lang, "generic")
         out["mode"] = "propose"
     else:
-        # no order found / unknown -> safe neutral line, still auto
-        out["reply"] = _exchange_reply(lang, "generic")
+        # NO order found. Owner 2026-12-10 (Heni Hmida, ordered on Barats.tn —
+        # another channel than this chat): first ask for the PHONE he ordered
+        # with, so we find his order (phone search covers every page + the
+        # website) — ONCE. If he already gave a number, or we already asked,
+        # the neutral « call us » line as before.
+        try:
+            _msgs = conv.messages or []
+            _gave_phone = any(_extract_tn_phone(m.get("text") or "")
+                              for m in _msgs if m.get("from") == "user")
+            _asked = any(m.get("from") == "page" and _is_exchange_phone_ask(m.get("text"))
+                         for m in _msgs)
+        except Exception:
+            _gave_phone, _asked = True, True
+        if not _gave_phone and not _asked:
+            out["reply"] = _exchange_phone_ask(lang)
+            out["ask_phone"] = True
+        else:
+            out["reply"] = _exchange_reply(lang, "generic")
         out["mode"] = "auto"
+    # He just sent the number we asked for and we FOUND his order: say so.
+    if st in _settled or st in _in_progress:
+        try:
+            if _awaiting_exchange_phone(conv):
+                out["reply"] = {"fr": "C'est bon, on a trouvé ta commande 🤍 ",
+                                "ar": "لقينا الكوموند متاعك 🤍 "}.get(
+                    lang, "Mriguel, l9ina commandtek 🤍 ") + out["reply"]
+                out["found_by_phone"] = True
+        except Exception:
+            pass
     return out
+
+
+_EXCHANGE_PHONE_ASK = {
+    "tn": "Bech nal9aw commandtek 🤍 ab3athelna noumrou el téléphone eli 3adit bih "
+          "el commande.",
+    "fr": "Pour retrouver ta commande 🤍 envoie-nous le numéro de téléphone avec "
+          "lequel tu as commandé.",
+    "ar": "باش نلقاو الكوموند متاعك 🤍 ابعثلنا نومرو التليفون اللي عدّيت بيه "
+          "الكوموند.",
+}
+
+
+def _exchange_phone_ask(lang):
+    return _EXCHANGE_PHONE_ASK.get(lang if lang in ("fr", "ar") else "tn")
+
+
+def _is_exchange_phone_ask(text):
+    t = " ".join((text or "").split())
+    return bool(t) and any(t == " ".join(v.split()) for v in _EXCHANGE_PHONE_ASK.values())
+
+
+def _awaiting_exchange_phone(conv):
+    """Our LAST message asked for the phone he ordered with (exchange) -> his
+    reply (usually just the number) belongs to the EXCHANGE, not a new order."""
+    try:
+        for m in reversed(_clean_conversation_messages(conv.messages or [])):
+            if m.get("from") == "page" and (m.get("text") or "").strip():
+                return _is_exchange_phone_ask(m.get("text"))
+    except Exception:
+        pass
+    return False
 
 
 # --- MODIFY an order already placed (owner 2026-12-04) -------------------------
@@ -32015,6 +32072,15 @@ def api_messenger_webhook(request):
                             if (_price_only_on and _dint != "order"
                                     and (_not_understood(text) or _is_nudge(text))):
                                 _dint = "other"  # luna libre re-answers
+                        except Exception:
+                            pass
+                        # He answers our « send the phone you ordered with »
+                        # (exchange) -> it's the EXCHANGE continuing, never a
+                        # new order (owner 2026-12-10, Heni Hmida).
+                        try:
+                            if (_price_only_on and _extract_tn_phone(text or "")
+                                    and _awaiting_exchange_phone(conv)):
+                                _dint = "exchange"
                         except Exception:
                             pass
                         # Delivery ABROAD (« livrer à l'étranger », « l France »,
