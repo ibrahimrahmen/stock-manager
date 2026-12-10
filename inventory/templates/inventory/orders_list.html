@@ -2531,9 +2531,13 @@ async function openReturnsModal() {
     returnsSelected.clear();
     for (const it of returnsItemsCache) {
       if (it.is_selected) {
+        // Restore EXACTLY what was saved (e.g. 1 of 2 identical pieces).
+        const q = it.selected_qty || it.qty;
         returnsSelected.set(`${it.variant_id}|${it.size}`, {
-          variant_id: it.variant_id, size: it.size, qty: it.qty,
-          barcodes: (it.units || []).map(u => u.barcode),
+          variant_id: it.variant_id, size: it.size, qty: q,
+          barcodes: (it.selected_barcodes && it.selected_barcodes.length)
+            ? it.selected_barcodes.slice()
+            : (it.units || []).map(u => u.barcode).slice(0, q),
         });
       }
     }
@@ -2558,6 +2562,34 @@ function renderReturnsGrid() {
   for (const it of returnsItemsCache) {
     const key = `${it.variant_id}|${it.size}`;
     const isSelected = returnsSelected.has(key);
+    const selEntry = returnsSelected.get(key);
+    const selQty = selEntry ? selEntry.qty : 0;
+    const units = it.units || [];
+    // Several identical pieces: pick WHICH ones come back (each barcode is
+    // clickable), or − / + when we have no barcodes (owner 2026-12-10, #37242:
+    // 2 × same gilet, only 1 returned — the card selected both).
+    let unitsHtml;
+    if (units.length > 1) {
+      unitsHtml = `<div style="display:flex;flex-direction:column;gap:4px;margin-top:6px;width:100%;">`
+        + units.map(u => {
+            const on = !!(selEntry && selEntry.barcodes.includes(u.barcode));
+            return `<button type="button" onclick="event.stopPropagation();toggleReturnUnit('${key}','${u.barcode}')"
+              style="font-family:monospace;font-size:10.5px;padding:4px 6px;border-radius:6px;cursor:pointer;
+              border:1px solid ${on ? '#d94f4e' : 'var(--border)'};background:${on ? 'rgba(217,79,78,0.18)' : 'transparent'};
+              color:inherit;">${on ? '✓ ' : '○ '}${u.barcode}</button>`;
+          }).join('')
+        + `<div style="font-size:10px;color:var(--muted);">Cliquez la/les pièce(s) qui reviennent</div></div>`;
+    } else if (units.length === 1) {
+      unitsHtml = `<div style="font-size:10px;color:var(--muted);margin-top:4px;font-family:monospace;">${units[0].barcode}</div>`;
+    } else if (it.qty > 1) {
+      unitsHtml = `<div style="display:flex;align-items:center;gap:8px;margin-top:6px;" onclick="event.stopPropagation()">
+          <button type="button" onclick="stepReturnQty('${key}',-1)" style="width:26px;height:26px;border-radius:6px;border:1px solid var(--border);background:transparent;color:inherit;cursor:pointer;">−</button>
+          <span style="font-size:13px;font-weight:600;">${selQty}/${it.qty}</span>
+          <button type="button" onclick="stepReturnQty('${key}',1)" style="width:26px;height:26px;border-radius:6px;border:1px solid var(--border);background:transparent;color:inherit;cursor:pointer;">+</button>
+        </div><div style="font-size:10px;color:var(--muted);font-style:italic;">aucun code-barres</div>`;
+    } else {
+      unitsHtml = `<div style="font-size:10px;color:var(--muted);margin-top:4px;font-style:italic;">aucun code-barres</div>`;
+    }
     const sizeStr = it.size ? `(${it.size})` : '';
     const imgHtml = it.image_url
       ? `<img src="${it.image_url}" style="width:80px;height:80px;border-radius:8px;object-fit:cover;">`
@@ -2573,10 +2605,8 @@ function renderReturnsGrid() {
         <div style="text-align:center;">
           <div style="font-size:13px;font-weight:500;">${(it.product_name||'').replace(/</g,'&lt;')}</div>
           <div style="font-size:11px;color:var(--muted);">${(it.color_label||'')} ${sizeStr}</div>
-          <div style="font-size:12px;margin-top:4px;">Qté: ${it.qty}</div>
-          ${(it.units && it.units.length)
-            ? `<div style="font-size:10px;color:var(--muted);margin-top:4px;font-family:monospace;line-height:1.4;">${it.units.map(u => `${u.barcode}`).join('<br>')}</div>`
-            : `<div style="font-size:10px;color:var(--muted);margin-top:4px;font-style:italic;">aucun code-barres</div>`}
+          <div style="font-size:12px;margin-top:4px;">Qté: ${it.qty}${(isSelected && it.qty > 1) ? ` · <b style="color:#d94f4e;">${selQty} en retour</b>` : ''}</div>
+          ${unitsHtml}
         </div>
         <div style="font-size:18px;">${isSelected ? '✓' : '○'}</div>
       </div>`;
@@ -2596,6 +2626,29 @@ function toggleReturn(key) {
       barcodes: (it.units || []).map(u => u.barcode),
     });
   }
+  renderReturnsGrid();
+}
+
+// One precise piece among several identical ones.
+function toggleReturnUnit(key, barcode) {
+  const it = returnsItemsCache.find(x => `${x.variant_id}|${x.size}` === key);
+  if (!it) return;
+  const e = returnsSelected.get(key) || {variant_id: it.variant_id, size: it.size, qty: 0, barcodes: []};
+  const i = e.barcodes.indexOf(barcode);
+  if (i >= 0) e.barcodes.splice(i, 1); else e.barcodes.push(barcode);
+  e.qty = e.barcodes.length;
+  if (e.qty === 0) returnsSelected.delete(key); else returnsSelected.set(key, e);
+  renderReturnsGrid();
+}
+
+// Several identical pieces WITHOUT barcodes: how many come back.
+function stepReturnQty(key, d) {
+  const it = returnsItemsCache.find(x => `${x.variant_id}|${x.size}` === key);
+  if (!it) return;
+  const e = returnsSelected.get(key) || {variant_id: it.variant_id, size: it.size, qty: 0, barcodes: []};
+  e.qty = Math.max(0, Math.min(it.qty, e.qty + d));
+  e.barcodes = [];
+  if (e.qty === 0) returnsSelected.delete(key); else returnsSelected.set(key, e);
   renderReturnsGrid();
 }
 

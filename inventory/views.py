@@ -24774,12 +24774,21 @@ def api_exchange_source_items(request, pk):
                 units = barcodes_by_color.get(clbl, [])
         it["units"] = units
 
-    # Also check what's already been selected (if return_items already exist for this exchange)
-    selected = list(exchange.return_items.values_list("variant_id", "size"))
-    selected_set = set((vid, sz) for vid, sz in selected)
+    # Also check what's already been selected (if return_items already exist for
+    # this exchange) — HOW MANY and WHICH barcodes, so a partial return (1 of 2
+    # identical pieces) reopens as it was saved (owner 2026-12-10, #37242).
+    sel = {}
+    for ri in exchange.return_items.select_related("unit").all():
+        k = (ri.variant_id, ri.size or "")
+        d = sel.setdefault(k, {"qty": 0, "barcodes": []})
+        d["qty"] += 1
+        if ri.unit_id and ri.unit:
+            d["barcodes"].append(ri.unit.barcode)
     for it in items:
         key = (it["variant_id"], it["size"])
-        it["is_selected"] = key in selected_set
+        it["is_selected"] = key in sel
+        it["selected_qty"] = sel.get(key, {}).get("qty", 0)
+        it["selected_barcodes"] = sel.get(key, {}).get("barcodes", [])
 
     return JsonResponse({
         "status": "ok",
