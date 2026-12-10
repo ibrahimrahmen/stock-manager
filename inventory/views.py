@@ -9914,7 +9914,70 @@ def _looks_like_garbage_transcript(text):
     return bool(letters) and (foreign / letters) > 0.3
 
 
-def _transcribe_voice_note(audio_url, timeout=20):
+_VOICE_PRIMER = (
+    "عسلامة، قدّاش السوم متاع الفاستة؟ نحب taille L، الكحلة ولا البيضة. "
+    "عندكم سبادري معاها؟ وقتاش توصل الكوموند؟ الليفريزون لصفاقس، "
+    "هاو النومرو متاعي. باهي يعيشك. "
+    "Mots fréquents : قدّاش، بقدّاش، السوم، الكوموند، الليفريزون، القياس، "
+    "taille S M L XL XXL، كحلة، بيضاء، رمادي، سبادري (espadrilles)، فاستة (veste)، "
+    "سروال، بول (pull)، أنسومبل (ensemble)، hoodie، jogging، Ferrari، Nike، NK، "
+    "TNF، double face، نحب، شنوّة، فمّا، موجود، وقتاش، توصل، نومرو، العنوان، "
+    "نبدّل، نرجّع، الكولي.")
+
+
+def _voice_context_hint(conv):
+    """What the customer is likely talking about — product + last messages —
+    so the transcriber hears « سبادري » after « thebha bel sbedri wela blech »
+    instead of « Spiderman » (adem_mrabeh 2026-12-10). Never raises."""
+    if conv is None:
+        return ""
+    bits = []
+    try:
+        _o = _conv_context_offer(conv)
+        if _o is not None and getattr(_o, "name", ""):
+            bits.append("Produit dont parle le client : %s." % _o.name)
+    except Exception:
+        pass
+    try:
+        _ord = _clean_conversation_messages(conv.messages or [])
+        _last = [((m.get("text") or "").strip())[:120] for m in _ord
+                 if m.get("from") in ("user", "page") and (m.get("text") or "").strip()
+                 and not (m.get("text") or "").startswith("🎤")][-4:]
+        if _last:
+            bits.append("Derniers messages : " + " / ".join(_last))
+    except Exception:
+        pass
+    return " ".join(bits)[:600]
+
+
+def _transcribe_voice_note(audio_url, timeout=20, conv=None, mid=""):
+    """Wrapper: ONE transcription per voice note. Meta delivers the same
+    message to several server processes at once and each used to transcribe it
+    separately — two different texts for one vocal (the wall showed one, luna
+    read another). The first process transcribes; the others wait for its
+    result (shared cache, keyed by the message id)."""
+    from django.core.cache import cache as _vc
+    import time as _vt
+    key = "voice_tx:%s" % mid if mid else ""
+    if key:
+        _got = _vc.get(key)
+        if _got is not None:
+            return _got
+        if not _vc.add(key + ":lock", 1, 90):
+            for _ in range(30):  # another process is on it: wait for its text
+                _vt.sleep(1)
+                _got = _vc.get(key)
+                if _got is not None:
+                    return _got
+            return ""
+    out = _transcribe_voice_note_once(audio_url, timeout=timeout,
+                                      hint_extra=_voice_context_hint(conv))
+    if key:
+        _vc.set(key, out or "", 6 * 3600)
+    return out
+
+
+def _transcribe_voice_note_once(audio_url, timeout=20, hint_extra=""):
     """Download a Meta voice-note (audio attachment) and transcribe it with
     OpenAI so luna can READ a vocal like a typed message — the transcript then
     flows through the normal decider/reply pipeline. A Tunisian/French `prompt`
@@ -9959,9 +10022,13 @@ def _transcribe_voice_note(audio_url, timeout=20):
     # A decoding hint: the audio is a Tunisian clothing-shop customer (Arabic +
     # French). It biases the model toward real ar/fr words and sharply cuts the
     # "hallucinate in Korean/Chinese on unclear audio" failure.
+    # 2026-12-10: + a sample of how customers really speak (Tunisian in Arabic
+    # script + French words), the shop's vocabulary and THIS chat's context
+    # (product + last messages) — clear vocals were coming out wrong.
     _HINT = ("Message vocal d'un client tunisien d'une boutique de vêtements, "
-             "en arabe tunisien et français : taille, couleur, livraison, "
-             "commande, adresse.")
+             "en arabe tunisien (écrit en lettres arabes) mêlé de mots français : "
+             "taille, couleur, livraison, commande, adresse. "
+             + _VOICE_PRIMER + (" " + hint_extra if hint_extra else ""))
 
     def _part(name, value):
         return (("--" + boundary + "\r\n"
@@ -16413,7 +16480,7 @@ def api_recover_vocal(request):
     if cand:
         used = cand[0]
         try:
-            transcript = _transcribe_voice_note(used["url"])
+            transcript = _transcribe_voice_note(used["url"], conv=c)
         except Exception:
             transcript = ""
     saved = False
@@ -31505,7 +31572,8 @@ def api_messenger_webhook(request):
                         _vtxt = ""
                         if not is_echo:
                             try:
-                                _vtxt = _transcribe_voice_note(_audio[0])
+                                _vtxt = _transcribe_voice_note(_audio[0], conv=conv,
+                                                               mid=mid)
                             except Exception:
                                 _vtxt = ""
                         text = ("🎤 " + _vtxt) if _vtxt else "🎤 Message vocal"
