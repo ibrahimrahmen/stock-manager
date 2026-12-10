@@ -3337,6 +3337,20 @@ def _delayed_greeting_autoreply(conv_id, page_id, sender_id, platform=""):
                 _lu = _latest_client_index(msgs)
                 if _lu < 0:
                     return
+                # He wrote AGAIN since the « Slm » (a photo, a question…): that
+                # message has its own agent (price / luna…). Step aside — the
+                # greeting used to answer first and the photo's price was then
+                # never sent (Thãmęr Mbârkæ 2026-12-10: « Slm » + photo ->
+                # « kifech najmou n3awnouk ? »).
+                _lm = msgs[_lu]
+                _lmt = (_lm.get("text") or "").lower()
+                if ([u for u in (_lm.get("images") or []) if u and u != "local"]
+                        or _lm.get("video") or _lm.get("audio")
+                        or not _is_greeting(_lmt)
+                        or "?" in _lmt or "؟" in _lmt
+                        or any(k in _lmt for k in (_PRICE_QUESTION_KWS
+                                                   + _AVAIL_QUESTION_KWS))):
+                    return
                 _prior_page = set(
                     " ".join((_m.get("text") or "").split())
                     for _m in msgs[:_lu + 1]
