@@ -146,6 +146,10 @@ class ProductUnit(models.Model):
     RETURNED      = "returned"
     EARLY_RETURN  = "early_return"  # Navex returned status "Rtn client/agence" — customer refused, en route back
     AT_DEPOT      = "at_depot"      # Navex "Retour Depot Navex" — arrived at Navex hub, waiting for our physical pickup
+    # In the system but NOT on the shelf (lost / count mismatch — owner
+    # 2026-12-10). Not sellable: excluded from stock everywhere (luna, shop,
+    # dashboards). Scanning it again (shipping / reception) brings it back.
+    MISSING       = "missing"
 
     STATUS_CHOICES = [
         (IN_STOCK,     "En stock"),
@@ -154,6 +158,7 @@ class ProductUnit(models.Model):
         (RETURNED,     "Retourné"),
         (EARLY_RETURN, "Retour anticipé"),
         (AT_DEPOT,     "Retour en dépôt Navex"),
+        (MISSING,      "Manquant"),
     ]
 
     variant = models.ForeignKey(ProductVariant, on_delete=models.PROTECT, related_name="units")
@@ -339,6 +344,8 @@ class StockMovement(models.Model):
     RETURNED     = "returned"
     EARLY_RETURN = "early_return"
     AT_DEPOT     = "at_depot"
+    MISSING      = "missing"
+    FOUND        = "found"
 
     TYPE_CHOICES = [
         (RECEIVED,     "Réception"),
@@ -347,6 +354,8 @@ class StockMovement(models.Model):
         (RETURNED,     "Retour"),
         (EARLY_RETURN, "Retour anticipé"),
         (AT_DEPOT,     "Retour en dépôt Navex"),
+        (MISSING,      "Marqué manquant"),
+        (FOUND,        "Retrouvé"),
     ]
 
     unit          = models.ForeignKey(ProductUnit, on_delete=models.PROTECT, related_name="movements")

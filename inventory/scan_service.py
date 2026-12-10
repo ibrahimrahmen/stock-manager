@@ -520,6 +520,13 @@ def _handle_unit_scan(barcode: str, user=None) -> dict:
     if OrderItem.objects.filter(order=open_order, unit=unit).exists():
         return {"status": "error", "message": f"{barcode} est déjà dans cet ordre.", "code": "ALREADY_IN_ORDER"}
 
+    # A unit marked « Manquant » that is being scanned is physically HERE:
+    # it was found -> record it, then ship it normally.
+    if unit.status == ProductUnit.MISSING:
+        unit.status = ProductUnit.IN_STOCK
+        unit.save(update_fields=["status", "updated_at"])
+        StockMovement.objects.create(unit=unit, movement_type=StockMovement.FOUND,
+                                     reference="RETROUVÉ AU SCAN EXPÉDITION", user=user)
     # in_stock and returned can both be shipped
     if unit.status not in (ProductUnit.IN_STOCK, ProductUnit.RETURNED):
         msgs = {
@@ -555,7 +562,29 @@ def handle_stock_scan(barcode: str, user=None) -> dict:
     if not parsed:
         return {"status": "error", "message": f"Format invalide : {barcode}. Attendu : CODE-COULEUR-TAILLE-NUM (ex: RLF-RED-40-001)", "code": "INVALID_FORMAT"}
 
-    if ProductUnit.objects.filter(barcode=barcode).exists():
+    _existing = ProductUnit.objects.select_related("variant__product").filter(
+        barcode=barcode).first()
+    if _existing is not None and _existing.status == ProductUnit.MISSING:
+        # A unit marked « Manquant » scanned at reception = found again.
+        with transaction.atomic():
+            _existing.status = ProductUnit.IN_STOCK
+            _existing.save(update_fields=["status", "updated_at"])
+            StockMovement.objects.create(unit=_existing,
+                                         movement_type=StockMovement.FOUND,
+                                         reference="RETROUVÉ AU SCAN STOCK", user=user)
+        _v = _existing.variant
+        return {
+            "status": "ok", "type": "received",
+            "message": f"{_v.product.name} {_v.color_label} taille {_existing.size} "
+                       f"retrouvé — remis en stock.",
+            "unit": {
+                "barcode": _existing.barcode, "size": _existing.size,
+                "product_name": _v.product.name, "color_label": _v.color_label,
+                "sell_price": str(_v.product.sell_price),
+                "image_url": _v.image.url if _v.image else None,
+            },
+        }
+    if _existing is not None:
         return {"status": "error", "message": f"Ce barcode existe déjà en base.", "code": "DUPLICATE_BARCODE"}
 
     try:

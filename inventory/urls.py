@@ -102,6 +102,9 @@ urlpatterns = [
     path("api/expense/category-detail/", views.api_expense_category_detail, name="api_expense_category_detail"),
     path("ads-spending/", views.ads_dashboard, name="ads_dashboard"),
     path("products/<int:pk>/", views.product_detail, name="product_detail"),
+    # Missing units: correct a size's real count / mark one unit missing-found
+    path("api/stock/correct/", views.api_stock_correct, name="api_stock_correct"),
+    path("api/units/<str:barcode>/missing/", views.api_unit_missing, name="api_unit_missing"),
     path("api/products/<int:pk>/toggle-flag/", views.api_toggle_product_flag, name="api_toggle_product_flag"),
     path("api/products/<int:pk>/check-gaps/", views.api_check_barcode_gaps, name="api_check_barcode_gaps"),
     path("search/", views.search, name="search"),

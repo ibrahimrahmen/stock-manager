@@ -125,6 +125,25 @@
     .us-shipped{background:var(--blue-bg);color:var(--blue);}
     .us-paid{background:var(--purple-bg);color:var(--purple);}
     .us-returned{background:var(--red-bg);color:var(--red);}
+    .us-missing{background:rgba(245,166,35,0.16);color:#c77d00;}
+    .sz-miss{font-size:10px;font-weight:700;color:#c77d00;margin-top:2px;white-space:nowrap;}
+    .fix-btn{margin-top:6px;width:100%;font-size:12px;padding:6px 10px;border-radius:8px;border:0.5px solid #f0c674;background:rgba(245,166,35,0.10);color:#c77d00;cursor:pointer;font-family:inherit;font-weight:600;}
+    .fix-btn:hover{background:rgba(245,166,35,0.22);}
+    .miss-btn{background:transparent;border:0.5px solid var(--border);cursor:pointer;font-size:11px;padding:3px 8px;border-radius:6px;color:var(--muted);font-family:inherit;white-space:nowrap;}
+    .miss-btn:hover{color:#c77d00;border-color:#f0c674;}
+    .miss-btn.found{color:var(--green);border-color:#a3dfc5;}
+    #fix-modal{position:fixed;inset:0;background:rgba(0,0,0,.55);display:none;align-items:center;justify-content:center;z-index:100;padding:16px;}
+    #fix-modal.show{display:flex;}
+    .fix-box{background:var(--surface,#fff);color:var(--text);border-radius:14px;padding:18px;width:100%;max-width:420px;max-height:90vh;overflow:auto;box-shadow:0 10px 40px rgba(0,0,0,.3);}
+    .fix-box h3{font-size:17px;margin-bottom:4px;}
+    .fix-box p{font-size:12.5px;color:var(--muted);line-height:1.45;margin-bottom:12px;}
+    .fix-row{display:grid;grid-template-columns:60px 1fr 90px;gap:10px;align-items:center;padding:7px 0;border-bottom:0.5px solid var(--border);font-size:14px;}
+    .fix-row input{width:100%;padding:7px 8px;border-radius:8px;border:0.5px solid var(--border);background:var(--bg);color:var(--text);font:inherit;font-size:15px;text-align:center;}
+    .fix-row .sys{color:var(--muted);font-size:12.5px;}
+    .fix-actions{display:flex;gap:8px;margin-top:14px;}
+    .fix-actions button{flex:1;padding:10px;border-radius:9px;border:none;font:inherit;font-weight:600;cursor:pointer;}
+    .fix-save{background:#c77d00;color:#fff;} .fix-cancel{background:var(--bg);color:var(--text);border:0.5px solid var(--border)!important;}
+    #fix-result{font-size:12.5px;margin-top:10px;line-height:1.5;white-space:pre-line;}
 .version-filter{display:flex;gap:8px;flex-wrap:wrap;margin:0 0 18px 0;}
 .stock-hist-toggle{display:inline-flex;align-items:center;gap:8px;margin:20px 0 8px 0;background:var(--surface2);border:0.5px solid var(--border);color:var(--muted);border-radius:10px;padding:9px 14px;font-family:inherit;font-size:13px;font-weight:600;cursor:pointer;}
 .stock-hist-toggle:hover{color:var(--text);background:var(--border);}
@@ -201,6 +220,9 @@
     {% if at_depot_total %}
     <span style="color:#5090e0;">🏬 En dépôt Navex : {{ at_depot_total }}</span>
     {% endif %}
+    {% if missing_total %}
+    <span style="color:#c77d00;" title="Dans le système mais pas en rayon — pas vendables, luna ne les propose pas">❓ Manquant : {{ missing_total }}</span>
+    {% endif %}
   </div>
   <div style="display:flex;gap:20px;align-items:flex-start;flex-wrap:wrap;">
   <div class="variants-grid" style="flex:1;min-width:240px;">
@@ -217,10 +239,14 @@
         <div class="size-grid">
           {% for size, count in vd.size_map.items %}
           {% with forecast=vd.size_forecasts|get_item:size %}
+          {% with miss=vd.missing_map|get_item:size %}
           <div class="size-chip {% if count > 0 %}has{% endif %} {% if count == 0 %}out{% elif forecast.is_triggered %}low-forecast{% endif %}"
-            title="{% if count == 0 %}Rupture de stock{% elif forecast.daily_rate > 0 %}~{{ forecast.daily_rate }}/jour · {{ forecast.days_of_cover }}j de stock{% else %}Aucune vente récente{% endif %}">
+            data-size="{{ size }}" data-count="{{ count }}" data-missing="{{ miss|default:0 }}"
+            title="{% if count == 0 %}Rupture de stock{% elif forecast.daily_rate > 0 %}~{{ forecast.daily_rate }}/jour · {{ forecast.days_of_cover }}j de stock{% else %}Aucune vente récente{% endif %}{% if miss %} · {{ miss }} manquant(s){% endif %}">
             <span class="sz-n">{{ count }}</span>
             <span class="sz-l">{{ size }}</span>
+            {% if miss %}<span class="sz-miss">❓{{ miss }}</span>{% endif %}
+          {% endwith %}
             {% if count == 0 %}<span class="sz-warn" title="Rupture de stock">!</span>{% elif forecast.is_triggered %}<span class="sz-warn" title="Stock bas — environ {{ forecast.days_of_cover }} jours">⚠</span>{% endif %}
           </div>
           {% endwith %}
@@ -233,6 +259,12 @@
         <button class="vcheck-btn" onclick="checkGaps({{ vd.variant.product_id }}, {{ vd.variant.pk }})" title="Vérifier les barcodes manquants">
           🔍 Vérifier
         </button>
+        {% if can_edit_stock %}
+        <button class="fix-btn" type="button" data-vids="{{ vd.variant_ids|join:',' }}" data-color="{{ vd.variant.color_label }}"
+          onclick="openFix(this)" title="Le stock réel ne correspond pas ? Saisissez ce que vous avez vraiment en rayon">
+          ✏️ Corriger le stock
+        </button>
+        {% endif %}
       </div>
     </div>
     {% endfor %}
@@ -250,6 +282,7 @@
       <button class="fbtn" onclick="setFilter('shipped',this)">Expédié</button>
       <button class="fbtn" onclick="setFilter('paid',this)">Vendu</button>
       <button class="fbtn" onclick="setFilter('returned',this)">Retourné</button>
+      <button class="fbtn" onclick="setFilter('missing',this)">❓ Manquant</button>
       <button class="fbtn check-all-btn" onclick="checkGaps({{ root_product.pk }}, null, '{{ selected_version }}')" title="Vérifier les barcodes manquants pour toutes les variantes">🔍 Vérifier tout</button>
     </div>
     <div class="units-count" id="units-count">0</div>
@@ -283,7 +316,15 @@
         <td>{{ unit.size }}</td>
         <td><span class="us us-{{ unit.status }}">{{ unit.get_status_display }}</span></td>
         <td style="color:var(--muted);font-size:12px;">{{ unit.created_at|date:"d/m/Y" }}</td>
-        <td style="text-align:right;"><button class="print-unit-btn" title="Réimprimer l'étiquette QR" onclick="printUnit('{{ unit.barcode|escapejs }}')">🖨️</button></td>
+        <td style="text-align:right;white-space:nowrap;">
+          {% if can_edit_stock %}
+            {% if unit.status == "missing" %}
+            <button class="miss-btn found" type="button" onclick="unitMissing('{{ unit.barcode|escapejs }}', false, this)" title="Retrouvée : la remettre en stock">↩ Retrouvé</button>
+            {% elif unit.status == "in_stock" or unit.status == "returned" %}
+            <button class="miss-btn" type="button" onclick="unitMissing('{{ unit.barcode|escapejs }}', true, this)" title="Pas en rayon : ne plus la compter ni la vendre">❓ Manquant</button>
+            {% endif %}
+          {% endif %}
+          <button class="print-unit-btn" title="Réimprimer l'étiquette QR" onclick="printUnit('{{ unit.barcode|escapejs }}')">🖨️</button></td>
       </tr>
       {% endfor %}{% endfor %}
     </tbody>
@@ -322,6 +363,61 @@ async function toggleFlag(flag, btn) {
 var curFilter = 'all';
 var curDate = 'all';
 var COLORS = ['#1a9e6e','#1a5fa8','#d94f4e','#b87414','#6d4fc2','#e8752a','#2a9ab8','#c24f8a'];
+
+/* ---- Missing units (owner 2026-12-10) ---- */
+var _fix = null;
+function openFix(btn) {
+  var card = btn.closest('.vcard');
+  var chips = Array.from(card.querySelectorAll('.size-chip[data-size]'));
+  _fix = {vids: btn.dataset.vids.split(',').map(Number), changed: false};
+  document.getElementById('fix-title').textContent = '✏️ Corriger le stock — ' + btn.dataset.color;
+  document.getElementById('fix-rows').innerHTML = chips.map(function (c) {
+    var miss = +c.dataset.missing || 0;
+    return '<div class="fix-row"><b>' + c.dataset.size + '</b>'
+      + '<span class="sys">Système : ' + c.dataset.count + (miss ? ' · ❓' + miss + ' manquant(s)' : '') + '</span>'
+      + '<input type="number" min="0" inputmode="numeric" data-size="' + c.dataset.size + '" data-count="' + c.dataset.count
+      + '" value="' + c.dataset.count + '" aria-label="Stock réel taille ' + c.dataset.size + '"></div>';
+  }).join('');
+  document.getElementById('fix-result').textContent = '';
+  document.getElementById('fix-save').disabled = false;
+  document.getElementById('fix-modal').classList.add('show');
+}
+function closeFix() {
+  document.getElementById('fix-modal').classList.remove('show');
+  if (_fix && _fix.changed) location.reload();
+}
+async function saveFix() {
+  var inputs = Array.from(document.querySelectorAll('#fix-rows input'));
+  var todo = inputs.filter(function (i) { return i.value !== '' && +i.value !== +i.dataset.count; });
+  var out = document.getElementById('fix-result');
+  if (!todo.length) { out.textContent = 'Aucun changement.'; return; }
+  document.getElementById('fix-save').disabled = true;
+  var lines = [];
+  for (var i of todo) {
+    try {
+      var r = await fetch('/api/stock/correct/', {method: 'POST', credentials: 'include',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({variant_ids: _fix.vids, size: i.dataset.size, real: +i.value})});
+      var j = await r.json();
+      lines.push((j.status === 'ok' ? '✅ ' : '❌ ') + (j.message || 'Erreur'));
+      if (j.status === 'ok') { _fix.changed = true; i.dataset.count = j.count; }
+    } catch (e) { lines.push('❌ Taille ' + i.dataset.size + ' : erreur réseau'); }
+  }
+  out.textContent = lines.join('\n') + '\n\nluna ne proposera plus les pièces manquantes.';
+  document.getElementById('fix-save').disabled = false;
+}
+async function unitMissing(barcode, missing, btn) {
+  btn.disabled = true;
+  try {
+    var r = await fetch('/api/units/' + encodeURIComponent(barcode) + '/missing/', {method: 'POST',
+      credentials: 'include', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({missing: missing})});
+    var j = await r.json();
+    if (j.status === 'ok') { location.reload(); return; }
+    alert(j.message || 'Erreur');
+  } catch (e) { alert('Erreur réseau'); }
+  btn.disabled = false;
+}
 
 function setFilter(status, btn) {
   curFilter = status;
@@ -604,5 +700,20 @@ function pad3(n) { return String(n).padStart(3, '0'); }
   document.getElementById('lbl-overlay').addEventListener('click',function(e){ if(e.target===this) closeLabelModal(); });
 </script>
 
+<div id="fix-modal" onclick="if(event.target===this)closeFix()">
+  <div class="fix-box" role="dialog" aria-modal="true" aria-labelledby="fix-title">
+    <h3 id="fix-title">✏️ Corriger le stock</h3>
+    <p>Comptez ce que vous avez <b>vraiment en rayon</b> et tapez-le pour chaque taille.
+      S'il y en a moins que dans le système, la différence passe en <b>❓ Manquant</b> :
+      plus vendable, luna ne la propose plus. Si vous en retrouvez, remettez le bon chiffre :
+      les pièces manquantes reviennent en stock.</p>
+    <div id="fix-rows"></div>
+    <div class="fix-actions">
+      <button type="button" class="fix-cancel" onclick="closeFix()">Fermer</button>
+      <button type="button" class="fix-save" id="fix-save" onclick="saveFix()">Enregistrer</button>
+    </div>
+    <div id="fix-result"></div>
+  </div>
+</div>
 </body>
 </html>

@@ -3528,6 +3528,10 @@ def _delayed_delivery_autoreply(conv_id, page_id, sender_id, platform=""):
     threading.Thread(target=_worker, daemon=True).start()
 
 
+_PHONE_ASK_WORDS = ("numero", "numéro", "noumrou", "nomro", "num tel", "telephone",
+                    "téléphone", "رقم", "نومرو", "الهاتف", "التليفون", "تليفون")
+
+
 def _delayed_brain_autoreply(conv_id, page_id, sender_id, platform="", free=False,
                              delay=None):
     """Compute the LUNA brain reply AFTER the delay and auto-send it — used for
@@ -3593,7 +3597,24 @@ def _delayed_brain_autoreply(conv_id, page_id, sender_id, platform="", free=Fals
             # DELIBERATE HOLDS stay held — a human must handle these: a complaint/
             # refund/confused message (needs_human) or an order in progress
             # (wants_order, owned by the order agent + confirmation worker).
-            if _br and (_br.get("needs_human") or _br.get("wants_order")):
+            # EXCEPTION — order in progress but the PHONE is still missing
+            # (Hanen Ayari 2026-12-10: gave size + address in 4 messages, no
+            # phone, and nobody asked again): luna's « send us your number »
+            # IS the next step of the order -> let it go out (the repeat guard
+            # below still blocks a line already sent).
+            _ask_phone = False
+            try:
+                if (_br and _br.get("wants_order") and not _br.get("needs_human")):
+                    _rp = (_br.get("reply") or "").lower()
+                    _has_ph = any(_extract_tn_phone(m.get("text") or "")
+                                  for m in (_c.messages or [])
+                                  if m.get("from") == "user")
+                    _ask_phone = bool(_rp.strip()) and not _has_ph and any(
+                        k in _rp for k in _PHONE_ASK_WORDS)
+            except Exception:
+                _ask_phone = False
+            if _br and (_br.get("needs_human")
+                        or (_br.get("wants_order") and not _ask_phone)):
                 _brain_outcome(conv_id, "laissé au mur : %s — %s" % (
                     "besoin d'un humain" if _br.get("needs_human")
                     else "commande en cours", (_br.get("summary") or "")[:150]))
@@ -3722,7 +3743,25 @@ _TEAM_REASONS = {
     "modify": "✏️ modification / annulation",
     "unanswered": "⏳ message resté sans réponse",
     "team_talking": "🧑 l'équipe parle avec ce client — à vous de répondre",
+    "photo_request": "📸 le client veut voir une photo / vidéo",
 }
+
+# « tewrini / warini / ab3athli taswira / ورّيني / نحب نشوف … » = show me.
+_PHOTO_REQ_WORDS = (
+    "tewrini", "tewrni", "twarini", "twerni", "tewarni", "warini", "warrini",
+    "wareni", "warni", "werini", "worrini", "ab3athli taswira", "ab3athli photo",
+    "ab3athli tsawer", "ab3athli video", "ab3athli vd", "ab3ath taswira",
+    "ab3athli el taswira", "taswira svp", "photo svp", "nchouf taswira",
+    "n7eb nchouf", "nheb nchouf", "7abit nchouf", "montre-moi", "montrez-moi",
+    "envoyez-moi une photo", "envoie moi une photo", "une photo svp", "des photos",
+    "photo réelle", "vraie photo", "ورّيني", "وريني", "تورّيني", "توريني", "ورّينا",
+    "ابعثلي صورة", "ابعثلي تصويرة", "ابعثلي فيديو", "نحب نشوف", "حبيت نشوف",
+    "نشوفها", "نشوفو", "صورة حقيقية", "تصويرة حقيقية")
+
+
+def _asks_for_photo(text):
+    t = " ".join((text or "").lower().split())
+    return bool(t) and any(k in t for k in _PHOTO_REQ_WORDS)
 
 
 def _open_team_task(conv_id, code, reason="", summary="", suggestion=""):
@@ -5098,12 +5137,38 @@ def _team_active(conv, hours=None):
                 continue  # Meta's echo of one of luna's own lines
             if _thread_msg_flag(m) in ("system", "faq", "auto", "bot", "carousel"):
                 continue
+            if not _team_msg_awaits_answer(m.get("text") or ""):
+                continue  # a plain answer / the usual order-info request
             t = ts or last_ts
             if t and now - t <= lim:
                 return True
     except Exception:
         return False
     return False
+
+
+# The usual order-info request (« adresse et numéro svp ») — luna's own order
+# flow continues those; only a REAL question / choice from the team pauses her.
+_TEAM_ORDER_INFO_WORDS = ("adresse", "adress", "numero", "numéro", "noumrou",
+                          "telephone", "téléphone", "taille", "عنوان", "العنوان",
+                          "رقم", "نومرو", "القياس", "التاي")
+_TEAM_CHOICE_WORDS = (" wela ", " walla ", " wala ", " ou bien", " ou ", "thebha",
+                      "thebou", "t7ebha", "t7eb ", "t7ebou", "tebghi", "tabghi",
+                      "tfadhel", "tfadel", "ولا ", "وإلا", "والا ", "تحب", "تحبها",
+                      "تبغي", "تحبو")
+
+
+def _team_msg_awaits_answer(text):
+    """Did this TEAM message ask the customer something only the team can
+    follow up (a question / a choice / an offer) — e.g. « thebha bel sbedri
+    wela blech » ? A statement (« tissu en laine ») or the routine « adresse et
+    numéro svp » does NOT pause luna (Nizar Jamoussi / Sàîf Jàmmèlî
+    2026-12-10 were left unanswered by the first, stricter version)."""
+    t = " %s " % " ".join((text or "").lower().split())
+    if any(k in t for k in _TEAM_ORDER_INFO_WORDS) and not any(
+            k in t for k in _TEAM_CHOICE_WORDS):
+        return False
+    return "?" in t or "؟" in t or any(k in t for k in _TEAM_CHOICE_WORDS)
 
 
 def _team_calls_when(lang):
@@ -11646,6 +11711,12 @@ def api_order_add_unit(request, pk):
         unit = ProductUnit.objects.select_related("variant__product").get(barcode=barcode)
     except ProductUnit.DoesNotExist:
         return JsonResponse({"status": "error", "message": f"Unité introuvable : {barcode}"})
+    if unit.status == ProductUnit.MISSING:  # scanned = physically here: found
+        unit.status = ProductUnit.IN_STOCK
+        unit.save(update_fields=["status", "updated_at"])
+        StockMovement.objects.create(unit=unit, movement_type=StockMovement.FOUND,
+                                     reference="RETROUVÉ (ajout à un ordre)",
+                                     user=request.user)
     if unit.status not in (ProductUnit.IN_STOCK, ProductUnit.RETURNED):
         return JsonResponse({"status": "error", "message": f"{barcode} n'est pas en stock — statut : {unit.get_status_display()}"})
     if OrderItem.objects.filter(order=order, unit=unit).exists():
@@ -19323,6 +19394,126 @@ def products_list(request):
     })
 
 
+def _stock_edit_allowed(request):
+    """Who may correct stock (mark units missing / found): admins + Office +
+    Shipping — not the Messages team."""
+    return _orders_role_check(request)
+
+
+@csrf_exempt
+@login_required(login_url="/login/")
+def api_stock_correct(request):
+    """« ✏️ Corriger le stock » (owner 2026-12-10): POST {variant_ids:[..],
+    size, real} = the REAL count on the shelf for that colour + size.
+    real < system -> the difference is marked MISSING (no longer sellable;
+    luna stops offering it). real > system -> units previously marked missing
+    are restored (« retrouvé »), up to the difference. Returns the new count."""
+    if not _stock_edit_allowed(request):
+        return JsonResponse({"status": "error", "message": "Accès refusé."}, status=403)
+    if request.method != "POST":
+        return JsonResponse({"status": "error", "message": "POST requis."}, status=405)
+    from .models import log_action, AuditLog
+    try:
+        data = json.loads(request.body.decode("utf-8") or "{}")
+        vids = [int(x) for x in (data.get("variant_ids") or [])]
+        size = str(data.get("size") or "").strip()
+        real = int(data.get("real"))
+    except Exception:
+        return JsonResponse({"status": "error", "message": "Données invalides."}, status=400)
+    if not vids or not size or real < 0:
+        return JsonResponse({"status": "error", "message": "Données invalides."}, status=400)
+    sellable = (ProductUnit.IN_STOCK, ProductUnit.RETURNED)
+    with transaction.atomic():
+        units = list(ProductUnit.objects.select_for_update()
+                     .filter(variant_id__in=vids, size=size,
+                             status__in=sellable + (ProductUnit.MISSING,))
+                     .select_related("variant__product")
+                     .order_by("created_at", "id"))
+        avail = [u for u in units if u.status in sellable]
+        missing = [u for u in units if u.status == ProductUnit.MISSING]
+        system = len(avail)
+        marked = restored = 0
+        if real < system:
+            # IN_STOCK units first (returned ones were seen recently), oldest first
+            avail.sort(key=lambda u: (u.status != ProductUnit.IN_STOCK, u.created_at))
+            for u in avail[:system - real]:
+                u.status = ProductUnit.MISSING
+                u.save(update_fields=["status", "updated_at"])
+                StockMovement.objects.create(unit=u, movement_type=StockMovement.MISSING,
+                                             reference="CORRECTION STOCK", user=request.user)
+                marked += 1
+        elif real > system and missing:
+            for u in missing[:real - system]:
+                u.status = ProductUnit.IN_STOCK
+                u.save(update_fields=["status", "updated_at"])
+                StockMovement.objects.create(unit=u, movement_type=StockMovement.FOUND,
+                                             reference="CORRECTION STOCK", user=request.user)
+                restored += 1
+    new_count = system - marked + restored
+    if marked or restored:
+        try:
+            _p = units[0].variant.product.name if units else "?"
+            _c = units[0].variant.color_label if units else "?"
+            log_action(request.user, AuditLog.EDIT, request=request,
+                       description=("Correction stock %s %s taille %s : %d → %d "
+                                    "(%d marqué(s) manquant(s), %d retrouvé(s))"
+                                    % (_p, _c, size, system, new_count, marked, restored)))
+        except Exception:
+            pass
+    msg = ("Taille %s : %d → %d" % (size, system, new_count))
+    if real > new_count:
+        msg += (" — il manque encore %d pièce(s) dans le système : scannez-les en "
+                "« Ajouter stock »." % (real - new_count))
+    return JsonResponse({"status": "ok", "size": size, "before": system,
+                         "count": new_count, "marked": marked, "restored": restored,
+                         "message": msg})
+
+
+@csrf_exempt
+@login_required(login_url="/login/")
+def api_unit_missing(request, barcode):
+    """POST {missing: true|false} -> mark ONE unit « Manquant », or « Retrouvé »
+    (back in stock)."""
+    if not _stock_edit_allowed(request):
+        return JsonResponse({"status": "error", "message": "Accès refusé."}, status=403)
+    if request.method != "POST":
+        return JsonResponse({"status": "error", "message": "POST requis."}, status=405)
+    from .models import log_action, AuditLog
+    try:
+        data = json.loads(request.body.decode("utf-8") or "{}")
+    except Exception:
+        data = {}
+    want_missing = bool(data.get("missing"))
+    with transaction.atomic():
+        u = (ProductUnit.objects.select_for_update().select_related("variant__product")
+             .filter(barcode=barcode).first())
+        if u is None:
+            return JsonResponse({"status": "error", "message": "Unité introuvable."}, status=404)
+        if want_missing:
+            if u.status not in (ProductUnit.IN_STOCK, ProductUnit.RETURNED):
+                return JsonResponse({"status": "error", "message":
+                                     "Seule une unité en stock peut être marquée manquante "
+                                     "(statut actuel : %s)." % u.get_status_display()})
+            u.status = ProductUnit.MISSING
+            mt = StockMovement.MISSING
+        else:
+            if u.status != ProductUnit.MISSING:
+                return JsonResponse({"status": "error", "message": "Cette unité n'est pas manquante."})
+            u.status = ProductUnit.IN_STOCK
+            mt = StockMovement.FOUND
+        u.save(update_fields=["status", "updated_at"])
+        StockMovement.objects.create(unit=u, movement_type=mt, reference="MANUEL",
+                                     user=request.user)
+    try:
+        log_action(request.user, AuditLog.EDIT, request=request, target_unit_barcode=barcode,
+                   description="Unité %s %s" % (barcode, "marquée manquante" if want_missing
+                                                 else "retrouvée — remise en stock"))
+    except Exception:
+        pass
+    return JsonResponse({"status": "ok", "barcode": barcode, "unit_status": u.status,
+                         "label": u.get_status_display()})
+
+
 @login_required(login_url="/login/")
 def product_detail(request, pk):
     product = get_object_or_404(Product, pk=pk)
@@ -19365,15 +19556,20 @@ def product_detail(request, pk):
     for variant in variants:
         all_sizes = list(variant.units.values_list("size", flat=True).distinct())
         size_map = {s: 0 for s in all_sizes}
+        missing_map = {}
         for unit in variant.units.filter(status__in=(ProductUnit.IN_STOCK, ProductUnit.RETURNED)):
             size_map[unit.size] = size_map.get(unit.size, 0) + 1
+        for unit in variant.units.filter(status=ProductUnit.MISSING):
+            missing_map[unit.size] = missing_map.get(unit.size, 0) + 1
         size_forecasts = {s: compute_size_forecast(variant, s) for s in size_map.keys()}
         variants_data.append({
             "variant": variant,
             "size_map": size_map,
+            "missing_map": missing_map,
             "size_forecasts": size_forecasts,
             "total_stock": variant.total_stock,
             "all_units": variant.units.all(),
+            "variant_ids": [variant.id],
         })
 
     # In COMBINED ("all") mode with multiple versions, merge variants that share
@@ -19390,16 +19586,21 @@ def product_detail(request, pk):
                 merged[key] = {
                     "variant": v,                       # representative (for color/name/links)
                     "size_map": dict(vd["size_map"]),
+                    "missing_map": dict(vd["missing_map"]),
                     "size_forecasts": dict(vd["size_forecasts"]),
                     "total_stock": vd["total_stock"],
                     "all_units": list(vd["all_units"]),
                     "merged_variant_ids": [v.id],
+                    "variant_ids": [v.id],
                 }
                 order.append(key)
             else:
                 m = merged[key]
                 for s, n in vd["size_map"].items():
                     m["size_map"][s] = m["size_map"].get(s, 0) + n
+                for s, n in vd["missing_map"].items():
+                    m["missing_map"][s] = m["missing_map"].get(s, 0) + n
+                m["variant_ids"].append(v.id)
                 for s, f in vd["size_forecasts"].items():
                     m["size_forecasts"].setdefault(s, f)
                 m["total_stock"] += vd["total_stock"]
@@ -19409,6 +19610,7 @@ def product_detail(request, pk):
 
     # Stock totals for the scoped products.
     in_stock_total = returned_total = early_return_total = at_depot_total = 0
+    missing_total = 0
     for p in scope_products:
         for variant in p.variants.all():
             for unit in variant.units.all():
@@ -19420,6 +19622,8 @@ def product_detail(request, pk):
                     early_return_total += 1
                 elif unit.status == ProductUnit.AT_DEPOT:
                     at_depot_total += 1
+                elif unit.status == ProductUnit.MISSING:
+                    missing_total += 1
     available_total = in_stock_total + returned_total
 
     # Stock-added history: group the scoped products' units by the DAY they were
@@ -19468,6 +19672,8 @@ def product_detail(request, pk):
         "returned_total": returned_total,
         "early_return_total": early_return_total,
         "at_depot_total": at_depot_total,
+        "missing_total": missing_total,
+        "can_edit_stock": _stock_edit_allowed(request),
         "available_total": available_total,
         "versions": versions,
         "selected_version": sel,
@@ -31666,6 +31872,31 @@ def api_messenger_webhook(request):
                         _team_on = _team_active(conv)
                 except Exception:
                     _team_on = False
+                # The customer asks to SEE the product (a photo / video of a
+                # size or colour): luna can't send pictures, so it goes straight
+                # to the team (Hou Waida 2026-12-10: « Mislech tewrni Kaaba xxl »
+                # got « el quality mte3ha top »). A real browse request
+                # (« warini des pulls ») keeps its carousel.
+                _photo_req = False
+                try:
+                    if (not _team_on and _price_only_on and not is_echo
+                            and not _external_agent and not _reply_dup
+                            and _asks_for_photo(text or "")
+                            and not _browse_request(conv)):
+                        _photo_req = True
+                except Exception:
+                    _photo_req = False
+                if _photo_req:
+                    _bot_on = False
+                    try:
+                        _log_decision(conv.pk, text, "photo demandée", has_phone_now)
+                        _brain_outcome(conv.pk, "le client veut voir une photo — "
+                                       "à l'équipe (Messages luna)")
+                        _open_team_task(conv.pk, "photo_request",
+                                        summary="Le client demande à voir : « %s »"
+                                        % (text or "").strip()[:200])
+                    except Exception:
+                        pass
                 if _team_on:
                     _bot_on = False
                     try:
@@ -31686,7 +31917,7 @@ def api_messenger_webhook(request):
                     # a price/product inquiry — e.g. Wassim sent a product photo
                     # and only got a greeting because this required text).
                     if (not _external_agent and not is_echo and not _reply_dup
-                            and not _team_on
+                            and not _team_on and not _photo_req
                             and ((text or "").strip() or images)):
                         _dint = _classify_intent(conv)[0]
                         try:
