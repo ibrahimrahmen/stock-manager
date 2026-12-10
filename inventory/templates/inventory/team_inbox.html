@@ -1,0 +1,144 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>À traiter par l'équipe — Stock Manager</title>
+<link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0;}
+:root{
+  --bg:#0f0f0d;--surface:#1a1a17;--surface2:#222220;--border:rgba(255,255,255,0.09);
+  --text:#f0ede6;--muted:#8a887f;--green:#4ade9a;--greenbg:rgba(74,222,154,.14);
+  --amber:#f5a623;--amberbg:rgba(245,166,35,.14);--red:#f87171;--redbg:rgba(248,113,113,.14);
+  --blue:#60a5fa;--bluebg:rgba(96,165,250,.14);--purple:#c084fc;--purplebg:rgba(192,132,252,.14);
+}
+body{background:var(--bg);color:var(--text);font-family:'DM Sans',system-ui,sans-serif;font-size:14px;}
+.top{position:sticky;top:0;z-index:5;background:var(--bg);border-bottom:0.5px solid var(--border);
+  display:flex;flex-wrap:wrap;gap:10px;align-items:center;padding:12px 16px;}
+.top h1{font-size:18px;font-weight:600;}
+.count{background:var(--amberbg);color:var(--amber);padding:2px 10px;border-radius:999px;font-weight:600;font-size:13px;}
+.top .sp{flex:1;}
+.top a,.top select{color:var(--muted);font-size:13px;text-decoration:none;background:var(--surface);
+  border:0.5px solid var(--border);border-radius:8px;padding:5px 10px;}
+.intro{color:var(--muted);font-size:13px;padding:10px 16px 0;max-width:900px;line-height:1.5;}
+#list{display:grid;grid-template-columns:repeat(auto-fill,minmax(340px,1fr));gap:12px;padding:14px 16px 40px;}
+.card{background:var(--surface);border:0.5px solid var(--border);border-radius:14px;display:flex;
+  flex-direction:column;overflow:hidden;min-width:0;}
+.ch{display:flex;flex-wrap:wrap;gap:6px;align-items:center;padding:10px 12px;border-bottom:0.5px solid var(--border);}
+.nm{font-weight:600;font-size:14px;max-width:170px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.b{font-size:10.5px;padding:2px 8px;border-radius:999px;font-weight:600;}
+.b-br{background:var(--surface2);color:var(--muted);} .b-ar{background:var(--amberbg);color:var(--amber);}
+.b-ig{background:var(--purplebg);color:var(--purple);} .b-ms{background:var(--bluebg);color:var(--blue);}
+.wait{margin-left:auto;color:var(--muted);font-size:12px;} .wait.late{color:var(--red);font-weight:600;}
+.reason{padding:9px 12px 0;font-weight:600;font-size:13px;}
+.sum{padding:4px 12px 0;color:var(--muted);font-size:12.5px;line-height:1.45;}
+.ad{padding:4px 12px 0;color:var(--muted);font-size:11.5px;}
+.thread{margin:10px 12px 0;background:var(--surface2);border-radius:10px;padding:8px;display:flex;
+  flex-direction:column;gap:5px;max-height:230px;overflow-y:auto;}
+.m{max-width:85%;padding:6px 9px;border-radius:10px;font-size:13px;line-height:1.4;white-space:pre-wrap;word-break:break-word;}
+.m.u{align-self:flex-start;background:var(--surface);border:0.5px solid var(--border);}
+.m.p{align-self:flex-end;background:var(--greenbg);}
+.m .fl{display:block;font-size:10px;color:var(--muted);margin-bottom:2px;}
+.m img{max-width:150px;max-height:150px;border-radius:8px;display:block;margin-top:4px;}
+.reply{padding:10px 12px 12px;display:flex;flex-direction:column;gap:8px;margin-top:auto;}
+.reply label{font-size:11.5px;color:var(--muted);}
+textarea{width:100%;min-height:70px;resize:vertical;background:var(--bg);color:var(--text);
+  border:0.5px solid var(--border);border-radius:10px;padding:8px;font:inherit;font-size:13.5px;}
+.btns{display:flex;gap:8px;flex-wrap:wrap;}
+button{font:inherit;font-size:13px;font-weight:600;border:none;border-radius:9px;padding:8px 14px;cursor:pointer;}
+.send{background:#1f7a52;color:#fff;flex:1;} .done{background:var(--surface2);color:var(--muted);border:0.5px solid var(--border);}
+button:disabled{opacity:.5;cursor:default;}
+.empty{grid-column:1/-1;text-align:center;color:var(--muted);padding:60px 10px;font-size:15px;}
+.err{color:var(--red);font-size:12px;}
+</style>
+</head>
+<body>
+  <div class="top">
+    <h1>👥 À traiter par l'équipe</h1>
+    <span class="count" id="count">…</span>
+    <span class="sp"></span>
+    <select id="brand">
+      <option value="">Toutes les pages</option>
+      <option value="barats">Barats</option>
+      <option value="arrow">Arrow SportsWear</option>
+    </select>
+    <a href="/conversations/">💬 Mur des conversations</a>
+  </div>
+  <p class="intro">Les messages que luna a laissés à l'équipe (pas sûre, pas compris, photo non reconnue,
+    marchandage, livraison à vérifier, annulation…). Vérifiez ou corrigez sa proposition, puis
+    <b>📤 Envoyer</b> — ou <b>✓ Fait</b> si c'est déjà réglé. Une tâche disparaît aussi toute seule
+    dès que quelqu'un répond au client.</p>
+  <div id="list"><div class="empty">Chargement…</div></div>
+
+<script>
+const drafts = {};          // task id -> text being typed (kept across refreshes)
+let busy = false;
+const esc = s => String(s == null ? '' : s).replace(/[&<>"]/g,
+  c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+function ago(m){ if(m < 60) return m + ' min'; const h = Math.floor(m/60); return h < 24 ? h + ' h' : Math.floor(h/24) + ' j'; }
+function bubble(m){
+  const u = m.from === 'user';
+  const fl = u ? '' : '<span class="fl">' + (m.flag === 'faq' || m.flag === 'auto' || m.flag === 'bot' ? '🤖 luna' : '🧑 équipe') + '</span>';
+  const imgs = (m.images || []).map(s => '<img src="' + esc(s) + '" loading="lazy">').join('');
+  return '<div class="m ' + (u ? 'u' : 'p') + '">' + fl + esc(m.text) + imgs + '</div>';
+}
+function card(r){
+  const br = r.brand === 'Barats' ? '<span class="b b-br">Barats</span>' : '<span class="b b-ar">Arrow</span>';
+  const pl = r.platform === 'instagram' ? '<span class="b b-ig">IG</span>' : '<span class="b b-ms">Msg</span>';
+  const txt = (r.id in drafts) ? drafts[r.id] : (r.suggestion || '');
+  return '<div class="card" data-id="' + r.id + '">'
+    + '<div class="ch"><span class="nm">' + esc(r.name) + '</span>' + br + pl
+    + '<span class="wait' + (r.mins >= 15 ? ' late' : '') + '">⏳ ' + ago(r.mins) + '</span></div>'
+    + '<div class="reason">' + esc(r.reason) + '</div>'
+    + (r.summary ? '<div class="sum">' + esc(r.summary) + '</div>' : '')
+    + (r.ad ? '<div class="ad">📣 ' + esc(r.ad) + '</div>' : '')
+    + '<div class="thread">' + (r.thread || []).map(bubble).join('') + '</div>'
+    + '<div class="reply"><label>Réponse à envoyer (proposition de luna — modifiable)</label>'
+    + '<textarea data-id="' + r.id + '" placeholder="Écrivez la réponse au client…">' + esc(txt) + '</textarea>'
+    + '<div class="btns"><button class="send" data-id="' + r.id + '">📤 Envoyer</button>'
+    + '<button class="done" data-id="' + r.id + '">✓ Fait</button></div>'
+    + '<div class="err" data-err="' + r.id + '"></div></div></div>';
+}
+async function load(){
+  if (busy) return;
+  const ae = document.activeElement;
+  if (ae && ae.tagName === 'TEXTAREA') return;   // someone is typing: don't redraw now
+  try {
+    const br = document.getElementById('brand').value;
+    const r = await fetch('/api/team-tasks/' + (br ? '?brand=' + br : ''), {credentials: 'include'});
+    const j = await r.json(); if (j.status !== 'ok') return;
+    document.getElementById('count').textContent = j.count + ' à traiter';
+    document.title = (j.count ? '(' + j.count + ') ' : '') + "À traiter par l'équipe";
+    const list = document.getElementById('list');
+    list.innerHTML = j.rows.length ? j.rows.map(card).join('')
+      : '<div class="empty">✅ Rien à traiter — luna gère tout pour l\'instant.</div>';
+    list.querySelectorAll('.thread').forEach(t => t.scrollTop = t.scrollHeight);
+  } catch (e) {}
+}
+document.addEventListener('input', e => {
+  if (e.target.tagName === 'TEXTAREA' && e.target.dataset.id) drafts[e.target.dataset.id] = e.target.value;
+});
+document.addEventListener('click', async e => {
+  const b = e.target.closest('button[data-id]'); if (!b) return;
+  const id = b.dataset.id, isSend = b.classList.contains('send');
+  const ta = document.querySelector('textarea[data-id="' + id + '"]');
+  const text = ta ? ta.value.trim() : '';
+  const err = document.querySelector('[data-err="' + id + '"]');
+  if (isSend && !text) { err.textContent = 'Écrivez une réponse avant d\'envoyer.'; return; }
+  busy = true; b.disabled = true; err.textContent = '';
+  try {
+    const r = await fetch('/api/team-tasks/' + id + '/' + (isSend ? 'send' : 'done') + '/', {
+      method: 'POST', credentials: 'include', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(isSend ? {text} : {})});
+    const j = await r.json();
+    if (j.status === 'ok') { delete drafts[id]; const c = b.closest('.card'); if (c) c.remove(); }
+    else { err.textContent = j.message || 'Erreur'; b.disabled = false; }
+  } catch (x) { err.textContent = 'Erreur réseau'; b.disabled = false; }
+  busy = false; load();
+});
+document.getElementById('brand').onchange = load;
+load(); setInterval(load, 15000);
+</script>
+</body>
+</html>

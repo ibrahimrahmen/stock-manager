@@ -3213,6 +3213,12 @@ def _delayed_price_autoreply(conv_id, page_id, sender_id, platform=""):
                     _brain_outcome(conv_id, "prix : produits qui se ressemblent, "
                                    "photo à %s%% (< 90) — au mur pour choisir le prix"
                                    % (_vscore if _vscore is not None else "?"))
+                    _open_team_task(
+                        conv_id, "lookalike",
+                        summary="Photo proche de : " + ", ".join(
+                            "%s (%s DT)" % (o.get("name"), o.get("price"))
+                            for o in (_tr.get("price_options") or [])[:4]),
+                        suggestion=_ans)
                     return
                 _is_price_ans = (_by in ("ad", "ad_text", "fingerprint", "text")
                                  or _vision_ok)
@@ -3221,6 +3227,12 @@ def _delayed_price_autoreply(conv_id, page_id, sender_id, platform=""):
                                    "seulement à %s%% (< 90) — pas envoyé"
                                    % ((_tr.get("identified_product") or "?")[:60],
                                       _vscore if _vscore is not None else "?"))
+                    _open_team_task(
+                        conv_id, "photo_low",
+                        summary="luna pense à « %s » (%s%%) — à vérifier"
+                        % ((_tr.get("identified_product") or "?")[:60],
+                           _vscore if _vscore is not None else "?"),
+                        suggestion=_ans)
                 if _is_price_ans and _ans:
                     # AVAILABILITY lead-in (owner's rule 2026-12-03): if the
                     # customer ASKED « dispo ? / mawjoud ? / famma ? » and we have a
@@ -3276,6 +3288,9 @@ def _delayed_price_autoreply(conv_id, page_id, sender_id, platform=""):
                 if _by == "need_human" and _attempt == len(_waits) - 1:
                     _brain_outcome(conv_id, "prix : produit pas identifié avec "
                                    "certitude — au mur")
+                    _open_team_task(conv_id, "photo_unknown",
+                                    summary="Le client a envoyé une photo/vidéo : "
+                                            "produit pas reconnu automatiquement.")
                 if _by == "ask_photo" and _ans and _attempt == len(_waits) - 1:
                     # Don't nag "envoie une photo" when the customer ALREADY sent
                     # one as a STICKER (a product sticker luna just couldn't
@@ -3449,7 +3464,15 @@ def _delayed_delivery_autoreply(conv_id, page_id, sender_id, platform=""):
                 _da = {"mode": "auto",
                        "reply": _delivery_promise_tn(lang=_customer_lang(_c)) or ""}
             if _da.get("mode") != "auto":
-                return  # propose / silent -> a human sends it from the wall
+                if _da.get("mode") == "propose":
+                    _open_team_task(
+                        conv_id, "delivery",
+                        summary=("L'équipe avait déjà donné une date — le client "
+                                 "relance." if _da.get("team_timing") else
+                                 "Question livraison — commande « %s »."
+                                 % (_da.get("status") or "?")),
+                        suggestion=_da.get("reply") or "")
+                return  # propose / silent -> a human sends it
             _ans = (_da.get("reply") or "").strip()
             if not _ans:
                 return
@@ -3531,6 +3554,8 @@ def _delayed_brain_autoreply(conv_id, page_id, sender_id, platform="", free=Fals
             if free and not ((_br or {}).get("reply") or "").strip():
                 _brain_outcome(conv_id, "silence : luna n'a rien renvoyé (%s)"
                                % ((_br or {}).get("error") or "réponse vide"))
+                _open_team_task(conv_id, "luna_silent",
+                                summary=(_br or {}).get("summary") or "")
                 return
             # DELIBERATE HOLDS stay held — a human must handle these: a complaint/
             # refund/confused message (needs_human) or an order in progress
@@ -3539,6 +3564,10 @@ def _delayed_brain_autoreply(conv_id, page_id, sender_id, platform="", free=Fals
                 _brain_outcome(conv_id, "laissé au mur : %s — %s" % (
                     "besoin d'un humain" if _br.get("needs_human")
                     else "commande en cours", (_br.get("summary") or "")[:150]))
+                if _br.get("needs_human"):
+                    _open_team_task(conv_id, "needs_human",
+                                    summary=_br.get("summary") or "",
+                                    suggestion=_br.get("reply") or "")
                 return
             _ans = ((_br or {}).get("reply") or "").strip()
             # NEVER GO SILENT ON A ROUTED FAQ: luna runs on a 10s background worker
@@ -3563,6 +3592,8 @@ def _delayed_brain_autoreply(conv_id, page_id, sender_id, platform="", free=Fals
                 _brain_outcome(conv_id, "silence : luna n'a rien proposé et aucune "
                                "réponse FAQ ne correspond (%s)"
                                % ((_br or {}).get("error") or "réponse vide"))
+                _open_team_task(conv_id, "luna_silent",
+                                summary=(_br or {}).get("summary") or "")
                 return
             # SAFETY NET: the brain must NEVER collect order details (that's the
             # order agent's job, which asks only for what's missing / stays silent
@@ -3599,6 +3630,8 @@ def _delayed_brain_autoreply(conv_id, page_id, sender_id, platform="", free=Fals
                 if _already_sent_reply(_m2, _ans):
                     _brain_outcome(conv_id, "laissé au mur : luna allait répéter "
                                    "une phrase déjà envoyée — %s" % _ans[:120])
+                    _open_team_task(conv_id, "repeat",
+                                    summary=(_br or {}).get("summary") or "")
                     return
                 # luna can't SEE images: after a NEW photo/video she must never
                 # state a price (she'd assume it's the ad's product — Morsel
@@ -3609,6 +3642,8 @@ def _delayed_brain_autoreply(conv_id, page_id, sender_id, platform="", free=Fals
                     _brain_outcome(conv_id, "laissé au mur : photo/vidéo non "
                                    "identifiée, luna ne donne pas de prix — %s"
                                    % _ans[:100])
+                    _open_team_task(conv_id, "photo_price",
+                                    summary=(_br or {}).get("summary") or "")
                     return
             except Exception:
                 pass
@@ -3638,6 +3673,63 @@ def _brain_outcome(conv_id, text):
         _cc.set("brain_out:%s" % conv_id, "%s — %s" % (
             _tz.localtime(_tz.now()).strftime("%d/%m %H:%M:%S"), text), 7 * 86400)
         _cc.set("brain_out_ts:%s" % conv_id, _tm.time(), 7 * 86400)
+    except Exception:
+        pass
+
+
+_TEAM_REASONS = {
+    "needs_human": "🤔 luna a besoin de l'équipe",
+    "luna_silent": "🤐 luna n'a pas su répondre",
+    "repeat": "🔁 luna allait se répéter",
+    "photo_price": "📷 photo/vidéo non identifiée",
+    "photo_unknown": "📷 produit de la photo pas identifié",
+    "photo_low": "📷 photo reconnue mais pas sûre",
+    "lookalike": "👯 produits qui se ressemblent — choisir le prix",
+    "delivery": "🚚 livraison à vérifier",
+    "modify": "✏️ modification / annulation",
+    "unanswered": "⏳ message resté sans réponse",
+}
+
+
+def _open_team_task(conv_id, code, reason="", summary="", suggestion=""):
+    """Hand this chat to the TEAM (/equipe/): create — or refresh — its single
+    OPEN task with luna's reason, summary and suggested reply. Only for the
+    pages luna handles. Never raises (owner 2026-12-10)."""
+    try:
+        from .models import TeamTask, MessengerConversation as _MC
+        c = _MC.objects.filter(pk=conv_id).first()
+        if c is None:
+            return
+        try:
+            sp = int(MESSENGER_PAGE_TO_SALESPAGE.get(
+                str(c.page_id or ""), MESSENGER_DEFAULT_SALESPAGE))
+        except Exception:
+            sp = None
+        if sp is None or not _price_only_enabled(sp):
+            return
+        _li = _latest_client_index(c.messages or [])
+        _ct = ""
+        if _li >= 0:
+            _m = c.messages[_li]
+            _ct = ((_m.get("text") or "").strip()
+                   or ("📷 photo" if _m.get("images") else ""))
+        _reason = (reason or _TEAM_REASONS.get(code, code))[:300]
+        t = TeamTask.objects.filter(conversation_id=conv_id,
+                                    status=TeamTask.OPEN).first()
+        if t is None:
+            TeamTask.objects.create(
+                conversation_id=conv_id, sales_page_id=sp, reason_code=code[:40],
+                reason=_reason, summary=(summary or "")[:2000],
+                suggestion=(suggestion or "")[:2000], customer_text=_ct[:400])
+        else:
+            t.reason_code = code[:40]
+            t.reason = _reason
+            if summary:
+                t.summary = summary[:2000]
+            if suggestion:
+                t.suggestion = suggestion[:2000]
+            t.customer_text = _ct[:400]
+            t.save()
     except Exception:
         pass
 
@@ -3706,8 +3798,18 @@ def _reply_watchdog(max_convs=15):
                     and _warm_acked_before(c):
                 continue
             # luna already handled it (sent / held on the wall / chose silence)
+            # and it is STILL unanswered -> make sure the team sees it.
             _bts = _cc.get("brain_out_ts:%s" % c.pk)
             if _bts and _bts >= mts:
+                try:
+                    from .models import TeamTask as _TT
+                    if not _TT.objects.filter(conversation_id=c.pk,
+                                              status=_TT.OPEN).exists():
+                        _open_team_task(c.pk, "unanswered",
+                                        summary=(_cc.get("brain_out:%s" % c.pk)
+                                                 or "")[:300])
+                except Exception:
+                    pass
                 continue
             _key = "watchdog:%s:%s" % (c.pk, (m.get("mid") or li))
             if not _cc.add(_key, 1, 6 * 3600):
@@ -4651,6 +4753,12 @@ def _delayed_modify_autoreply(conv_id, page_id, sender_id, platform=""):
                            1, 3600):
                 return
             _ma = _modify_agent(_c, allow_ai=True, write_note=True)
+            if _ma.get("mode") == "propose":
+                _open_team_task(conv_id, "modify",
+                                summary=("Modification demandée : %s (commande %s)"
+                                         % (_ma.get("detail") or "?",
+                                            _ma.get("status") or "?")),
+                                suggestion=_ma.get("reply") or "")
             if _ma.get("mode") != "auto" or not (_ma.get("reply") or "").strip():
                 return
             _ans = _ma["reply"].strip()
@@ -15392,6 +15500,139 @@ def api_conv_done(request, pk):
         conv.save()
     return JsonResponse({"status": "ok", "done": (not _undo),
                          "wall_done_uc": conv.wall_done_uc})
+
+
+def _team_inbox_access(request):
+    """Who may use /equipe/: admins + the « Messages Team » + « Office »."""
+    u = request.user
+    if not u.is_authenticated:
+        return False
+    if u.is_superuser:
+        return True
+    try:
+        return u.profile.role in ("messages", "office")
+    except Exception:
+        return False
+
+
+@login_required(login_url="/login/")
+def team_inbox_page(request):
+    """« À traiter par l'équipe »: the messages luna handed to the team."""
+    if not _team_inbox_access(request):
+        return redirect("home")
+    return render(request, "inventory/team_inbox.html", {})
+
+
+@login_required(login_url="/login/")
+def api_team_tasks(request):
+    """GET: open team tasks (oldest first), each with the customer's recent
+    thread, luna's reason / summary / suggested reply. Tasks whose chat got an
+    answer meanwhile (from the wall, Meta, luna…) close themselves here.
+    ?brand=barats|arrow filters by page."""
+    if not _team_inbox_access(request):
+        return JsonResponse({"status": "error", "message": "Accès refusé."}, status=403)
+    from .models import TeamTask
+    from django.utils import timezone as _tz
+    _brand = str(request.GET.get("brand") or "").strip().lower()
+    _sp = {"barats": 3, "arrow": 2}.get(_brand)
+    qs = (TeamTask.objects.filter(status=TeamTask.OPEN)
+          .select_related("conversation").order_by("created_at"))
+    if _sp:
+        qs = qs.filter(sales_page_id=_sp)
+    now = _tz.now()
+    rows = []
+    for t in qs[:200]:
+        c = t.conversation
+        msgs = c.messages or []
+        try:
+            _wd = getattr(c, "wall_done_uc", 0) or 0
+            _li = _latest_client_index(msgs)
+            if _li >= 0 and _answered_after(msgs, _li):
+                t.status, t.done_action, t.done_at = TeamTask.DONE, "answered", now
+                t.save(update_fields=["status", "done_action", "done_at", "updated_at"])
+                continue
+            if _wd and _customer_msg_count(msgs) <= _wd:
+                t.status, t.done_action, t.done_at = TeamTask.DONE, "wall_done", now
+                t.save(update_fields=["status", "done_action", "done_at", "updated_at"])
+                continue
+        except Exception:
+            pass
+        thread = []
+        try:
+            for _m in _clean_thread_for_display(msgs)[-10:]:
+                thread.append({
+                    "from": _m.get("from", ""),
+                    "text": (_m.get("text") or "")[:400],
+                    "images": [u for u in (_m.get("images") or [])
+                               if u and u != "local"][:2],
+                    "flag": _thread_msg_flag(_m)})
+        except Exception:
+            pass
+        rows.append({
+            "id": t.id, "conv_id": c.id,
+            "name": (c.sender_name or c.sender_id or "?")[:40],
+            "brand": _brand_for_conv(c),
+            "platform": c.platform or "messenger",
+            "ad": (c.source_campaign_name or "")[:60],
+            "reason_code": t.reason_code, "reason": t.reason,
+            "summary": t.summary, "suggestion": t.suggestion,
+            "customer_text": t.customer_text,
+            "mins": int((now - t.created_at).total_seconds() // 60),
+            "thread": thread,
+        })
+    return JsonResponse({"status": "ok", "count": len(rows), "rows": rows})
+
+
+@csrf_exempt
+@login_required(login_url="/login/")
+def api_team_task_action(request, pk, action):
+    """POST send {text} -> sends it to the customer and closes the task;
+    POST done -> closes it without sending."""
+    if not _team_inbox_access(request):
+        return JsonResponse({"status": "error", "message": "Accès refusé."}, status=403)
+    if request.method != "POST":
+        return JsonResponse({"status": "error", "message": "POST requis."}, status=405)
+    import json as _json
+    from .models import TeamTask
+    from django.utils import timezone as _tz
+    t = TeamTask.objects.select_related("conversation").filter(pk=pk).first()
+    if t is None:
+        return JsonResponse({"status": "error", "message": "Tâche introuvable."}, status=404)
+    _who = (getattr(request.user, "username", "") or "")[:120]
+    if action == "send":
+        try:
+            _b = _json.loads((request.body or b"").decode("utf-8") or "{}")
+        except Exception:
+            _b = {}
+        text = (_b.get("text") or "").strip()
+        if not text:
+            return JsonResponse({"status": "error", "message": "Texte vide."}, status=400)
+        if text.startswith("{") or '"needs_human"' in text:
+            return JsonResponse({"status": "error", "message": "Texte invalide."},
+                                status=400)
+        c = t.conversation
+        ok = _messenger_send_text(str(c.page_id or ""), str(c.sender_id or ""),
+                                  text, c.platform or "")
+        if not ok:
+            return JsonResponse({"status": "error",
+                                 "message": "Échec d'envoi (Meta)."}, status=502)
+        try:
+            c.refresh_from_db(fields=["messages"])
+            mm = c.messages or []
+            mm.append({"from": "page", "text": text, "ts": "", "mid": "",
+                       "manual": True, "by_team": _who})
+            c.messages = mm
+            c.save(update_fields=["messages", "updated_at"])
+        except Exception:
+            pass
+        t.done_action = "sent"
+    elif action == "done":
+        t.done_action = "done"
+    else:
+        return JsonResponse({"status": "error", "message": "Action inconnue."}, status=400)
+    t.status, t.done_at, t.done_by = TeamTask.DONE, _tz.now(), _who
+    t.save(update_fields=["status", "done_action", "done_at", "done_by", "updated_at"])
+    return JsonResponse({"status": "ok"})
 
 
 @csrf_exempt
@@ -31405,6 +31646,15 @@ def api_messenger_webhook(request):
                                     _da = {"mode": "auto",
                                            "reply": _delivery_promise_tn(lang=_lang) or ""}
                                 _ans = _da.get("reply") or "" if _da.get("mode") == "auto" else ""
+                                if _price_only_on and _da.get("mode") == "propose":
+                                    _open_team_task(
+                                        conv.id, "delivery",
+                                        summary=("L'équipe avait déjà donné une "
+                                                 "date — le client relance."
+                                                 if _da.get("team_timing") else
+                                                 "Question livraison — commande "
+                                                 "« %s »." % (_da.get("status") or "?")),
+                                        suggestion=_da.get("reply") or "")
                         elif _dint == "modify" and _price_only_on:
                             # The customer wants to CHANGE an order he already
                             # placed (size / colour / address / cancel) before it

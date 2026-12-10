@@ -216,6 +216,11 @@ urlpatterns = [
     path("api/price-agent-test/", views.api_price_agent_test, name="api_price_agent_test"),
     # Live conversations monitor (superuser): ongoing Barats chats + agent view.
     path("conversations/", views.conversations_live_page, name="conversations_live_page"),
+    # Team inbox: messages luna handed to the team (owner 2026-12-10)
+    path("equipe/", views.team_inbox_page, name="team_inbox_page"),
+    path("api/team-tasks/", views.api_team_tasks, name="api_team_tasks"),
+    path("api/team-tasks/<int:pk>/<str:action>/", views.api_team_task_action,
+         name="api_team_task_action"),
     path("api/conversations-live/", views.api_conversations_live, name="api_conversations_live"),
     path("api/conversation-thread/<int:pk>/", views.api_conversation_thread, name="api_conversation_thread"),
     path("api/debug-conv/", views.api_debug_conv, name="api_debug_conv"),

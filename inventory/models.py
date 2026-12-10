@@ -2324,6 +2324,36 @@ class DeciderFeedback(models.Model):
         return f"{self.sender_name or self.conv_id}: {self.intent} → {self.verdict}"
 
 
+class TeamTask(models.Model):
+    """A customer message luna handed to the TEAM (not sure, didn't understand,
+    unidentified photo, look-alike prices, haggling, delivery to check,
+    cancellation…). Shown on /equipe/ with luna's reason, summary and suggested
+    reply; the team sends (or edits) the reply or marks it done. One OPEN task
+    per conversation at a time; closes by itself when someone answers."""
+    OPEN = "open"
+    DONE = "done"
+    conversation = models.ForeignKey(MessengerConversation, on_delete=models.CASCADE,
+                                     related_name="team_tasks")
+    sales_page_id = models.IntegerField(null=True, blank=True, db_index=True)
+    reason_code = models.CharField(max_length=40, blank=True, default="")
+    reason = models.CharField(max_length=300, blank=True, default="")
+    summary = models.TextField(blank=True, default="")
+    suggestion = models.TextField(blank=True, default="")
+    customer_text = models.CharField(max_length=400, blank=True, default="")
+    status = models.CharField(max_length=10, default=OPEN, db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+    updated_at = models.DateTimeField(auto_now=True)
+    done_at = models.DateTimeField(null=True, blank=True)
+    done_by = models.CharField(max_length=120, blank=True, default="")
+    done_action = models.CharField(max_length=20, blank=True, default="")
+
+    class Meta:
+        ordering = ["created_at"]
+
+    def __str__(self):
+        return f"task conv={self.conversation_id} {self.reason_code} {self.status}"
+
+
 class ExtractionShadow(models.Model):
     """TEST ONLY — luna (OpenAI) reads the same chat as Claude Haiku when an
     order is extracted from a DM, and both results are stored side by side so
