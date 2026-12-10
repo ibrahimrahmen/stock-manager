@@ -3253,6 +3253,38 @@ def _delayed_price_autoreply(conv_id, page_id, sender_id, platform=""):
                             for o in (_tr.get("price_options") or [])[:4]),
                         suggestion=_ans)
                     return
+                # PRODUCT NOT SOLD ON THIS PAGE: the photo matched a product that is
+                # not on this page's own catalogue (website-only / other page) ->
+                # never quote it, even at 95% (Medamine Benihamed 2026-12-10,
+                # Barats: screenshots of our reversible « Bombers Double Face TNF »
+                # reel (119 DT, on the page) matched the website-only « Doudoune
+                # The North Face Classic Noir » and got « 99 DT »). The team picks.
+                if _vision_ok:
+                    try:
+                        _vo = _offer_by_name((_tr.get("identified_product") or ""))
+                        if _vo is not None and not _offer_sold_on_page(_vo, _pg):
+                            _here = ", ".join(
+                                "%s (%s DT)" % (o.get("name"), o.get("price"))
+                                for o in (_tr.get("price_options") or [])[:4])
+                            _brain_outcome(conv_id, "prix : la photo ressemble à « %s » "
+                                           "qui n'est PAS vendu sur cette page — au mur"
+                                           % _vo.name[:60])
+                            # don't let luna keep talking about the wrong product
+                            try:
+                                _c.identified_offer = ""
+                                _c.save(update_fields=["identified_offer", "updated_at"])
+                            except Exception:
+                                pass
+                            _open_team_task(
+                                conv_id, "photo_other_page",
+                                summary=("La photo ressemble à « %s » (%s%%) — mais ce "
+                                         "produit n'est PAS dans le catalogue de cette "
+                                         "page. Vérifiez le bon produit.%s"
+                                         % (_vo.name[:60], _vscore,
+                                            (" Proches : " + _here) if _here else "")))
+                            return
+                    except Exception:
+                        pass
                 _is_price_ans = (_by in ("ad", "ad_text", "fingerprint", "text")
                                  or _vision_ok)
                 if _by == "vision" and not _vision_ok:
@@ -3744,6 +3776,7 @@ _TEAM_REASONS = {
     "unanswered": "⏳ message resté sans réponse",
     "team_talking": "🧑 l'équipe parle avec ce client — à vous de répondre",
     "photo_request": "📸 le client veut voir une photo / vidéo",
+    "photo_other_page": "⚠️ photo = produit d'une autre page — choisir le bon",
 }
 
 # « tewrini / warini / ab3athli taswira / ورّيني / نحب نشوف … » = show me.
@@ -6466,6 +6499,29 @@ def _capture_images_for_conv(conv):
     except Exception:
         pass
     return local, urls
+
+
+def _offer_by_name(name):
+    from .models import Offer
+    name = (name or "").strip()
+    if not name:
+        return None
+    return (Offer.objects.filter(name__iexact=name, is_active=True).first()
+            or Offer.objects.filter(name__iexact=name).first())
+
+
+def _offer_sold_on_page(offer, sales_page):
+    """Is this offer sold DIRECTLY on the chat's page? (Its website doesn't
+    count: Medamine Benihamed 2026-12-10 — the website-only « Doudoune TNF
+    Classic Noir » 99 DT was quoted for the Barats page's own « Bombers Double
+    Face TNF » 119 DT.) An offer filed under NO page counts as sold everywhere."""
+    try:
+        if sales_page is None:
+            return True
+        ids = set(offer.sales_pages.values_list("id", flat=True))
+        return (not ids) or (sales_page.id in ids)
+    except Exception:
+        return True
 
 
 def _offers_page_first(sales_page, limit=400):
