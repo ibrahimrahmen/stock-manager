@@ -4655,6 +4655,43 @@ def _exchange_agent(conv):
     return out
 
 
+_ADDRESS_ASK_WORDS = ("adresse", "adress", "l'adresse", "عنوان", "العنوان", "3onwen",
+                      "3enwen")
+
+
+def _asks_address(text):
+    t = (text or "").lower()
+    return any(k in t for k in _ADDRESS_ASK_WORDS)
+
+
+def _waiting_for_address(conv):
+    """Our LAST message asked for the address and it still hasn't come
+    (order without an address). Never raises."""
+    try:
+        last_page = None
+        for m in reversed(_clean_conversation_messages(conv.messages or [])):
+            if m.get("from") == "page" and (m.get("text") or "").strip():
+                last_page = m
+                break
+        if not last_page or not _asks_address(last_page.get("text")):
+            return False
+        po = getattr(conv, "pending_order", None) if getattr(
+            conv, "pending_order_id", None) else None
+        if po is not None:
+            return not (getattr(po, "address", "") or "").strip()
+        return not ((getattr(conv, "extracted", None) or {}).get("address") or "").strip()
+    except Exception:
+        return False
+
+
+def _address_wait_nudge(lang):
+    if lang == "fr":
+        return "Parfait 🤍 on attend votre adresse pour finaliser la commande."
+    if lang == "ar":
+        return "باهي 🤍 نستناو العنوان متاعك باش نكمّلو الكوموند."
+    return "Behi 🤍 nestannaw l'adresse mte3ek bech nkamlou el commande."
+
+
 _EXCHANGE_PHONE_ASK = {
     "tn": "Bech nal9aw commandtek 🤍 ab3athelna noumrou el téléphone eli 3adit bih "
           "el commande.",
@@ -32167,6 +32204,23 @@ def api_messenger_webhook(request):
                                         _ans = _warm_closing_text(text)
                         except Exception:
                             _react_mid = None
+                        # « Ok » while we're WAITING for his address is « ok, I'll
+                        # send it », not a goodbye (Habib Jiji 2026-12-10 got
+                        # « Avec plaisir 🤍 » and the address never came): a
+                        # short reminder instead — once; then silence.
+                        try:
+                            if (_price_only_on and _closing_now
+                                    and (_ans or _react_mid)
+                                    and _waiting_for_address(conv)):
+                                _react_mid = None
+                                _nud = _address_wait_nudge(_lang)
+                                if _already_sent_reply(conv.messages or [], _nud):
+                                    _ans = ""
+                                    _faq_fired = True  # already reminded: stay quiet
+                                else:
+                                    _ans = _nud
+                        except Exception:
+                            pass
                         # « 3andkomch modelet okhrin / des pull ? » -> OFFER
                         # CAROUSEL of the right category + season (Barats). Checked
                         # FIRST: « 3andkom » would otherwise send it to the price
@@ -33030,9 +33084,22 @@ def api_messenger_webhook(request):
                                         pass
                                 else:
                                     # Address missing -> nudge once for it + size.
+                                    # NOT if one of our last messages already asked
+                                    # for the address (Habib Jiji 2026-12-10 got
+                                    # « envoyez l'adresse » then « l'adresse, la
+                                    # taille et la couleur » — size already given).
                                     _already = any(
                                         (isinstance(m, dict) and m.get("addr_followup"))
                                         for m in (_c.messages or []))
+                                    try:
+                                        _pm = [m for m in _clean_conversation_messages(
+                                                   _c.messages or [])
+                                               if m.get("from") == "page"
+                                               and (m.get("text") or "").strip()][-3:]
+                                        if any(_asks_address(m.get("text")) for m in _pm):
+                                            _already = True
+                                    except Exception:
+                                        pass
                                     if not _already:
                                         _al = _customer_lang(_c)
                                         _ask = (MESSENGER_ASK_INFO_FR if _al == "fr"
