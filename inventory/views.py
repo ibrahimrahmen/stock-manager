@@ -8956,6 +8956,15 @@ _BROWSE_MODEL_WORDS = ("model", "modèle", "modele", "موديل", "nmoudej", "�
                        "chkel", "شكل", "collection")
 _BROWSE_COLOUR_WORDS = ("loun", "lawn", "elwen", "couleur", "color", "colour",
                         "لون", "ألوان", "الوان")
+_BROWSE_COLOUR_NAMES = ("noir", "black", "k7al", "k7el", "ka7la", "k7ol", "aswed",
+                        "blanc", "white", "abyedh", "abyadh", "beige", "kaki",
+                        "khaki", "vert", "green", "gris", "grey", "gray", "bleu",
+                        "blue", "marine", "marron", "brown", "camel", "rouge",
+                        "أكحل", "اكحل", "كحلة", "أسود", "اسود", "أبيض", "ابيض",
+                        "بيج", "كاكي", "أخضر", "اخضر", "رمادي", "أزرق", "ازرق")
+_BROWSE_EXCEPT_WORDS = ("apart", "à part", "a part", "sauf", "autre que", "pas le",
+                        "pas la", "ghir", "8ir", "men ghir", "kahaw", "except",
+                        "غير", "الا ", "إلا", "موش")
 _SEASON_SUMMER_WORDS = ("sif", "sayf", "seyf", "été", "ete ", "summer", "صيف",
                         "الصيف", "sayfi", "صيفي")
 _SEASON_WINTER_WORDS = ("chte", "chta", "chita", "hiver", "winter", "شتاء",
@@ -9054,10 +9063,28 @@ def _browse_request(conv):
             or "مقاس" in low or "قياس" in low):
         if not other:
             return None
+    # « Les modèles tactique apart le noir » (Halim Jaki Gerrard 2026-12-10, ad
+    # « Ensemble Tactique ») = the OTHER COLOURS of his set, not other models:
+    # it got the « other models » carousel twice. A colour name with an
+    # exclusion (à part / sauf / ghir / غير…) is about his product's colours.
+    if (any(_re.search(r"(?<![a-zà-ÿ])" + _re.escape(c) + r"(?![a-zà-ÿ])", low)
+            if _re.match(r"[a-z]", c) else c in low for c in _BROWSE_COLOUR_NAMES)
+            and any(k in low for k in _BROWSE_EXCEPT_WORDS)):
+        return None
     ctx = _conv_context_offer(conv)
     ctx_cat = (getattr(ctx, "category", "") or "") if ctx else ""
     if cat and cat == ctx_cat and not other:
         return None  # talking about the product he came for
+    # He names HIS product's own distinctive word (« tactique » for the
+    # Ensemble Tactique) -> he wants that product's variants, not other models.
+    if ctx is not None and not (cat and cat != ctx_cat):
+        _generic = {w for ws in _OFFER_CAT_WORDS.values() for w in ws} | {
+            "homme", "femme", "enfant", "double", "modele", "modèle", "pieces",
+            "pièces", "barats", "arrow", "nouveau", "nouvelle", "collection"}
+        for _w in _re.findall(r"[a-zà-ÿ]{5,}", (getattr(ctx, "name", "") or "").lower()):
+            if _w not in _generic and _re.search(
+                    r"(?<![a-zà-ÿ])" + _re.escape(_w[:6]), low):
+                return None
     if cat and not other:
         # « Veste w serwel w pull 99 ? » (Ahmed Cherif 2026-12-08, about the
         # Ensemble 3pcs NK) = what the SET includes, not « show me pulls » —
@@ -9207,6 +9234,17 @@ def _delayed_browse_autoreply(conv_id, page_id, sender_id, platform=""):
             cards, intro, _req = _browse_carousel_for_conv(_c)
             if not cards:
                 return  # nothing to show -> stays on the wall for the team
+            # NEVER resend the SAME carousel (Halim Jaki Gerrard 2026-12-10 got
+            # « Voici d'autres modèles » + the same cards twice): he already saw
+            # them, so his new message asks something else -> luna libre answers.
+            _ids = [c.get("offer_id") for c in cards]
+            if any(m.get("carousel") and (m.get("offers") or []) == _ids
+                   for m in msgs if m.get("from") == "page"):
+                _brain_outcome(conv_id, "carrousel déjà envoyé — luna répond "
+                               "elle-même au nouveau message")
+                _delayed_brain_autoreply(conv_id, page_id, sender_id, platform,
+                                         free=True, delay=0)
+                return
             sent_intro = _messenger_send_text(page_id, sender_id, intro, platform)
             sent_cards = _messenger_send_carousel(page_id, sender_id, cards, platform)
             if sent_intro or sent_cards:
