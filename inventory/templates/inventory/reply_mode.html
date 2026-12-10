@@ -81,7 +81,7 @@ h1{font-family:'DM Serif Display',serif;font-size:30px;}
     <div class="legend">
       <span><b>Par défaut</b> — comportement actuel (réglages serveur)</span>
       <span><b>Désactivé</b> — personne ne répond automatiquement</span>
-      <span><b>Bot interne</b> — votre système répond</span>
+      <span><b>Bot interne</b> — <b>luna</b> répond (mêmes règles que Barats), la page apparaît sur le mur et dans « Messages luna », et luna prend les commandes</span>
       <span><b>Unifunl</b> — l'agent IA externe répond</span>
       <span><b>Meta AI + capture</b> — l'IA de Facebook répond, votre système reste silencieux mais <b>extrait la commande</b></span>
       <span><b>Capture IA produit</b> — identifie le produit depuis la photo du client (photo → catalogue de la page → couleur/taille). Remplit seulement si sûr (≥70%), sinon laisse un ⚠️. Désactivé par défaut.</span>
@@ -111,7 +111,9 @@ function render(pages){
       'title="Capture IA : identifie le produit depuis la photo du client (photo → catalogue de la page → couleur). Rempli seulement si sûr (≥70%), sinon ⚠️." '+
       'onclick="setCapture('+p.sales_page+',this)"><span class="dot"></span>Capture IA produit</button>';
     return '<div class="row" id="row-'+p.sales_page+'">'+
-      '<div class="nm"><h2>'+p.name+'</h2><div class="cur">Actuel : '+(LABEL[p.mode||""]||"Par défaut")+'</div></div>'+
+      '<div class="nm"><h2>'+p.name+(p.luna?' <span style="font-size:11px;font-weight:600;color:#fff;background:#7b5cff;border-radius:999px;padding:2px 8px;vertical-align:middle;">✦ luna</span>':'')+'</h2>'+
+      '<div class="cur">Actuel : '+(LABEL[p.mode||""]||"Par défaut")+
+      (p.convs_7d!=null?' · 💬 '+p.convs_7d+' clients / 7 jours':'')+'</div></div>'+
       '<div class="seg">'+segs+'</div>'+cap+'</div>';
   }).join("");
   document.getElementById('list').innerHTML = h;

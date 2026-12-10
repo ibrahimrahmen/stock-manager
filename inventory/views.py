@@ -85,12 +85,39 @@ MESSENGER_DEFAULT_SALESPAGE = 3   # Barats (fallback for unmapped pages)
 # /conversations wall. {3} = Barats; 2 = Arrow SportsWear added 2026-12-10
 # (owner: same rules as Barats, luna answers automatically). None = all pages.
 PRICE_ONLY_SALESPAGES = {3, 2}
+# Coucou femme sells to WOMEN: luna writes to its customers in the feminine.
+FEMININE_SALESPAGES = {13}
+_LUNA_PAGES_CACHE = {"ts": 0.0, "pages": None}
+
+
+def _luna_pages():
+    """The sales pages luna handles (auto agents + wall + Messages luna):
+    Barats + Arrow always, PLUS every page whose reply mode is set to
+    « internal » (Bot interne) on the Réponses auto page — so the owner turns a
+    new page on with one click, no deploy (owner 2026-12-10: one page at a
+    time). Cached 30 s per process. Never raises."""
+    import time as _t
+    if PRICE_ONLY_SALESPAGES is None:
+        return None
+    now = _t.time()
+    if _LUNA_PAGES_CACHE["pages"] is not None and now - _LUNA_PAGES_CACHE["ts"] < 30:
+        return _LUNA_PAGES_CACHE["pages"]
+    pages = set(PRICE_ONLY_SALESPAGES)
+    try:
+        for sp in _REPLY_PAGES:
+            if (_cfg("reply_mode:%s" % sp, "") or "").strip() == "internal":
+                pages.add(int(sp))
+    except Exception:
+        pass
+    _LUNA_PAGES_CACHE.update(ts=now, pages=pages)
+    return pages
 
 
 def _price_only_enabled(sp_id):
-    """True when the price-only/silence behavior is active for this sales page."""
+    """True when luna's automatic agents run on this sales page."""
     try:
-        return PRICE_ONLY_SALESPAGES is None or int(sp_id) in PRICE_ONLY_SALESPAGES
+        _lp = _luna_pages()
+        return _lp is None or int(sp_id) in _lp
     except Exception:
         return False
 
@@ -8474,6 +8501,14 @@ def _messenger_send_text(page_id, recipient_id, text, platform="messenger"):
     """
     if platform == "whatsapp":
         return _whatsapp_send_text(recipient_id, text)
+    # Women's shop (Coucou femme): canned lines say « khouya » -> « okhti ».
+    try:
+        if (text and int(MESSENGER_PAGE_TO_SALESPAGE.get(str(page_id), 0) or 0)
+                in FEMININE_SALESPAGES):
+            text = (text.replace("khouya", "okhti").replace("Khouya", "Okhti")
+                    .replace("خويا", "أختي"))
+    except Exception:
+        pass
     import urllib.request as _ureq
     import json as _json
     token = _messenger_page_token(page_id)
@@ -12673,8 +12708,9 @@ def _barats_page_ids(sales_pages=None):
     sales page in PRICE_ONLY_SALESPAGES (Barats 3 + Arrow SportsWear 2 since
     2026-12-10). `sales_pages` narrows it (the wall's Barats / Arrow filter)."""
     ids = []
+    _lp = _luna_pages()
     _want = set(sales_pages) if sales_pages else (
-        set(PRICE_ONLY_SALESPAGES) if PRICE_ONLY_SALESPAGES is not None else None)
+        set(_lp) if _lp is not None else None)
     try:
         for pid, sp in MESSENGER_PAGE_TO_SALESPAGE.items():
             try:
@@ -12695,15 +12731,52 @@ def _conv_sales_page(conv):
     return SalesPage.objects.filter(pk=sp_id).first()
 
 
-def _brand_for_conv(conv):
-    """The shop name luna speaks for in THIS chat: « Barats » or « Arrow
-    SportsWear » (same rules, different name — owner 2026-12-10)."""
+def _brand_param_sp(q):
+    """?brand= on the wall / Messages luna: « barats », « arrow » or a sales
+    page id (« 4 ») -> that sales page id; anything else -> None (all)."""
+    q = str(q or "").strip().lower()
+    if q in ("barats", "arrow"):
+        return {"barats": 3, "arrow": 2}[q]
     try:
-        sp_id = int(MESSENGER_PAGE_TO_SALESPAGE.get(
+        return int(q) if q.isdigit() else None
+    except Exception:
+        return None
+
+
+def _luna_page_list():
+    """[{sp, name}] of the pages luna handles — for the page filters."""
+    _lp = _luna_pages() or set(_REPLY_PAGES)
+    return [{"sp": sp, "name": _REPLY_PAGES.get(sp, str(sp))}
+            for sp in sorted(_lp, key=lambda s: (s != 3, s != 2,
+                                                 _REPLY_PAGES.get(s, "")))]
+
+
+def _conv_sp_id(conv):
+    try:
+        return int(MESSENGER_PAGE_TO_SALESPAGE.get(
             str(getattr(conv, "page_id", "") or ""), MESSENGER_DEFAULT_SALESPAGE))
     except Exception:
-        sp_id = 3
-    return {2: "Arrow SportsWear"}.get(sp_id, "Barats")
+        return 3
+
+
+def _brand_for_conv(conv):
+    """The shop name luna speaks for in THIS chat (Barats, Arrow SportsWear,
+    Next Generation, Coucou femme…) — same rules, its own name (owner
+    2026-12-10)."""
+    return _REPLY_PAGES.get(_conv_sp_id(conv), "Barats")
+
+
+def _is_feminine_conv(conv):
+    """Coucou femme: the customers are women -> luna writes in the feminine."""
+    return _conv_sp_id(conv) in FEMININE_SALESPAGES
+
+
+_FEMININE_RULE = (
+    "\n\nCLIENTES = DES FEMMES (boutique pour femmes) : naadi el 7arifa « okhti », "
+    "w kallemha DIMA bel mo2annath (t3ajbek, t7ebbi, ab3athili, 9olili, enti, "
+    "« bech nwasloulek »…). 3OMREK ma t9oul « khouya » wala bel mudhakkar. "
+    "Bel 3arbi : « أختي »، « تعجبك »، « ابعثيلنا ». Bel français : « chère cliente », "
+    "accorde au féminin.")
 
 
 def _thread_msg_flag(m):
@@ -13226,7 +13299,7 @@ def _ai_decider_enabled(conv):
             return False
         sp = MESSENGER_PAGE_TO_SALESPAGE.get(
             str(getattr(conv, "page_id", "") or ""), MESSENGER_DEFAULT_SALESPAGE)
-        return int(sp) in (PRICE_ONLY_SALESPAGES or {3})
+        return _price_only_enabled(sp)
     except Exception:
         return False
 
@@ -13474,6 +13547,8 @@ def _classify_intent_ai(conv):
         _bd = _brand_for_conv(conv)
         if _bd != "Barats":
             system = system.replace("Barats", _bd)  # Arrow SportsWear chats
+        if _is_feminine_conv(conv):
+            system += _FEMININE_RULE
     except Exception:
         pass
     _prompt = "\n".join(lines[-10:])
@@ -14013,6 +14088,8 @@ def _ai_fallback_brain(conv, page=None, model=None, free=False):
         _bd = _brand_for_conv(conv)
         if _bd != "Barats":
             system = system.replace("Barats", _bd)
+        if _is_feminine_conv(conv):
+            system += _FEMININE_RULE
     except Exception:
         pass
     # Give luna the LIVE delivery delay (computed from the clock + the Navex
@@ -15030,8 +15107,8 @@ def api_conversations_live(request):
     page = SalesPage.objects.filter(pk=3).first()
     # Barats + Arrow SportsWear on ONE wall (owner 2026-12-10), with a filter:
     # ?brand=barats | arrow (empty = both).
-    _brand_q = str(request.GET.get("brand") or "").strip().lower()
-    _brand_sp = {"barats": [3], "arrow": [2]}.get(_brand_q)
+    _bsp = _brand_param_sp(request.GET.get("brand"))
+    _brand_sp = [_bsp] if _bsp else None
     pids = _barats_page_ids(sales_pages=_brand_sp)
     _sp_cache = {}
     hours = 6
@@ -15383,7 +15460,7 @@ def api_conversations_live(request):
         _ai_dec = False
     return JsonResponse({"status": "ok", "count": len(rows), "rows": rows,
                          "hours": hours, "decider_score": _score,
-                         "ai_decider": _ai_dec})
+                         "ai_decider": _ai_dec, "pages": _luna_page_list()})
 
 
 @login_required(login_url="/login/")
@@ -15571,8 +15648,7 @@ def api_team_tasks(request):
         return JsonResponse({"status": "error", "message": "Accès refusé."}, status=403)
     from .models import TeamTask
     from django.utils import timezone as _tz
-    _brand = str(request.GET.get("brand") or "").strip().lower()
-    _sp = {"barats": 3, "arrow": 2}.get(_brand)
+    _sp = _brand_param_sp(request.GET.get("brand"))
     qs = (TeamTask.objects.filter(status=TeamTask.OPEN)
           .select_related("conversation").order_by("created_at"))
     if _sp:
@@ -15626,7 +15702,8 @@ def api_team_tasks(request):
             "last_ts": last_ts,
             "thread": thread,
         })
-    return JsonResponse({"status": "ok", "count": len(rows), "rows": rows})
+    return JsonResponse({"status": "ok", "count": len(rows), "rows": rows,
+                         "pages": _luna_page_list()})
 
 
 @csrf_exempt
@@ -23492,11 +23569,33 @@ def api_reply_mode(request):
                 if mode not in ("", "off", "internal", "external", "capture"):
                     return JsonResponse({"status": "error", "message": "Mode invalide."}, status=400)
                 _set_cfg("reply_mode:%s" % sp, mode)
+                # « Bot interne » = luna handles this page (agents, wall,
+                # Messages luna) — and luna also takes its orders.
+                if mode == "internal":
+                    _set_cfg("capture_ai:%s" % sp, "on")
+                _LUNA_PAGES_CACHE.update(ts=0.0, pages=None)
         except Exception as e:
             return JsonResponse({"status": "error", "message": str(e)[:150]}, status=400)
+    # Customers who wrote in the last 7 days, per page (to pick which page
+    # luna takes over next).
+    _cnt = {}
+    try:
+        from .models import MessengerConversation as _MC
+        from django.utils import timezone as _tz
+        from datetime import timedelta as _td
+        for pid in (_MC.objects.filter(updated_at__gte=_tz.now() - _td(days=7))
+                    .values_list("page_id", flat=True)):
+            _s = MESSENGER_PAGE_TO_SALESPAGE.get(str(pid or ""))
+            if _s is not None:
+                _cnt[int(_s)] = _cnt.get(int(_s), 0) + 1
+    except Exception:
+        pass
+    _lp = _luna_pages() or set(_REPLY_PAGES)
     pages = [{"sales_page": sp, "name": nm,
               "mode": _cfg("reply_mode:%s" % sp, "") or "",
-              "capture_ai": (_cfg("capture_ai:%s" % sp, "") == "on")}
+              "capture_ai": (_cfg("capture_ai:%s" % sp, "") == "on"),
+              "luna": sp in _lp,
+              "convs_7d": _cnt.get(sp, 0)}
              for sp, nm in sorted(_REPLY_PAGES.items(), key=lambda kv: kv[1])]
     return JsonResponse({"status": "ok", "pages": pages})
 

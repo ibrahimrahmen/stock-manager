@@ -486,7 +486,7 @@ function card(r){
   const ib=r.intent_label?('<span class="ib i-'+esc(r.intent)+'">'+esc(r.intent_label)+'</span>'):'';
   const d=r.waiting?'<span class="dot"></span>':'';
   const bb=r.brand?('<span class="badge '+(r.brand==='Barats'?'b-br':'b-arrow')+'">'
-      +(r.brand==='Barats'?'Barats':'Arrow')+'</span>'):'';
+      +esc(r.brand==='Arrow SportsWear'?'Arrow':r.brand)+'</span>'):'';
   const _exp=(analyzed[r.id]||aiAnswers[r.id])?' exp':'';
   return '<div class="cv'+(r.waiting?' wait':'')+_exp+'" data-id="'+r.id+'">'
     +'<div class="cvh">'+d+'<span class="nm">'+esc(r.name)+'</span>'+bb+pb+ib+'<span class="mins">'+ago(r.mins_ago)+'</span></div>'
@@ -506,6 +506,14 @@ async function load(){
     document.getElementById('count').textContent=j.count+(_wait?' à répondre (tout)':(document.getElementById('showall').checked?' au total':' en attente'));
     document.getElementById('updated').textContent='maj '+new Date().toLocaleTimeString('fr-FR');
     setScore(j.decider_score);
+    // Page filter = every page luna handles (grows as pages are switched on).
+    { const sel=document.getElementById('brand');
+      if(sel && j.pages){ const want=['']; j.pages.forEach(p=>want.push(String(p.sp)));
+        const have=[...sel.options].map(o=>o.value==='barats'?'3':o.value==='arrow'?'2':o.value);
+        if(want.join(',')!==have.join(',')){ const cur=sel.value;
+          sel.innerHTML='<option value="">Toutes les pages</option>'+j.pages.map(p=>
+            '<option value="'+p.sp+'">'+esc(p.name)+'</option>').join('');
+          sel.value=(cur==='barats'?'3':cur==='arrow'?'2':cur); } } }
     { const _s=document.getElementById('score');
       if(_s) _s.textContent = (j.ai_decider?'🤖 décideur IA · ':'') + _s.textContent.replace(/^🤖 décideur IA · /,''); }
     // remember scroll positions of open threads

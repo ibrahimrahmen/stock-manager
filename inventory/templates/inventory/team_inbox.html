@@ -146,8 +146,6 @@ button{font:inherit;cursor:pointer;border:none;background:none;color:inherit;}
       <label class="search">🔍<input id="q" type="search" placeholder="Rechercher un client"></label>
       <div class="pills" id="pills">
         <button class="pill on" data-b="">Toutes</button>
-        <button class="pill" data-b="barats">Barats</button>
-        <button class="pill" data-b="arrow">Arrow SportsWear</button>
       </div>
     </div>
     <div class="list" id="list"><div class="side-empty">Chargement…</div></div>
@@ -329,6 +327,17 @@ async function act(kind){
   S.busy = false; document.querySelectorAll('#send,#done').forEach(b => b.disabled = false);
 }
 
+/* one filter pill per page luna handles (grows as pages are switched on) */
+function renderPills(pages){
+  const key = pages.map(p => p.sp).join(',');
+  if (key === S.pillKey) return;
+  S.pillKey = key;
+  document.getElementById('pills').innerHTML =
+    '<button class="pill' + (S.brand === '' ? ' on' : '') + '" data-b="">Toutes</button>'
+    + pages.map(p => '<button class="pill' + (String(p.sp) === S.brand ? ' on' : '') + '" data-b="' + p.sp + '">'
+      + esc(p.name) + '</button>').join('');
+}
+
 /* ---------- data ---------- */
 async function load(){
   if (S.busy) return;
@@ -337,6 +346,7 @@ async function load(){
     const j = await res.json(); if (j.status !== 'ok') return;
     S.rows = j.rows;
     j.rows.forEach(r => { S.byId[r.id] = r; });
+    renderPills(j.pages || []);
     renderList();
     const typing = document.activeElement && document.activeElement.id === 'ta';
     if (S.sel && !typing) {
