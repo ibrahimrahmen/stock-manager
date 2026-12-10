@@ -13918,6 +13918,13 @@ def _classify_intent_ai(conv):
                 continue
         if m.get("from") == "system":
             continue
+        # Facebook's « created this chat because X commented » banner is stored
+        # as a CUSTOMER line — not his words (Berkach Iyed 2026-12-10).
+        try:
+            if frm == "user" and _is_meta_system_user_text(txt):
+                continue
+        except Exception:
+            pass
         who = "CLIENT" if frm == "user" else "NOUS"
         if who == "CLIENT":
             has_client = True
@@ -13980,7 +13987,11 @@ def _classify_intent_ai(conv):
         "(« sosta kharba »), MAUVAIS article ou MAUVAISE taille LIVRÉE, taille qui "
         "ne VA PAS et il en veut une autre, ou une plainte forte du type « fih "
         "mochkla », « 3ib », « hakka ma39oulch », « khayeb barcha w n7eb "
-        "nbaddlou ». Dans le DOUTE entre un vrai défaut et un simple avis, choisis "
+        "nbaddlou ». PLAINTE / COLÈRE sur une commande déjà reçue = exchange, "
+        "JAMAIS order, même si le message contient « 3adit commande » : « mehouch "
+        "/ mehyech kima fel photo » (pas comme la photo), mauvaise qualité, "
+        "« dokhet », « 9a7ba », « ser9a », « arnaque », insultes ou malédictions "
+        "(« raby yehlekom »). Dans le DOUTE entre un vrai défaut et un simple avis, choisis "
         "exchange (un humain tranchera) — ne renvoie JAMAIS un défaut en feedback.\n"
         "feedback = le client donne juste un AVIS / une impression sur le produit "
         "reçu, SANS défaut à régler et SANS vouloir de remplacement : un éloge "
@@ -33351,12 +33362,16 @@ def api_messenger_webhook(request):
                                     _already = any(
                                         (isinstance(m, dict) and m.get("addr_followup"))
                                         for m in (_c.messages or []))
+                                    # (only an ask AFTER his latest message counts:
+                                    # hamzakhedherr 2026-12-10 replied with just his
+                                    # phone to an earlier ask and got nothing more)
                                     try:
-                                        _pm = [m for m in _clean_conversation_messages(
-                                                   _c.messages or [])
-                                               if m.get("from") == "page"
-                                               and (m.get("text") or "").strip()][-3:]
-                                        if any(_asks_address(m.get("text")) for m in _pm):
+                                        _ord = _clean_conversation_messages(_c.messages or [])
+                                        _lu = max((i for i, m in enumerate(_ord)
+                                                   if m.get("from") == "user"), default=-1)
+                                        if any(m.get("from") == "page"
+                                               and _asks_address(m.get("text"))
+                                               for m in _ord[_lu + 1:]):
                                             _already = True
                                     except Exception:
                                         pass
