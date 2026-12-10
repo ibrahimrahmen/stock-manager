@@ -476,7 +476,7 @@ def _fetch_instagram_og(url, allow_fetch=True):
     return out
 
 
-def _ad_info_for_conv(conv, allow_fetch=True):
+def _ad_info_for_conv(conv, allow_fetch=True, raw=False):
     """Cleaned price/size/delivery lines from the ad this conversation came
     from, or "" when there's no ad or nothing useful in it. allow_fetch=False =
     cache-only (no Meta network call), used by the wall feed.
@@ -485,11 +485,17 @@ def _ad_info_for_conv(conv, allow_fetch=True):
       1) the click gave us the ad id  -> fetch that ad's creative directly.
       2) the click gave only the NAME -> resolve the campaign via our own Ad
          table (campaign_id + account_id) and read its creative. This is what
-         makes 'the chat knows the ad name, so read its price' actually work."""
+         makes 'the chat knows the ad name, so read its price' actually work.
+    raw=True returns the WHOLE publication text (not only the price lines) so
+    luna can look up any detail in it (owner 2026-12-10)."""
+    def _cl(t):
+        if raw:
+            return " ".join(str(t or "").split())[:1500]
+        return _clean_ad_text(t)
     try:
         ad_id = (getattr(conv, "source_ad_id", "") or "").strip()
         if ad_id:
-            t = _clean_ad_text(_fetch_ad_text(ad_id, allow_fetch=allow_fetch))
+            t = _cl(_fetch_ad_text(ad_id, allow_fetch=allow_fetch))
             if t:
                 return t
         camp = (getattr(conv, "source_campaign_name", "")
@@ -505,7 +511,7 @@ def _ad_info_for_conv(conv, allow_fetch=True):
                 ad = (Ad.objects.filter(campaign_name__icontains=_key)
                       .exclude(campaign_id__isnull=True).first())
             if ad and ad.campaign_id:
-                _t2 = _clean_ad_text(
+                _t2 = _cl(
                     _fetch_campaign_ad_text(ad.campaign_id, ad.account_id or "",
                                             name_hint=camp, allow_fetch=allow_fetch))
                 if _t2:
@@ -515,7 +521,7 @@ def _ad_info_for_conv(conv, allow_fetch=True):
         for m in reversed(getattr(conv, "messages", None) or []):  # latest share
             if (m.get("kind") == "shared_post_caption"
                     and (m.get("text") or "").strip()):
-                return _clean_ad_text(m["text"])
+                return _cl(m["text"])
         # SHARED REEL via the 'share:<url>' path (no attachment): resolve the
         # reel link to its caption (cached). This is the m_a_l_e_k case.
         _ref = (getattr(conv, "source_ad_ref", "") or "").strip()
@@ -523,17 +529,17 @@ def _ad_info_for_conv(conv, allow_fetch=True):
             _sc = _fetch_share_caption(getattr(conv, "page_id", "") or "",
                                        _ref, allow_fetch=allow_fetch)
             if _sc:
-                return _clean_ad_text(_sc)
+                return _cl(_sc)
             # Open the shared LINK and read the publication's caption directly.
             _og = _fetch_instagram_og(_ref[len("share:"):], allow_fetch=allow_fetch)
             if _og.get("caption"):
-                return _clean_ad_text(_og["caption"])
+                return _cl(_og["caption"])
         # REEL PRICE NOTEBOOK (Solution A): a STORY reply (story:<id>) carries no
         # caption of its own, but if the SAME reel was shared earlier WITH its
         # caption we remembered it — answer from the notebook, for free.
         _nb = _reel_caption_from_book(conv)
         if _nb:
-            return _clean_ad_text(_nb)
+            return _cl(_nb)
         return ""
     except Exception:
         return ""
@@ -3715,6 +3721,7 @@ _TEAM_REASONS = {
     "delivery": "🚚 livraison à vérifier",
     "modify": "✏️ modification / annulation",
     "unanswered": "⏳ message resté sans réponse",
+    "team_talking": "🧑 l'équipe parle avec ce client — à vous de répondre",
 }
 
 
@@ -3835,6 +3842,19 @@ def _reply_watchdog(max_convs=15):
                         _open_team_task(c.pk, "unanswered",
                                         summary=(_cc.get("brain_out:%s" % c.pk)
                                                  or "")[:300])
+                except Exception:
+                    pass
+                continue
+            # The team is talking with him -> never relaunch luna; make sure
+            # the message is in « Messages luna » instead.
+            if _team_active(c):
+                try:
+                    from .models import TeamTask as _TT2
+                    if not _TT2.objects.filter(conversation_id=c.pk,
+                                               status=_TT2.OPEN).exists():
+                        _open_team_task(c.pk, "team_talking",
+                                        summary="Le client répond à l'équipe : « %s »"
+                                        % (_lt[:200] or "📷 photo"))
                 except Exception:
                     pass
                 continue
@@ -5031,6 +5051,58 @@ def _team_spoke_about_timing(conv, days=10):
         t = (m.get("text") or "").lower()
         if t and any(k in t for k in _TEAM_TIMING_WORDS):
             return True
+    return False
+
+
+def _team_active(conv, hours=None):
+    """True while a HUMAN from the team is talking with this customer: a team
+    message (typed in Meta, or sent from the wall / Messages luna) in the last
+    `hours` (config « team_pause_hours », default 2; 0 = never pause).
+    adem_mrabeh (Arrow, 2026-12-10): the team offered « bel sbedri wela blech? »,
+    the customer answered « with espadrilles, how much? » and luna quoted the
+    set's 99 DT, then « c'est noté » to « Bi Sbedri ?? ». The customer's answers
+    to the team are for the team: luna steps aside. Never raises."""
+    import time as _tm
+    try:
+        if hours is None:
+            hours = float(str(_cfg("team_pause_hours", "2") or "2").strip())
+        if hours <= 0:
+            return False
+        lim = hours * 3600
+        now = _tm.time()
+        try:
+            msgs = _clean_conversation_messages(conv.messages or [])
+        except Exception:
+            msgs = list(conv.messages or [])
+
+        def _n(t):  # Coucou's sends say « okhti » where we stored « khouya »
+            return " ".join((t or "").replace("okhti", "khouya")
+                            .replace("أختي", "خويا").split())
+        _ours = {_n(m.get("text")) for m in msgs
+                 if m.get("from") == "page" and (m.get("faq") or m.get("greeting")
+                                                  or m.get("autoreply") or m.get("bot")
+                                                  or m.get("addr_followup")
+                                                  or m.get("phonefix"))}
+        last_ts = None
+        for m in msgs:
+            ts = _parse_msg_ts(m.get("ts"))
+            if ts:
+                last_ts = ts
+            if m.get("from") != "page" or not (m.get("text") or "").strip():
+                continue
+            if (m.get("faq") or m.get("greeting") or m.get("autoreply") or m.get("bot")
+                    or m.get("reaction") or m.get("carousel")
+                    or m.get("addr_followup") or m.get("phonefix")):
+                continue
+            if _n(m.get("text")) in _ours:
+                continue  # Meta's echo of one of luna's own lines
+            if _thread_msg_flag(m) in ("system", "faq", "auto", "bot", "carousel"):
+                continue
+            t = ts or last_ts
+            if t and now - t <= lim:
+                return True
+    except Exception:
+        return False
     return False
 
 
@@ -9371,7 +9443,7 @@ def _offer_facts_line(offer, page=None):
         _p = ""
     facts = _offer_stock_facts(offer)
     cols = "; ".join("%s (%s)" % (c, ", ".join(s)) for c, s in facts) or "inconnu"
-    desc = " ".join((getattr(offer, "description", "") or "").split())[:300]
+    desc = " ".join((getattr(offer, "description", "") or "").split())[:900]
     return ("« %s » — prix %s + livraison %s DT — EN STOCK maintenant (couleur : "
             "tailles) : %s%s" % (offer.name, _p, _LIVRAISON_FEE_DT, cols,
                                  (" — description : " + desc) if desc else ""))
@@ -14151,6 +14223,27 @@ def _ai_fallback_brain(conv, page=None, model=None, free=False):
                 % _offer_facts_line(_co, _pgb))
         except Exception:
             _prod = ""
+    # THE PUBLICATION he came from (ad / shared post / reel caption), in FULL:
+    # when he asks a DETAIL our product data doesn't hold (what the set
+    # includes, an accessory, the material, a bundle offer…), luna looks it up
+    # here and in the product description (owner 2026-12-10).
+    _pub = ""
+    try:
+        _pt = _ad_info_for_conv(conv, allow_fetch=True, raw=True)
+        if _pt:
+            _pub = (
+                "TEXTE DE LA PUBLICATION (pub / post / reel que le client a vu) : "
+                "« %s »\n\n" % _pt)
+    except Exception:
+        _pub = ""
+    if _prod or _pub:
+        _pub += (
+            "DÉTAILS DU PRODUIT : si le client demande un DÉTAIL (ce que contient "
+            "l'ensemble, un accessoire inclus ou pas, la matière, une offre, un "
+            "prix avec un article en plus…), CHERCHE la réponse dans le texte de la "
+            "publication ci-dessus et dans la description du produit, et réponds "
+            "avec ce qui y est écrit. Si ce détail n'y est PAS écrit clairement, "
+            "n'invente rien : needs_human=true (l'équipe répondra).\n\n")
     # CUSTOMER MEMORY: his orders from ANY chat (a returning customer is
     # recognised; never re-ask what he already gave; « my order » = that one).
     _memb = ""
@@ -14166,7 +14259,7 @@ def _ai_fallback_brain(conv, page=None, model=None, free=False):
                 "client s'il ne demande rien sur ses commandes.\n\n")
     except Exception:
         _memb = ""
-    prompt = _memb + _pre + _prod + (("DÉLAI LIVRAISON (si le client demande QUAND ça arrive, réponds "
+    prompt = _memb + _pre + _prod + _pub + (("DÉLAI LIVRAISON (si le client demande QUAND ça arrive, réponds "
                       "EXACTEMENT par : « %s »):\n\n" % _deliv_line) if _deliv_line
                      else "") + "Conversation:\n%s\n\nJSON:" % transcript
     errbox = []
@@ -31561,11 +31654,39 @@ def api_messenger_webhook(request):
                 #                a guess. Barats only (_price_only_on).
                 # Order / product / everything else stays paused for now.
                 _faq_fired = False
+                # THE TEAM IS TALKING with this customer (a human wrote in the
+                # last 2 h): luna stays silent on this chat — his answers are for
+                # the team. The message goes to « Messages luna » so nobody misses
+                # it; the order note follow-up still runs (silently). Order
+                # capture below is unaffected.
+                _team_on = False
+                try:
+                    if (_price_only_on and not is_echo and not _external_agent
+                            and not _reply_dup and ((text or "").strip() or images)):
+                        _team_on = _team_active(conv)
+                except Exception:
+                    _team_on = False
+                if _team_on:
+                    _bot_on = False
+                    try:
+                        _log_decision(conv.pk, text, "équipe en cours", has_phone_now)
+                        _brain_outcome(conv.pk, "l'équipe parle avec ce client — "
+                                       "luna ne répond pas (Messages luna)")
+                        _open_team_task(conv.pk, "team_talking",
+                                        summary="Le client répond à l'équipe : « %s »"
+                                        % ((text or "").strip()[:200]
+                                           or "📷 photo"))
+                        if getattr(conv, "pending_order_id", None) and (text or "").strip():
+                            _delayed_postorder_followup(conv.id, page_id, sender_id,
+                                                        platform, ack=False)
+                    except Exception:
+                        pass
                 try:
                     # Fire on text OR on a PHOTO (a photo with no caption is still
                     # a price/product inquiry — e.g. Wassim sent a product photo
                     # and only got a greeting because this required text).
                     if (not _external_agent and not is_echo and not _reply_dup
+                            and not _team_on
                             and ((text or "").strip() or images)):
                         _dint = _classify_intent(conv)[0]
                         try:
