@@ -231,6 +231,15 @@
         <div class="subtitle">Consultation seule</div>
       </a>
 
+      {% if role == "messages" or role == "office" %}
+      <!-- MESSAGES LUNA → ÉQUIPE -->
+      <a href="{% url 'team_inbox_page' %}" class="bubble messages" style="text-decoration:none;color:inherit;display:block;">
+        <div class="bubble-icon">✦</div>
+        <h2>Messages luna</h2>
+        <div class="subtitle">Les clients que luna vous laisse — répondre ici</div>
+      </a>
+      {% endif %}
+
       <!-- TESTING & PRODUCTION (all members) -->
       <a href="{% url 'testing_production_page' %}" class="bubble testprod" style="text-decoration:none;color:inherit;display:block;">
         <div class="bubble-icon">🧪</div>

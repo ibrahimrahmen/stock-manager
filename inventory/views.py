@@ -15558,14 +15558,21 @@ def api_team_tasks(request):
         except Exception:
             pass
         thread = []
+        last_ts = 0
         try:
-            for _m in _clean_thread_for_display(msgs)[-10:]:
+            for _m in _clean_thread_for_display(msgs)[-40:]:
+                try:
+                    _ts = int(_parse_msg_ts(_m.get("ts")) or 0)
+                except Exception:
+                    _ts = 0
+                last_ts = max(last_ts, _ts)
                 thread.append({
                     "from": _m.get("from", ""),
-                    "text": (_m.get("text") or "")[:400],
+                    "text": (_m.get("text") or "")[:1500],
                     "images": [u for u in (_m.get("images") or [])
-                               if u and u != "local"][:2],
-                    "flag": _thread_msg_flag(_m)})
+                               if u and u != "local"][:4],
+                    "flag": _thread_msg_flag(_m),
+                    "ts": _ts})
         except Exception:
             pass
         rows.append({
@@ -15578,6 +15585,7 @@ def api_team_tasks(request):
             "summary": t.summary, "suggestion": t.suggestion,
             "customer_text": t.customer_text,
             "mins": int((now - t.created_at).total_seconds() // 60),
+            "last_ts": last_ts,
             "thread": thread,
         })
     return JsonResponse({"status": "ok", "count": len(rows), "rows": rows})
