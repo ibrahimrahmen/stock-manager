@@ -16003,7 +16003,16 @@ def api_conversations_live(request):
                 if _e is not None and (_cust_last_ts is None or _e > _cust_last_ts):
                     _cust_last_ts = _e
         last = None
-        for m in reversed(msgs):
+        # Read the CHRONOLOGICAL thread (deduped + sorted), not the raw stored
+        # order: old history fetched later (Graph poll) is appended AFTER
+        # today's messages, so the raw « last » was a months-old customer
+        # « prix » and an answered chat showed as waiting (Mô Hamed HM
+        # 2026-12-11: answered in 28 s, card still « à répondre »).
+        try:
+            _scan = _clean_conversation_messages(msgs)
+        except Exception:
+            _scan = msgs
+        for m in reversed(_scan):
             # SYSTEM notes (ad referral, shared-post caption, raw attachment) are
             # NOT a reply — skip them, or an appended caption note makes the wall
             # think WE spoke last and wrongly show "répondu".
@@ -24881,21 +24890,38 @@ def _clean_conversation_messages(messages):
         message)."""
     kept = []
     seen_mids = {}    # mid -> index in kept
-    page_text = {}    # normalized text -> index in kept (page messages only)
+    page_text = {}    # normalized text -> [indices in kept] (page messages only)
+    kept_t = {}       # index -> its time (own ts, else the last time before it)
+    anchor = None     # last parsed timestamp seen, in stored order
     for m in (messages or []):
         frm = m.get("from") or "user"
         mid = (m.get("mid") or "").strip()
         norm = " ".join((m.get("text") or "").split())
         ts = m.get("ts") or ""
+        p_ts = _parse_msg_ts(ts)
+        if p_ts is not None:
+            anchor = p_ts
         j = None
         if mid and mid in seen_mids:
             j = seen_mids[mid]
         elif frm == "page" and norm and norm in page_text:
-            j = page_text[norm]
+            # Same text = the SAME send only if close in time (≤ 10 min). The
+            # same canned line sent on two different days are two messages —
+            # merging them gave today's reply the old date, so the wall showed
+            # the customer as unanswered (Mô Hamed HM 2026-12-11: « prix » today
+            # answered in 28 s, merged with the 1 Dec price line).
+            _me = p_ts if p_ts is not None else anchor
+            for _k in reversed(page_text[norm]):
+                _kt = kept_t.get(_k)
+                if _me is None or _kt is None or abs(_me - _kt) <= 600:
+                    j = _k
+                    break
         if j is not None:
             # Duplicate of something already kept: enrich it, drop this copy.
             if ts and not (kept[j].get("ts") or ""):
                 kept[j]["ts"] = ts
+                if p_ts is not None:
+                    kept_t[j] = p_ts
             if mid and not (kept[j].get("mid") or ""):
                 kept[j]["mid"] = mid
             for im in (m.get("images") or []):
@@ -24906,10 +24932,11 @@ def _clean_conversation_messages(messages):
         entry = dict(m)
         kept.append(entry)
         k = len(kept) - 1
+        kept_t[k] = p_ts if p_ts is not None else anchor
         if mid:
             seen_mids[mid] = k
         if frm == "page" and norm:
-            page_text[norm] = k
+            page_text.setdefault(norm, []).append(k)
     # Stable chronological sort: carry the last known timestamp forward so an
     # untimed line stays next to the timed line it followed.
     indexed = []
