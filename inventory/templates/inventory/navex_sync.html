@@ -192,15 +192,28 @@
     document.getElementById('section-attente').style.display = 'none';
     document.getElementById('section-verify').style.display = 'none';
 
+    // Never spin forever (2026-12-11): give up after 4 min with a clear message.
+    var ctl = ('AbortController' in window) ? new AbortController() : null;
+    var timer = ctl ? setTimeout(function(){ ctl.abort(); }, 240000) : null;
     try {
       var res = await fetch("{% url 'api_navex_sync' %}", {
-        method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'
+        method:'POST', headers:{'Content-Type':'application/json'}, body:'{}',
+        signal: ctl ? ctl.signal : undefined
       });
       var data = await res.json();
-      renderResults(data.results || []);
+      if (data.status === 'error') {
+        document.getElementById('loading').innerHTML = '<span style="color:var(--red);">' +
+          (data.message || 'Erreur Navex') + ' — réessayez dans un instant.</span>';
+      } else {
+        renderResults(data.results || []);
+      }
     } catch(e) {
-      document.getElementById('loading').innerHTML = '<span style="color:var(--red);">Erreur reseau.</span>';
+      document.getElementById('loading').innerHTML = '<span style="color:var(--red);">' +
+        (e && e.name === 'AbortError'
+          ? 'Navex ne répond pas (plus de 4 min). Réessayez dans quelques minutes.'
+          : 'Erreur réseau ou serveur — réessayez dans un instant.') + '</span>';
     }
+    if (timer) clearTimeout(timer);
     btn.disabled = false;
     btn.textContent = '🔄 Synchroniser';
   }

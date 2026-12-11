@@ -19410,24 +19410,37 @@ def api_navex_sync(request):
     )
 
     codes = [o["bordereau_barcode"] for o in orders]
-    codes_string = ", ".join(codes)
 
     try:
-        data = urllib.parse.urlencode({"codes": codes_string, "include_prix": "1"}).encode()
-        req = urllib.request.Request(
-            NAVEX_API_URL,
-            data=data,
-            method="POST"
-        )
-        req.add_header("Content-Type", "application/x-www-form-urlencoded")
-        with urllib.request.urlopen(req, timeout=15) as response:
-            import json as json_lib
-            navex_data = json_lib.loads(response.read().decode())
-
-        # Build a map of code → navex result
+        # Navex in BATCHES of 100 codes (2026-12-11: the page hung on
+        # « Synchronisation en cours… » — every CLOSED bordereau in ONE call
+        # with a 15 s timeout, then ~10 DB queries + live SMS per order).
+        import json as json_lib
         navex_map = {}
-        for result in navex_data.get("results", []):
-            navex_map[result["code"]] = result
+        for _i in range(0, len(codes), 100):
+            _chunk = [c for c in codes[_i:_i + 100] if c]
+            if not _chunk:
+                continue
+            data = urllib.parse.urlencode({"codes": ", ".join(_chunk),
+                                           "include_prix": "1"}).encode()
+            req = urllib.request.Request(NAVEX_API_URL, data=data, method="POST")
+            req.add_header("Content-Type", "application/x-www-form-urlencoded")
+            with urllib.request.urlopen(req, timeout=30) as response:
+                navex_data = json_lib.loads(response.read().decode())
+            for result in navex_data.get("results", []):
+                navex_map[result["code"]] = result
+
+        # Load every shipping order ONCE (with its v2 order, customer and
+        # units) instead of several .get() per order.
+        so_map = {s.id: s for s in (
+            ShippingOrder.objects.filter(pk__in=[o["id"] for o in orders])
+            .select_related("order", "order__customer")
+            .prefetch_related("items__unit__variant__product"))}
+        v2_by_bc = {}
+        for _vid, _vbc, _vtot in (Order.objects.filter(bordereau_barcode__in=codes)
+                                  .values_list("id", "bordereau_barcode", "total")):
+            v2_by_bc.setdefault(_vbc, (_vid, _vtot))
+        _sms_later = []  # customer SMS sent in the background, after the reply
 
         # Merge our orders with navex data
         merged = []
@@ -19447,10 +19460,12 @@ def api_navex_sync(request):
             #   AT_DEPOT → RETURNED      (we physically scan it back at our warehouse — done elsewhere)
             navex_lower = navex_etat.strip().lower()
             try:
-                so = ShippingOrder.objects.get(pk=order["id"])
+                so = so_map.get(order["id"])
+                if so is None:
+                    raise ShippingOrder.DoesNotExist
                 if navex_lower in ("rtn client/agence", "rtn client", "rtn agence", "retour anticipe", "retour anticipé"):
                     flipped = 0
-                    for item in so.items.select_related("unit"):
+                    for item in so.items.all():
                         if item.unit and item.unit.status == ProductUnit.SHIPPED:
                             item.unit.status = ProductUnit.EARLY_RETURN
                             item.unit.save(update_fields=["status", "updated_at"])
@@ -19472,7 +19487,7 @@ def api_navex_sync(request):
                     # Unit has arrived at Navex hub, waiting for our physical pickup.
                     # Flip SHIPPED and EARLY_RETURN units → AT_DEPOT.
                     flipped = 0
-                    for item in so.items.select_related("unit"):
+                    for item in so.items.all():
                         if item.unit and item.unit.status in (ProductUnit.SHIPPED, ProductUnit.EARLY_RETURN):
                             item.unit.status = ProductUnit.AT_DEPOT
                             item.unit.save(update_fields=["status", "updated_at"])
@@ -19552,7 +19567,7 @@ def api_navex_sync(request):
                         old_label = dict(Order.STATUS_CHOICES).get(linked_order.status, linked_order.status)
                         linked_order.status = new_v2_status
                         linked_order.save(update_fields=["status", "updated_at"])
-                        _maybe_send_status_sms(linked_order)
+                        _sms_later.append(linked_order.pk)
                         log_action(
                             request.user, AuditLog.STATUS_CHANGE,
                             description=f"Auto sync Navex: commande #{linked_order.id} {old_label} → "
@@ -19566,14 +19581,14 @@ def api_navex_sync(request):
                         # delivery — this may be a NEW attempt (different livreur
                         # or a later day). _maybe_send_status_sms re-sends the
                         # "en cours" SMS only in that case (livreur/day changed).
-                        _maybe_send_status_sms(linked_order)
+                        _sms_later.append(linked_order.pk)
             except ShippingOrder.DoesNotExist:
                 pass
 
             # Check if order is closed for more than 24h and not yet delivered
             if not needs_attention and not is_anomaly:
                 try:
-                    order_obj = ShippingOrder.objects.get(pk=order["id"])
+                    order_obj = so_map[order["id"]]
                     if order_obj.closed_at:
                         hours_since_close = (timezone.now() - order_obj.closed_at).total_seconds() / 3600
                         if hours_since_close > 24:
@@ -19587,23 +19602,17 @@ def api_navex_sync(request):
             # We no longer recompute from sell_price + 7 — that would double-count
             # delivery and cause spurious mismatches with Navex's price.
             try:
-                order_obj = ShippingOrder.objects.get(pk=order["id"])
-                order_items = list(order_obj.items.select_related("unit__variant__product"))
-                unit_count = len(order_items)
+                order_obj = so_map[order["id"]]
+                unit_count = len(order_obj.items.all())
                 # 'Notre total' should reflect OUR price (from our offers on the
                 # linked v2 Order), not the Navex price. Prefer the v2 Order
                 # total; fall back to the saved amount_collected only if there's
                 # no v2 order. 0 is a valid total (e.g. exchanges) — keep it.
                 our_total = None
-                _v2o = None
-                if order_obj.order_id:
-                    from .models import Order as _OV2
-                    _v2o = _OV2.objects.filter(pk=order_obj.order_id).only("total").first()
-                if _v2o is None and bc:
-                    from .models import Order as _OV2
-                    _v2o = _OV2.objects.filter(bordereau_barcode=bc).only("total").first()
-                if _v2o is not None:
-                    our_total = _v2o.total
+                if order_obj.order_id and getattr(order_obj, "order", None) is not None:
+                    our_total = order_obj.order.total
+                elif bc and bc in v2_by_bc:
+                    our_total = v2_by_bc[bc][1]
                 else:
                     our_total = order_obj.amount_collected
             except Exception:
@@ -19621,7 +19630,7 @@ def api_navex_sync(request):
             hours_late = None
             v2_order_id = None
             try:
-                order_obj2 = ShippingOrder.objects.get(pk=order["id"])
+                order_obj2 = so_map[order["id"]]
                 if order_obj2.closed_at:
                     hours_late = round((timezone.now() - order_obj2.closed_at).total_seconds() / 3600, 1)
                 # v2 Order linked to this shipping order (if any), so the barcode
@@ -19631,14 +19640,8 @@ def api_navex_sync(request):
             except Exception:
                 pass
             # Fallback: match a v2 Order by the same bordereau barcode.
-            if v2_order_id is None and bc:
-                try:
-                    from .models import Order as _OrderV2
-                    _v2 = _OrderV2.objects.filter(bordereau_barcode=bc).only("id").first()
-                    if _v2:
-                        v2_order_id = _v2.id
-                except Exception:
-                    pass
+            if v2_order_id is None and bc and bc in v2_by_bc:
+                v2_order_id = v2_by_bc[bc][0]
 
             merged.append({
                 "id": order["id"],
@@ -19661,6 +19664,16 @@ def api_navex_sync(request):
 
         # Sort: needs attention first
         merged.sort(key=lambda x: (not x["needs_attention"], x["opened_at"]))
+
+        # Customer SMS (status changes), once per order, after the main loop —
+        # same _maybe_send_status_sms rules (it only sends when the status /
+        # livreur / day really changed).
+        for _o in Order.objects.filter(pk__in=list(dict.fromkeys(_sms_later))
+                                       ).select_related("customer"):
+            try:
+                _maybe_send_status_sms(_o)
+            except Exception:
+                pass
 
         return JsonResponse({"status": "ok", "results": merged, "total": len(merged)})
 
