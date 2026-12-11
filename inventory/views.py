@@ -635,6 +635,29 @@ def _extract_ad_prices(txt):
     return prices
 
 
+def _ad_qty_ladder(txt):
+    """A quantity price list in the post — « 1 Pull ➜ 49 DT », « 2 Pulls ➜ 89
+    DT », « 3 pièces = 129 DT »… — as [(qty, word, price), …] sorted by qty,
+    or [] unless it starts at 1 with ≥ 2 rungs whose prices go UP."""
+    import re as _re
+    rungs = {}
+    for ln in str(txt or "").splitlines():
+        m = _re.search(r"(?<!\d)([1-9])\s*([A-Za-zÀ-ÿ؀-ۿ]{2,15})?\s*"
+                       r"(?:➜|→|=>|->|=|:|–|—|-|>)\s*(\d{2,4})(?:[.,]\d{3})?\s*"
+                       r"(?:dt|tnd|dinars?|د)", ln, _re.IGNORECASE)
+        if not m:
+            continue
+        q, w, p = int(m.group(1)), (m.group(2) or "").strip(), int(m.group(3))
+        if q not in rungs and 10 <= p <= 2000:
+            rungs[q] = (q, w, p)
+    lad = [rungs[k] for k in sorted(rungs)]
+    if len(lad) < 2 or lad[0][0] != 1:
+        return []
+    if any(b[2] <= a[2] for a, b in zip(lad, lad[1:])):
+        return []
+    return lad
+
+
 def _ad_price_line(conv, allow_fetch=True):
     """Price read straight from the AD COPY, even when the ad isn't linked to an
     offer. Returns 'NNN Dt + 7 dt livraison' or ''. This is how a human answers
@@ -653,6 +676,15 @@ def _ad_price_line(conv, allow_fetch=True):
                 return "%s %s Dt + %s dt livraison" % (
                     name, prices[0], _LIVRAISON_FEE_DT)
             return "%s Dt + %s dt livraison" % (prices[0], _LIVRAISON_FEE_DT)
+        # QUANTITY PRICING in the post (« 1 Pull ➜ 49 DT / 2 Pulls ➜ 89 DT /
+        # 3 Pulls ➜ 129 DT… ») is NOT ambiguous: quote the ladder (dcgjk217,
+        # Handsome 2026-12-11, got « send a photo » because 6 prices were found).
+        if len(prices) > 1:
+            _lad = _ad_qty_ladder(txt)
+            if _lad:
+                return " · ".join("%s %s Dt" % (("%d %s" % (q, w)) if w else str(q), p)
+                                  for q, w, p in _lad) \
+                    + " + %s dt livraison" % _LIVRAISON_FEE_DT
     # FALLBACK: the price is written in the ad's HEADLINE / campaign name itself
     # (« L'élégance à seulement 109 DT ! »), which the customer literally clicked.
     # Free (no Meta call) and authoritative. Only when it carries ONE price, and
@@ -8938,7 +8970,79 @@ def _messenger_send_text(page_id, recipient_id, text, platform="messenger"):
         except Exception:
             pass
         _log_send_failure(page_id, platform, _reason or str(e)[:120])
+        # The person only COMMENTED on a post (Facebook made the chat from the
+        # comment): a normal message is refused until they write to us. Meta
+        # allows ONE private reply to the comment (within 7 days) — send the
+        # same answer that way (owner 2026-12-11, Fatma Hmida « بقداش »).
+        if platform != "instagram":
+            try:
+                if _send_private_reply(page_id, recipient_id, text, token):
+                    return True
+            except Exception:
+                pass
         return False
+
+
+def _comment_id_for(page_id, sender_id):
+    """The comment that made Facebook open this chat (« …a commenté votre
+    publication… Voir le commentaire(https://facebook.com/…?comment_id=123) »),
+    or ''. Only when the customer never wrote a real message himself."""
+    import re as _re
+    try:
+        from .models import MessengerConversation as _MC
+        c = (_MC.objects.filter(page_id=str(page_id), sender_id=str(sender_id))
+             .order_by("-updated_at").first())
+        if c is None:
+            return ""
+        cid = ""
+        for m in (c.messages or []):
+            if m.get("from") != "user":
+                continue
+            t = m.get("text") or ""
+            if _is_meta_system_user_text(t):
+                mm = _re.search(r"comment_id=(\d+)", t)
+                if mm:
+                    cid = mm.group(1)
+        return cid
+    except Exception:
+        return ""
+
+
+def _send_private_reply(page_id, sender_id, text, token):
+    """Meta Private Reply: POST /me/messages with recipient.comment_id. One per
+    comment (remembered 8 days). Returns True on success."""
+    import urllib.request as _ureq
+    import json as _json
+    from django.core.cache import cache as _pc
+    cid = _comment_id_for(page_id, sender_id)
+    if not cid or not token:
+        return False
+    if not _pc.add("private_reply:%s" % cid, 1, 8 * 86400):
+        return False  # already used the one private reply for this comment
+    url = ("https://graph.facebook.com/v21.0/me/messages?access_token="
+           + _ureq.quote(token, safe=""))
+    body = _json.dumps({"recipient": {"comment_id": cid},
+                        "message": {"text": text}}).encode("utf-8")
+    try:
+        req = _ureq.Request(url, data=body, method="POST")
+        req.add_header("Content-Type", "application/json")
+        with _ureq.urlopen(req, timeout=10) as resp:
+            if resp.status == 200:
+                return True
+    except Exception as e:
+        _r = ""
+        try:
+            if hasattr(e, "read"):
+                _r = e.read().decode("utf-8", "replace")[:200]
+        except Exception:
+            pass
+        _log_send_failure(page_id, "messenger", "réponse privée au commentaire "
+                          "refusée : " + (_r or str(e)[:120]))
+    try:
+        _pc.delete("private_reply:%s" % cid)  # failed -> allow a later retry
+    except Exception:
+        pass
+    return False
 
 
 def _messenger_send_action(page_id, recipient_id, action="typing_on",
