@@ -2241,6 +2241,7 @@ _CONFIG_SECTIONS = [
         ("OPENAI_DECIDER_STRONG_MODEL", "Modèle FORT du décideur, utilisé SEULEMENT quand le rapide n'est pas sûr ('autre'). Déf. gpt-6-luna (raisonne la série de messages). Vide = gpt-6-luna.", False),
         ("OPENAI_VISION_MODEL", "Modèle GPT pour l'analyse des photos (déf. gpt-4o-mini, qui voit les images).", False),
         ("OPENAI_VISION_STRONG_MODEL", "Modèle GPT FORT pour re-vérifier une photo quand la correspondance est faible (< 90%). Déf. gpt-6.1-terra. Plus cher, utilisé seulement sur les photos douteuses.", False),
+        ("OPENAI_VISION_FINAL_MODEL", "3e et DERNIÈRE vérification photo, seulement si le 1er ET le 2e modèle sont sous 90% (ex. gpt-4o-mini : très bon sur les photos mais cher en images). Vide = pas de 3e vérification.", False),
         ("bot_use_vision", "Analyse des photos par le bot (1 = oui / 0 = non). Mettez 0 pour NE PLUS envoyer les photos clients à Claude (le bot répond en texte seulement) — c'est ce qui coûte cher.", False),
         ("ANTHROPIC_VISION_STRONG_MODEL", "Modèle fort pour les photos difficiles (déf. Sonnet, cher). Mettez claude-haiku-4-5-20251001 pour payer Haiku seulement.", False),
         ("GEMINI_API_KEY", "Clé API Gemini", True),
@@ -6339,35 +6340,59 @@ def _match_product_by_image(local_images, url_images, offers_data):
     the strong model ONLY on uncertain photos, and a low-confidence match always
     gets a second, stronger opinion before it's shown."""
     base = _match_product_by_image_once(local_images, url_images, offers_data)
+    # Escalation CHAIN (owner 2026-12-12): luna -> terra -> gpt-4o-mini. Each
+    # next model runs ONLY if the best answer so far is still weak (< 90% / not
+    # confident / no product). gpt-4o-mini is great on photos but bills images
+    # heavily (~$4.5/day as the 2nd step), so it is the LAST resort.
+    chain = []
     try:
-        strong = _vision_model_strong()
-        if strong and strong != _vision_model():
-            b = base or {}
+        for _m in (_vision_model_strong(), _vision_model_final()):
+            _m = (_m or "").strip()
+            if _m and _m != _vision_model() and _m not in chain:
+                chain.append(_m)
+    except Exception:
+        chain = []
+    best = base
+    for strong in chain:
+        try:
+            b = best or {}
             _bscore = b.get("score")
             _weak_score = (_bscore is not None and _bscore < VISION_ESCALATE_SCORE)
             needs = ((not b.get("name")) or (not b.get("confident"))
                      or _weak_score) and not b.get("_not_product")
-            if needs:
-                s = _match_product_by_image_once(
-                    local_images, url_images, offers_data, model=strong)
-                if s and s.get("name"):
-                    _sscore = s.get("score")
-                    # Take the strong model's answer when it's confident, when the
-                    # cheap model had no name, or when its correspondence score is
-                    # at least as high as the cheap one's — i.e. it didn't do worse.
-                    if (s.get("confident") or not b.get("name")
-                            or _sscore is None or _bscore is None
-                            or _sscore >= _bscore):
-                        return s
-                # Escalated, but the strong model ALSO found no match: return ITS
-                # verdict (not the cheap one's) when the cheap model had nothing,
-                # so the trace shows the photo WAS re-checked on terra (badge =
-                # terra, not luna) instead of looking like terra was never tried.
-                if s and not b.get("name"):
-                    return s
-    except Exception:
-        pass
-    return base
+            if not needs:
+                break
+            s = _match_product_by_image_once(
+                local_images, url_images, offers_data, model=strong)
+            if s and s.get("name"):
+                _sscore = s.get("score")
+                # Take the stronger model's answer when it's confident, when the
+                # previous one had no name, or when its correspondence score is at
+                # least as high — i.e. it didn't do worse.
+                if (s.get("confident") or not b.get("name")
+                        or _sscore is None or _bscore is None
+                        or _sscore >= _bscore):
+                    best = s
+                    continue
+            # Escalated, but this model ALSO found no match: keep ITS verdict
+            # when the previous one had nothing, so the trace shows the photo WAS
+            # re-checked (badge = that model).
+            if s and not b.get("name"):
+                best = s
+        except Exception:
+            continue
+    return best
+
+
+def _vision_model_final():
+    """3rd and LAST photo check, only when the first two stayed under 90%
+    (config OPENAI_VISION_FINAL_MODEL, e.g. gpt-4o-mini). '' = none. Never
+    during a test override (same model -> no escalation)."""
+    if _vision_test_override():
+        return ""
+    if not _agent_on():
+        return ""
+    return (_cfg("OPENAI_VISION_FINAL_MODEL", "") or "").strip()
 
 
 def _match_product_by_image_once(local_images, url_images, offers_data, model=None):
