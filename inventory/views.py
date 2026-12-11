@@ -13620,6 +13620,45 @@ _AI_DECIDER_INTENTS = {
 }
 
 
+_FEEDBACK_NEG_WORDS = (
+    " ama ", "mais", "ma 3ejbetnich", "ma 3jebetnich", "ma3jbetnich", "mouch kima",
+    "mehouch", "mehich", "mahouch", "khayeb", "khayba", "mochkla", "machakel",
+    "déçu", "decu", "dommage", "pas terrible", "kbir 3liya", "sghir 3liya",
+    "ضيّق", "واسع", "ما عجبتنيش", "اما ", "مشكلة", "خايب", "موش كيما")
+
+
+def _feedback_is_negative(text):
+    t = " %s " % " ".join((text or "").lower().split())
+    return any(k in t for k in _FEEDBACK_NEG_WORDS)
+
+
+def _has_received_order(conv):
+    """Has this customer actually RECEIVED an order from us (livrée / payée)?
+    Feedback only makes sense then (Nizar Mizyen 2026-12-11: « 3ejbetni barcha …
+    brabi … tay S » straight from the ad got « sorry for what you didn't like »)."""
+    try:
+        from .models import Order
+        settled = (Order.LIVREE, Order.PAYEE)
+        o = _find_order_for_conv(conv)
+        if o is None:
+            return False
+        if o.status in settled:
+            return True
+        cust = getattr(o, "customer", None)
+        return bool(cust and cust.orders.filter(status__in=settled).exists())
+    except Exception:
+        return False
+
+
+def _feedback_positive_reply(lang="tn"):
+    """Pure praise -> a warm thank-you, no apology."""
+    if lang == "fr":
+        return "Merci beaucoup 🤍 ça nous fait vraiment plaisir que ça vous plaise !"
+    if lang == "ar":
+        return "برشا يعيشك 🤍 فرحانين برشا اللي عجبتك!"
+    return "Barcha 3aychek 🤍 ferhanin barcha eli 3ejbetek !"
+
+
 def _feedback_reply_tn(lang="tn"):
     """Gracious acknowledgement when a customer gives an OPINION about the product
     (praise and/or a complaint) WITHOUT asking to return/exchange — thank them,
@@ -14112,7 +14151,12 @@ def _classify_intent_ai(conv):
         "(« raby yehlekom »). Dans le DOUTE entre un vrai défaut et un simple avis, choisis "
         "exchange (un humain tranchera) — ne renvoie JAMAIS un défaut en feedback.\n"
         "feedback = le client donne juste un AVIS / une impression sur le produit "
-        "reçu, SANS défaut à régler et SANS vouloir de remplacement : un éloge "
+        "qu'il a DÉJÀ REÇU (une commande livrée), SANS défaut à régler et SANS "
+        "vouloir de remplacement. ATTENTION : « 3ejbetni barcha » sur la PUB / la "
+        "photo AVANT d'avoir commandé = de l'INTÉRÊT (price / order / other), "
+        "JAMAIS feedback ; et un client qui SUPPLIE (« brabi », « bras omek », "
+        "« yarham waldik », « dhroufi », « 3awnni ») veut l'article gratuit ou "
+        "moins cher = other. Un éloge sur l'article reçu "
         "(« qualité top », « raw3a », « 3jebni »), ou une petite réserve de GOÛT "
         "du type « 3ejbetni AMA… » (je l'aime bien MAIS une petite remarque), "
         "« l baydha kbira ama l ka7la mizyana ». C'est un commentaire, pas une "
@@ -14634,6 +14678,14 @@ def _ai_fallback_brain(conv, page=None, model=None, free=False):
         "un autre prix, négocie, ou cite un montant différent (« 65 dinars ? », "
         "« ab9a chwaya »), ne réponds PAS toi-même : needs_human=true avec un "
         "résumé (« propose 65 DT, l'équipe avait dit 69 DT »). "
+        "SUPPLICATION / GRATUIT (owner 2026-12-11 : c'est quelqu'un qui veut "
+        "l'article gratuit) : si le client SUPPLIE sans proposer de prix précis "
+        "(« brabi », « bras omek », « yarham waldik », « dhroufi ta3bana », "
+        "« 3awnni », « ahdihouli », « bla flous », « cadeau »), réponds TOI-MÊME, "
+        "gentiment mais FERME : remercie-le, le prix est fixe (cite le prix du "
+        "produit s'il est dans tes données), pas de gratuit ni de remise, et "
+        "s'il le veut il envoie sa taille, son adresse et son numéro. Ne promets "
+        "rien, ne t'excuse pas, ne le passe pas à l'équipe (needs_human=false). "
         "RÈGLE ABSOLUE : n'invente JAMAIS un prix, une date de livraison précise, "
         "ni une promotion — aucun chiffre de ta part. DÉLAI DE LIVRAISON : si le "
         "contexte te donne une ligne « DÉLAI LIVRAISON », tu PEUX répondre à "
@@ -32735,7 +32787,24 @@ def api_messenger_webhook(request):
                         elif _dint == "feedback":
                             # The customer is giving an OPINION on the product (not
                             # asking to exchange) -> thank + graciously acknowledge.
-                            _ans = _feedback_reply_tn(lang=_lang) or ""
+                            # Only for someone who RECEIVED an order; praise gets a
+                            # thank-you, only a reservation gets the apology.
+                            # Anyone else (straight from the ad, pleading, asking
+                            # a size…) -> luna reads it properly (owner 2026-12-11).
+                            _fb_txt = ""
+                            try:
+                                _fb_txt, _ = _customer_burst_text(conv)
+                            except Exception:
+                                _fb_txt = text or ""
+                            if _price_only_on and not _has_received_order(conv):
+                                _faq_fired = True
+                                _delayed_brain_autoreply(conv.id, page_id, sender_id,
+                                                         platform, free=True)
+                                _ans = ""
+                            elif _feedback_is_negative(_fb_txt):
+                                _ans = _feedback_reply_tn(lang=_lang) or ""
+                            else:
+                                _ans = _feedback_positive_reply(lang=_lang)
                         elif _dint == "delivery":
                             # DELIVERY agent: pre-order / NON_CONFIRMÉE -> auto-send
                             # the window promise. CONFIRMÉE / EN COURS -> PROPOSE on
