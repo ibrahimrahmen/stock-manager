@@ -776,6 +776,24 @@ def _is_meta_system_user_text(text):
         "voir le comment", "voir le commentaire", "view comment"))
 
 
+# Facebook's automatic question BUTTONS under an ad / in a new chat: the customer
+# taps them, they are not his own words (always French/English here) — they
+# must not decide the reply language (علاء غربالي 2026-12-11 wrote Arabic and got
+# French because of three of them).
+_META_ICEBREAKERS = (
+    "où vous trouvez-vous", "ou vous trouvez-vous", "puis-je effectuer un achat",
+    "pouvez-vous vérifier le prix", "pouvez-vous verifier le prix",
+    "puis-je obtenir plus d", "est-ce toujours disponible", "quels sont vos horaires",
+    "puis-je vous poser une question", "je souhaite obtenir plus d",
+    "where are you located", "can i make a purchase", "can you check the price",
+    "is this still available", "can i get more info", "what are your hours")
+
+
+def _is_meta_icebreaker(text):
+    t = " ".join((text or "").lower().replace("’", "'").split())
+    return bool(t) and len(t) < 80 and any(k in t for k in _META_ICEBREAKERS)
+
+
 def _customer_lang(conv):
     """The language to answer this customer in, from their own messages:
       - 'fr' : clearly French (so a francophone isn't given arabizi)
@@ -785,14 +803,32 @@ def _customer_lang(conv):
     Reads the whole thread, but SKIPS Meta's own comment/story banners (they are
     French and would wrongly flip the reply language)."""
     import re as _re
-    low = " ".join((m.get("text") or "")
-                   for m in (getattr(conv, "messages", None) or [])
-                   if m.get("from") == "user"
-                   and not _is_meta_system_user_text(m.get("text") or "")).lower()
+    _own = [(m.get("text") or "")
+            for m in (getattr(conv, "messages", None) or [])
+            if m.get("from") == "user"
+            and not _is_meta_system_user_text(m.get("text") or "")
+            and not _is_meta_icebreaker(m.get("text") or "")]
+    low = " ".join(_own).lower()
     if not low.strip():
         return "tn"
-    if "français" in low or "francais" in low:   # explicit request wins
-        return "fr"
+    # EXPLICIT request wins — the most recent one (« احكي بلعربي » after
+    # French replies: علاء غربالي 2026-12-11).
+    for _t in reversed(_own):
+        _tl = _t.lower()
+        if any(k in _tl for k in ("بالعربي", "بلعربي", "بالعربية", "عربية", "bel 3arbi",
+                                  "bl3arbi", "en arabe", "b 3arbi")):
+            return "ar"
+        if any(k in _tl for k in ("français", "francais", "en french")):
+            return "fr"
+        if any(k in _tl for k in ("bel tounsi", "b tounsi", "بالتونسي")):
+            return "tn"
+    # The customer's LATEST own messages in Arabic script -> Arabic, even if
+    # earlier lines were Latin.
+    _recent = " ".join(_own[-4:]).lower()
+    _ra = len(_re.findall(r"[؀-ۿ]", _recent))
+    _rl = len(_re.findall(r"[a-z]", _recent))
+    if _ra >= 3 and _ra >= _rl:
+        return "ar"
     # Mostly Arabic script -> answer in Arabic (not arabizi). A couple of Arabic
     # letters sprinkled into arabizi doesn't count — require it to dominate.
     _arab = len(_re.findall(r"[؀-ۿ]", low))
