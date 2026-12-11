@@ -7802,9 +7802,8 @@ _ACK_WORDS = {
     "sahit", "sa7it", "sahhit", "sahha", "sa7a", "s7a",
     "nishan", "nichan", "nishen", "tmem", "tamem", "tmam", "tamam",
     "baraka", "barkallah", "mrigel", "top", "parfait", "nickel", "bien",
-    # « Bn » / « b1 » = bon / bien (Maher Nefzi 2026-12-11: « Bn » went to luna
-    # libre, who invented « Salem should call him »)
-    "bn", "b1", "bnn",
+    # « b1 » = bien. (« Bn » = bonne nuit — handled by _is_good_night.)
+    "b1",
     "bon", "mzyen", "mezyen", "behi", "behy",
     # "understood / we're on the same page / got it" — a pure closing ack, NOT a
     # new question. Without these, "okay metfehmine" escaped the ack short-circuit
@@ -7861,6 +7860,8 @@ def _is_bare_ack(text):
     if _is_trivial_ack(t):  # emoji / symbols only
         return True
     if _is_inchallah(t):     # « ان شاء الله », « ok inchallah »
+        return True
+    if _is_good_night(t):    # « bn » = bonne nuit, « tesba7 3la khir »
         return True
     import re as _r
     core = _r.sub(r"[^\w]+", " ", t, flags=_r.UNICODE).strip().lower()
@@ -9424,10 +9425,41 @@ def _warm_acked_before(conv):
     return False
 
 
+_GOOD_NIGHT_WORDS = ("bonne nuit", "bonnenuit", "bnuit", "b nuit", "good night",
+                     "goodnight", "tesba7", "tisba7", "tesbah", "tisbah", "tesb7",
+                     "تصبح على خير", "تصبحو على خير", "تصبحي على خير", "ليلة سعيدة")
+
+
+def _is_good_night(text):
+    """« bn » (= bonne nuit — owner 2026-12-11), « bonne nuit », « tesba7 3la
+    khir », « تصبح على خير », « gn »."""
+    import re as _rg
+    t = " ".join((text or "").lower().split())
+    if not t:
+        return False
+    if _rg.fullmatch(r"(bn+|gn|b9)\W*", t):
+        return True
+    return len(t) <= 40 and any(k in t for k in _GOOD_NIGHT_WORDS)
+
+
+def _good_night_reply(text):
+    import re as _rg
+    if _rg.search(r"[؀-ۿ]", text or ""):
+        return "وانت من أهلو 🤍 تصبح على خير"
+    if "bonne" in (text or "").lower() or "night" in (text or "").lower():
+        return "Bonne nuit 🤍"
+    return "Tesba7 3la khir 🤍"
+
+
 def _warm_closing_text(text):
     """The FIRST answer to a nice closing (owner's rule 2026-12-08): a thanks ->
     « 3aychek, raby ykhalik 🤍 »; ok / emoji / wadha7 -> « Marhbé 🤍 ». Only a
     REPEAT gets the ❤️ reaction. (Localised later by _localize_canned_reply.)"""
+    try:
+        if _is_good_night(text):
+            return _good_night_reply(text)
+    except Exception:
+        pass
     try:
         if _is_bare_thanks(text):
             return _faq_answer(text, None) or "3aychek, raby ykhalik 🤍"
@@ -33304,6 +33336,11 @@ def api_messenger_webhook(request):
                         for m in (conv.messages or [])[-4:])
                     if not _acked:
                         _amsg = "Marhbé 🤍"
+                        try:
+                            if _is_good_night(text):
+                                _amsg = _good_night_reply(text)
+                        except Exception:
+                            pass
                         try:
                             _amsg = _localize_canned_reply(
                                 _amsg, _customer_lang(conv))
