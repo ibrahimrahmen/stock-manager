@@ -5177,6 +5177,16 @@ def _delayed_modify_autoreply(conv_id, page_id, sender_id, platform=""):
             if _ma.get("mode") != "auto" or not (_ma.get("reply") or "").strip():
                 return
             _ans = _ma["reply"].strip()
+            # NEVER the same line twice (Ahmed Hichri 2026-12-11 got « c'est noté,
+            # nbadlou el taille l S » ~8 times while asking « can I or not? »,
+            # « I didn't get the coat », « ياربي »): he's saying something NEW —
+            # luna answers that, or it goes to the team.
+            if _already_sent_reply(_c.messages or [], _ans):
+                _brain_outcome(conv_id, "modification : même phrase déjà envoyée — "
+                               "luna répond au nouveau message")
+                _delayed_brain_autoreply(conv_id, page_id, sender_id, platform,
+                                         free=True, delay=0)
+                return
             if _messenger_send_text(page_id, sender_id, _ans, platform):
                 _c.refresh_from_db(fields=["messages"])
                 mm = _c.messages or []
@@ -25025,6 +25035,20 @@ def _clean_conversation_messages(messages):
             seen_mids[mid] = k
         if frm == "page" and norm:
             page_text.setdefault(norm, []).append(k)
+    # An echo that did not merge (sent again later) but whose text IS one of
+    # luna's own lines in this chat is luna's — not « équipe » on the wall
+    # (Ahmed Hichri 2026-12-11: luna's « c'est noté… » shown as the team).
+    _ours = {" ".join((m.get("text") or "").split()) for m in (messages or [])
+             if m.get("from") == "page" and (
+                 m.get("faq") or m.get("bot") or m.get("greeting") or m.get("autoreply")
+                 or m.get("addr_followup") or m.get("phonefix"))}
+    _ours.discard("")
+    for _e in kept:
+        if (_e.get("from") == "page" and not (
+                _e.get("faq") or _e.get("bot") or _e.get("greeting") or _e.get("autoreply")
+                or _e.get("addr_followup") or _e.get("phonefix") or _e.get("manual"))
+                and " ".join((_e.get("text") or "").split()) in _ours):
+            _e["faq"] = _e.get("text")
     # Stable chronological sort: carry the last known timestamp forward so an
     # untimed line stays next to the timed line it followed.
     indexed = []
