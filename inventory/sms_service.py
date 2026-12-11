@@ -62,12 +62,27 @@ def send_sms(phone, message):
         "sender": sender,
     }
     url = SMS_API_URL + "?" + urllib.parse.urlencode(params)
+    # CIRCUIT BREAKER (2026-12-11): the owner stopped working with TunisieSMS;
+    # every send then waited 15 s and failed, was retried on every Navex sync
+    # for every order, and the Sync Navex page hung. After ONE network failure
+    # we stop calling the provider for 10 minutes.
     try:
-        with urllib.request.urlopen(url, timeout=15) as resp:
+        from django.core.cache import cache as _cache
+        if _cache.get("sms_provider_down"):
+            return (False, "SMS provider down (skipped for 10 min)")
+    except Exception:
+        _cache = None
+    try:
+        with urllib.request.urlopen(url, timeout=6) as resp:
             body = resp.read().decode("utf-8", "ignore")
         ok = ("200" in body) or ("<status_msg>ok" in body.lower())
         return (ok, body[:200])
     except Exception as e:
+        try:
+            if _cache is not None:
+                _cache.set("sms_provider_down", 1, 600)
+        except Exception:
+            pass
         return (False, f"error: {e}")
 
 
