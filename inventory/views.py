@@ -1364,6 +1364,27 @@ def _price_agent_trace_raw(conv, page, allow_vision=True, allow_photo_tiers=True
     # must decide, and the ad must NOT override it nor be the wall's suggestion.
     _shared_frame = (str(getattr(conv, "source_ad_ref", "") or "") == "media:shared"
                      or _is_shared_post)
+    # MESSENGER ad click: Facebook attaches the AD'S IMAGE to the customer's
+    # first message (no text, within seconds of the referral) — it is the ad
+    # creative, not a photo he picked. Treat it like Instagram's
+    # « media:shared » so the AD decides the price first (Riadh Jellali
+    # 2026-12-11: « Tenue Adds » ad click + « Prix » -> the ad was never read,
+    # the creative matched at 84% and nothing was sent).
+    if not _shared_frame and str(getattr(conv, "source_ad_id", "") or "").strip():
+        try:
+            _msgs_f = getattr(conv, "messages", None) or []
+            _ref_ts = None
+            for _mf in _msgs_f:
+                if _mf.get("kind") == "ad_referral":
+                    _ref_ts = _parse_msg_ts(_mf.get("ts"))
+            _img_ts = [_parse_msg_ts(_mf.get("ts")) for _mf in _msgs_f
+                       if _mf.get("from") == "user"
+                       and [u for u in (_mf.get("images") or []) if u and u != "local"]]
+            if (_ref_ts is not None and _img_ts
+                    and all(t is not None and 0 <= t - _ref_ts <= 20 for t in _img_ts)):
+                _shared_frame = True
+        except Exception:
+            pass
     _customer_raw_photo = has_photo and not _shared_frame
 
     def _run_photo_tiers():
