@@ -7802,6 +7802,9 @@ _ACK_WORDS = {
     "sahit", "sa7it", "sahhit", "sahha", "sa7a", "s7a",
     "nishan", "nichan", "nishen", "tmem", "tamem", "tmam", "tamam",
     "baraka", "barkallah", "mrigel", "top", "parfait", "nickel", "bien",
+    # « Bn » / « b1 » = bon / bien (Maher Nefzi 2026-12-11: « Bn » went to luna
+    # libre, who invented « Salem should call him »)
+    "bn", "b1", "bnn",
     "bon", "mzyen", "mezyen", "behi", "behy",
     # "understood / we're on the same page / got it" — a pure closing ack, NOT a
     # new question. Without these, "okay metfehmine" escaped the ack short-circuit
@@ -9107,7 +9110,10 @@ def _messenger_send_text(page_id, recipient_id, text, platform="messenger"):
         req = _ureq.Request(url, data=body, method="POST")
         req.add_header("Content-Type", "application/json")
         with _ureq.urlopen(req, timeout=10) as resp:
-            return resp.status == 200
+            _ok = resp.status == 200
+        if _ok:
+            _mark_sent(page_id, recipient_id)
+        return _ok
     except Exception as e:
         # A send that fails silently is how customers get ghosted. Record why
         # (expired token, permission, etc.) so it's visible — throttled to once
@@ -9130,6 +9136,33 @@ def _messenger_send_text(page_id, recipient_id, text, platform="messenger"):
             except Exception:
                 pass
         return False
+
+
+def _mark_sent(page_id, recipient_id):
+    """Remember WHEN we last wrote to this customer (any sender)."""
+    try:
+        import time as _tm
+        from django.core.cache import cache as _sc
+        _sc.set("lastsend:%s:%s" % (page_id, recipient_id), _tm.time(), 300)
+    except Exception:
+        pass
+
+
+def _ack_allowed(conv_id, page_id, sender_id, quiet_s=45):
+    """A pure « confirmation » line (« c'est noté », « commandtek msajla ») may go
+    out only if we did NOT just write to him (last `quiet_s` s) and no other such
+    line went out in the last minute. Several helpers used to answer each
+    message of one burst in parallel — Maher Nefzi 2026-12-11 got 6 messages
+    in 45 s (« c'est noté » ×2, « commandtek msajla », « Wselna talabek »…)."""
+    try:
+        import time as _tm
+        from django.core.cache import cache as _sc
+        _l = _sc.get("lastsend:%s:%s" % (page_id, sender_id))
+        if _l and _tm.time() - float(_l) < quiet_s:
+            return False
+        return bool(_sc.add("ackslot:%s" % conv_id, 1, 60))
+    except Exception:
+        return True
 
 
 def _comment_id_for(page_id, sender_id):
@@ -15405,6 +15438,8 @@ def _delayed_postorder_followup(conv_id, page_id, sender_id, platform="", ack=Tr
             _ans = _demand_ack(_customer_lang(_c))
             if _already_sent_reply(msgs, _ans):
                 return  # « c'est noté » already said — the note is enough
+            if not _ack_allowed(conv_id, page_id, sender_id):
+                return  # we just wrote to him — the note is enough
             if _messenger_send_text(page_id, sender_id, _ans, platform):
                 _c.refresh_from_db(fields=["messages"])
                 mm = _c.messages or []
@@ -33101,6 +33136,7 @@ def api_messenger_webhook(request):
                                     if (_price_only_on and conv.auto_replied
                                             and not _extract_tn_phone(text or "")
                                             and _order_is_complete(conv)
+                                            and _ack_allowed(conv.pk, page_id, sender_id)
                                             and _ccr.add("reassure_sent:%s" % conv.pk,
                                                          1, 86400)):
                                         _ans = _order_reassure_line(conv, _lang)
@@ -33678,6 +33714,7 @@ def api_messenger_webhook(request):
                                     try:
                                         from django.core.cache import cache as _cc3
                                         if (_order_is_complete(_c)
+                                                and _ack_allowed(cid, pg, sn)
                                                 and _cc3.add("reassure_sent:%s" % cid, 1, 86400)):
                                             _lgr = _customer_lang(_c)
                                             _rea = _order_reassure_tn(lang=_lgr)
