@@ -4807,6 +4807,105 @@ def _address_wait_nudge(lang):
     return "Behi 🤍 nestannaw l'adresse mte3ek bech nkamlou el commande."
 
 
+# --- « 3adit commande » = I ALREADY ordered (owner 2026-12-11, Alou Lou) -------
+_ALREADY_ORDERED_RE = (
+    r"(?<![a-z])(3a?dd?[ie]t|3det|3addit|commandit|commandi)\b"
+    r"|عدّيت|عديت|عدّيت الكوموند|j'?ai command|jai command|déjà command|deja command"
+    r"|rani 3a?dd?[ie]t")
+
+_ORDER_LOOKUP_ASK = {
+    "tn": "Bech nal9aw commandtek 🤍 ab3athelna noumrou el téléphone eli 3adit bih.",
+    "fr": "Pour retrouver votre commande 🤍 envoyez-nous le numéro de téléphone "
+          "utilisé pour commander.",
+    "ar": "باش نلقاو الكوموند متاعك 🤍 ابعثلنا النومرو اللي عدّيت بيه.",
+}
+
+
+def _claims_already_ordered(text):
+    """« 3adit comonde », « rani 3addit », « عديت كومند », « j'ai commandé »."""
+    import re as _re
+    t = " ".join((text or "").lower().split())
+    return bool(t) and bool(_re.search(_ALREADY_ORDERED_RE, t))
+
+
+def _is_order_lookup_ask(text):
+    t = " ".join((text or "").split())
+    return bool(t) and any(t == " ".join(v.split()) for v in _ORDER_LOOKUP_ASK.values())
+
+
+def _awaiting_order_lookup_phone(conv):
+    """Our LAST message asked for the number he ordered with."""
+    try:
+        for m in reversed(_clean_conversation_messages(conv.messages or [])):
+            if m.get("from") == "page" and (m.get("text") or "").strip():
+                return _is_order_lookup_ask(m.get("text"))
+    except Exception:
+        pass
+    return False
+
+
+def _order_lookup_reply(conv, lang):
+    """He says he ALREADY ordered: find the order and answer from it; not found
+    -> ask ONCE for the number he ordered with; still not found -> honest
+    « the team checks » + Messages luna. Returns the text ('' = stay silent)."""
+    from .models import Order
+    try:
+        order = _find_order_for_conv(conv)
+    except Exception:
+        order = None
+    msgs = conv.messages or []
+    if order is None:
+        gave_phone = any(_extract_tn_phone(m.get("text") or "")
+                         for m in msgs if m.get("from") == "user")
+        asked = any(m.get("from") == "page" and _is_order_lookup_ask(m.get("text"))
+                    for m in msgs)
+        if not gave_phone and not asked:
+            return _ORDER_LOOKUP_ASK.get(lang if lang in ("fr", "ar") else "tn")
+        _open_team_task(conv.pk, "needs_human",
+                        summary="Dit avoir déjà commandé, mais aucune commande trouvée "
+                                "(ni par cette conversation ni par son numéro).")
+        return {"fr": "Merci 🤍 on ne retrouve pas encore votre commande, notre équipe "
+                      "vérifie et revient vers vous.",
+                "ar": "شكرا 🤍 ما لقيناش الكوموند متاعك توّا، الفريق باش يثبّت "
+                      "ويرجعلك."}.get(lang, "Merci 🤍 ma l9inech commandtek taw, "
+                                            "fari9na bech ychouf w yerja3lek.")
+    st = order.status
+    try:
+        lbl = _size_codes_to_letters((order.article_summary or "").strip()).strip("—- ")
+    except Exception:
+        lbl = ""
+    when = _team_calls_when(lang)
+    found = {"fr": "C'est bon, on a trouvé votre commande 🤍 ",
+             "ar": "لقينا الكوموند متاعك 🤍 "}.get(lang, "Mriguel, l9ina commandtek 🤍 ")
+    lab = (" (%s)" % lbl[:70]) if lbl else ""
+    if st in (Order.EN_COURS, Order.AU_MAGASIN):
+        try:
+            _da = _delivery_agent(conv)
+            if _da.get("mode") == "auto" and (_da.get("reply") or "").strip():
+                return found + _da["reply"]
+        except Exception:
+            pass
+        _open_team_task(conv.pk, "delivery",
+                        summary="Dit avoir commandé — commande trouvée%s, déjà expédiée "
+                                "(%s)." % (lab, order.get_status_display()))
+        return found + {"fr": "elle est déjà en route, notre équipe vous donne des "
+                              "nouvelles.",
+                        "ar": "راهي في الطريق، الفريق باش يعطيك الأخبار."}.get(
+            lang, "rahi fi tri9, fari9na bech y3atik el a5bar.")
+    if st in (Order.LIVREE, Order.PAYEE, Order.RETURNED, Order.RETURNING, Order.ANNULEE):
+        _open_team_task(conv.pk, "needs_human",
+                        summary="Dit avoir commandé — dernière commande trouvée%s est "
+                                "« %s ». À vérifier." % (lab, order.get_status_display()))
+        return ""
+    # not shipped yet (non confirmée / confirmée / à rappeler / injoignable)
+    if lang == "fr":
+        return found + "elle est bien enregistrée%s, notre équipe vous appelle %s pour " \
+                       "confirmer." % (lab, when)
+    if lang == "ar":
+        return found + "مسجّلة%s، الفريق باش يكلّمك %s باش نأكّدو." % (lab, when)
+    return found + "msajla%s, fari9na bech ykalmek %s bech nconfirmiw." % (lab, when)
+
+
 _EXCHANGE_PHONE_ASK = {
     "tn": "Bech nal9aw commandtek 🤍 ab3athelna noumrou el téléphone eli 3adit bih "
           "el commande.",
@@ -32636,6 +32735,22 @@ def api_messenger_webhook(request):
                                 _dint = "exchange"
                         except Exception:
                             pass
+                        # « 3adit comonde » = he ALREADY ordered (maybe on the
+                        # website / another chat) -> find his order, else ask the
+                        # number he ordered with; his number after that ask ->
+                        # same lookup (Alou Lou 2026-12-11 got « send size,
+                        # address, number » as if starting from scratch).
+                        try:
+                            if _price_only_on and (
+                                    (_extract_tn_phone(text or "")
+                                     and _awaiting_order_lookup_phone(conv))
+                                    or (_dint in ("order", "other", "react", "ack",
+                                                  "greeting")
+                                        and _claims_already_ordered(text or "")
+                                        and not getattr(conv, "pending_order_id", None))):
+                                _dint = "order_lookup"
+                        except Exception:
+                            pass
                         # Delivery ABROAD (« livrer à l'étranger », « l France »,
                         # « الخارج ») -> luna libre, who knows the owner's rule
                         # (Tunisia only + order to a relative's address); never
@@ -32918,6 +33033,12 @@ def api_messenger_webhook(request):
                                 _ans = (_xa.get("reply") or "") if _xa.get("mode") == "auto" else ""
                                 if _xa.get("mode") == "propose":
                                     _faq_fired = True  # sensitive -> wall, stay silent
+                        elif _dint == "order_lookup":
+                            try:
+                                _ans = _order_lookup_reply(conv, _lang) or ""
+                            except Exception:
+                                _ans = ""
+                            _faq_fired = True  # never also the order-ask line
                         elif _dint == "order":
                             # Buying signal ("بش نعدي كومند" / gave size+address):
                             # send the fixed how-to-order line (size, address,
