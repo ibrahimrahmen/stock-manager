@@ -3820,6 +3820,11 @@ _PHOTO_REQ_WORDS = (
     "n7eb nchouf", "nheb nchouf", "7abit nchouf", "montre-moi", "montrez-moi",
     "envoyez-moi une photo", "envoie moi une photo", "une photo svp", "des photos",
     "photo réelle", "vraie photo", "ورّيني", "وريني", "تورّيني", "توريني", "ورّينا",
+    # « show IT to me » (a pronoun = THAT product — bat___ahmed 2026-12-11:
+    # « Twarihouli bléhi » about the red one got a carousel of other products)
+    "twarihouli", "twarihali", "twarihomli", "warihouli", "warihali", "warihomli",
+    "warihli", "tewarihouli", "tewarihali", "warrihouli", "ورّيهولي", "وريهولي",
+    "ورّيهالي", "وريهالي", "توريهولي", "توريهالي",
     "ابعثلي صورة", "ابعثلي تصويرة", "ابعثلي فيديو", "نحب نشوف", "حبيت نشوف",
     "نشوفها", "نشوفو", "صورة حقيقية", "تصويرة حقيقية")
 
@@ -3938,7 +3943,10 @@ def _reply_watchdog(max_convs=15):
             # luna already handled it (sent / held on the wall / chose silence)
             # and it is STILL unanswered -> make sure the team sees it.
             _bts = _cc.get("brain_out_ts:%s" % c.pk)
-            if _bts and _bts >= mts:
+            # (a « team is talking » pause is NOT luna handling it — it falls
+            # through to the grace check below)
+            _bout = str(_cc.get("brain_out:%s" % c.pk) or "")
+            if _bts and _bts >= mts and "l'équipe parle avec ce client" not in _bout:
                 try:
                     from .models import TeamTask as _TT
                     if not _TT.objects.filter(conversation_id=c.pk,
@@ -3949,9 +3957,15 @@ def _reply_watchdog(max_convs=15):
                 except Exception:
                     pass
                 continue
-            # The team is talking with him -> never relaunch luna; make sure
-            # the message is in « Messages luna » instead.
-            if _team_active(c):
+            # The team is talking with him -> leave it to the team for a few
+            # minutes (« team_pause_grace_min », default 5) and make sure it's in
+            # « Messages luna »; if NOBODY answered by then, luna steps in with
+            # what she knows (bat___ahmed 2026-12-11 waited 21 min for « S m »).
+            try:
+                _grace = float(str(_cfg("team_pause_grace_min", "5") or "5").strip()) * 60
+            except Exception:
+                _grace = 300
+            if _team_active(c) and (now - mts) < _grace:
                 try:
                     from .models import TeamTask as _TT2
                     if not _TT2.objects.filter(conversation_id=c.pk,
@@ -15985,6 +15999,13 @@ def api_conversations_live(request):
                     if _mm.get("from") == "user" and (_mm.get("text") or "").strip():
                         _ctc = _mm["text"]
                         break
+                # « Twarihouli » (show IT to me) = a photo of THAT product, not
+                # « show me your products » — no catalogue carousel.
+                try:
+                    if _asks_for_photo(_ctc) and not _browse_request(c):
+                        _ctc = ""
+                except Exception:
+                    pass
                 try:
                     _spc = MESSENGER_PAGE_TO_SALESPAGE.get(
                         str(c.page_id or ""), MESSENGER_DEFAULT_SALESPAGE)
