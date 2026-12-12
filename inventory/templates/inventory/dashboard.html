@@ -692,6 +692,15 @@
       </div>
       <div class="bubble-arrow">→</div>
     </a>
+    <!-- DESCRIPTIONS IA (ce que luna lit pour reconnaître une photo) -->
+    <a href="{% url 'descriptions_page' %}" class="bubble bubble-shipping" style="border-color:rgba(49,162,76,0.25);">
+      <div class="bubble-icon" style="background:rgba(49,162,76,0.10);font-size:20px;">📝</div>
+      <div>
+        <div class="bubble-title">Descriptions IA</div>
+        <div class="bubble-sub">Photos portées / à plat décrites par terra pour luna</div>
+      </div>
+      <div class="bubble-arrow">→</div>
+    </a>
     <script>
     fetch('/api/team-tasks/', {credentials: 'include'}).then(r => r.json()).then(j => {
       const el = document.getElementById('luna-cnt');

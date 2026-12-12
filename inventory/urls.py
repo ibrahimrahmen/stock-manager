@@ -223,6 +223,14 @@ urlpatterns = [
     path("equipe/", views.team_inbox_page, name="team_inbox_page"),
     # Product knowledge luna learns from the team (owner 2026-12-10)
     path("connaissances/", views.knowledge_page, name="knowledge_page"),
+    path("descriptions/", views.descriptions_page, name="descriptions_page"),
+    path("api/descriptions/", views.api_descriptions, name="api_descriptions"),
+    path("api/descriptions/generate-all/", views.api_descriptions_generate_all,
+         name="api_descriptions_generate_all"),
+    path("api/descriptions/<int:pk>/save/", views.api_description_save,
+         name="api_description_save"),
+    path("api/descriptions/<int:pk>/generate/", views.api_description_generate,
+         name="api_description_generate"),
     path("api/facts/", views.api_facts, name="api_facts"),
     path("api/facts/save/", views.api_fact_save, name="api_fact_save"),
     # Photo analyses per day and per model (owner 2026-12-12)

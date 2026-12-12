@@ -6287,6 +6287,7 @@ def _offers_data_for_conv(conv, limit=400):
             _full = ((_offer_desc + " ; ") if _offer_desc else "") + " ; ".join(descs)
             out.append({"name": o.name, "price": _fmt_price(price),
                         "desc": _full.strip(" ;"),
+                        "views": _offer_view_texts(o),
                         "season": (getattr(o, "season", "") or ""),
                         "category": (getattr(o, "category", "") or "")})
     except Exception:
@@ -6306,6 +6307,184 @@ def _vision_model_strong():
         return (_cfg("OPENAI_VISION_STRONG_MODEL", "")
                 or "gpt-6.1-terra").strip()
     return (_cfg("ANTHROPIC_VISION_STRONG_MODEL", "") or "claude-sonnet-5").strip()
+
+
+OFFER_VIEWS = [("worn", "Porté"), ("back", "Dos"), ("flatlay", "À plat"),
+               ("detail", "Détail")]
+_OFFER_VIEW_KEYS = {k for k, _l in OFFER_VIEWS} | {"other"}
+
+
+def _offer_view_texts(offer):
+    """{view: description} written per photo version on « Descriptions IA »."""
+    try:
+        vd = getattr(offer, "view_descriptions", None) or {}
+        return {k: str(v).strip() for k, v in (vd.get("views") or {}).items()
+                if k in _OFFER_VIEW_KEYS and str(v or "").strip()}
+    except Exception:
+        return {}
+
+
+def _seen_view(seen):
+    """The VERSION of the customer's photo, from the describe step's « VUE: »
+    line: 'worn' (on a person), 'flatlay' (laid flat / hanger), or ''."""
+    import re as _r
+    m = _r.search(r"VUE\s*:\s*([^\n]+)", seen or "", _r.I)
+    if not m:
+        return ""
+    v = m.group(1).lower()
+    if any(w in v for w in ("plat", "flat", "cintre", "hanger", "posé", "pose")):
+        return "flatlay"
+    if "dos" in v or "back" in v:
+        return "back"
+    if any(w in v for w in ("porté", "porte", "worn", "personne", "mannequin",
+                            "modèle", "model")):
+        return "worn"
+    return ""
+
+
+def _offer_photo_for_view(offer, view):
+    """Path of the offer's catalogue photo of the SAME version as the
+    customer's photo (worn vs flat lay), else the usual first photo."""
+    if offer is not None and view:
+        try:
+            for oi in offer.images.all():
+                if oi.image and (oi.view or "") == view:
+                    return oi.image.path
+            vd = getattr(offer, "view_descriptions", None) or {}
+            if offer.image and vd.get("main_view") == view:
+                return offer.image.path
+            if view == "back":  # no back photo -> the worn one is closest
+                return _offer_photo_for_view(offer, "worn")
+        except Exception:
+            pass
+    _p = _offer_desc_photos(offer, cap=1) if offer is not None else []
+    return _p[0] if _p else None
+
+
+def _offer_view_photo_items(offer, cap=10):
+    """[(key, path, url, label)] — the offer's photos with a stable key (img:<id>,
+    main, var:<id>) so terra's per-photo version can be stored back."""
+    items = []
+    try:
+        for oi in offer.images.all():
+            if oi.image:
+                try:
+                    items.append(("img:%d" % oi.id, oi.image.path, oi.image.url,
+                                  oi.color_label or oi.color_name or ""))
+                except Exception:
+                    pass
+            if len(items) >= cap:
+                break
+    except Exception:
+        pass
+    if getattr(offer, "image", None) and len(items) < cap:
+        try:
+            items.append(("main", offer.image.path, offer.image.url, "principale"))
+        except Exception:
+            pass
+    if not items:
+        try:
+            from .models import ProductVariant
+            for op in offer.products.all():
+                for v in (ProductVariant.objects.filter(product_id=op.product_id)
+                          .exclude(image="").exclude(image__isnull=True)[:cap]):
+                    try:
+                        items.append(("var:%d" % v.id, v.image.path, v.image.url,
+                                      getattr(v, "color", "") or ""))
+                    except Exception:
+                        pass
+                    if len(items) >= cap:
+                        break
+                if len(items) >= cap:
+                    break
+        except Exception:
+            pass
+    return items[:cap]
+
+
+def _generate_offer_views(offer, replace_main=False):
+    """terra looks at ALL the offer's photos in ONE call: tags each photo's
+    version (worn / back / flat lay / detail) and writes one distinctive
+    description per version + a global one. Saves photo versions, the per-
+    version descriptions, and the main description (only if empty, or
+    replace_main). Returns (ok, message)."""
+    import json as _json
+    import re as _r
+    from django.utils import timezone as _tz
+    items = _offer_view_photo_items(offer)
+    if not items:
+        return False, "aucune photo"
+    prompt = (
+        "You prepare the catalogue for an AI that recognises a clothing product "
+        "from a CUSTOMER's photo. Customers send either a photo of someone "
+        "WEARING it or a FLAT-LAY / hanger photo, and the two look very "
+        "different — so we need one description PER VERSION.\n"
+        "The %d images below are photos of the SAME offer « %s », numbered 1 to "
+        "%d in order.\n"
+        "1) For EACH photo give its VIEW: 'worn' (on a person/mannequin, front "
+        "or 3/4), 'back' (worn, seen from the back), 'flatlay' (laid flat, on a "
+        "hanger or the floor, no person), 'detail' (close-up of a part), "
+        "'other'.\n"
+        "2) For EACH VIEW present, write 2-3 sentences IN ENGLISH describing how "
+        "THIS product LOOKS IN THAT VERSION — what a customer's photo of that "
+        "type would show: the single most DISTINCTIVE feature first (pattern/"
+        "motif and its shape, logo and WHERE it sits, signature detail, "
+        "contrast colours), then type and fit/shape. Worn: silhouette, how the "
+        "pieces look together on the body. Flat lay: layout, every piece "
+        "visible, shapes, logo positions. No filler (comfortable, stylish, "
+        "background, lighting).\n"
+        "3) 'global': 2-4 sentences: distinctive identity, the TYPE and how many "
+        "garment PIECES the set has (count only garments clearly sold together; "
+        "a cap, sneakers or bag shown only for styling = say 'styling "
+        "accessory, probably not included'), and the colours seen.\n"
+        "Do NOT invent a brand that is not clearly visible.\n"
+        "Reply with ONLY this JSON: {\"photos\": [{\"n\": 1, \"view\": "
+        "\"worn\"}, ...], \"views\": {\"worn\": \"...\", \"flatlay\": \"...\"}, "
+        "\"global\": \"...\"}" % (len(items), offer.name or "", len(items)))
+    _ub = []
+    raw = _claude_generate(prompt, max_tokens=4000, temperature=0.2,
+                           local_images=[p for (_k, p, _u, _l) in items],
+                           max_images=len(items), model=_desc_model(),
+                           usedbox=_ub, timeout=120)
+    raw = (raw or "").strip()
+    m = _r.search(r"\{.*\}", raw, _r.S)
+    if not m:
+        return False, "réponse illisible"
+    try:
+        data = _json.loads(m.group(0))
+    except Exception:
+        return False, "réponse illisible"
+    views = {k: " ".join(str(v or "").split())
+             for k, v in (data.get("views") or {}).items()
+             if k in _OFFER_VIEW_KEYS and str(v or "").strip()}
+    if not views:
+        return False, "aucune description"
+    from .models import OfferImage
+    main_view = ""
+    for ph in (data.get("photos") or []):
+        try:
+            n = int(ph.get("n")) - 1
+            v = str(ph.get("view") or "").strip().lower()
+        except Exception:
+            continue
+        if not (0 <= n < len(items)) or v not in _OFFER_VIEW_KEYS:
+            continue
+        key = items[n][0]
+        if key.startswith("img:"):
+            OfferImage.objects.filter(pk=int(key[4:]), offer=offer).update(view=v)
+        elif key == "main":
+            main_view = v
+    vd = {"views": views, "main_view": main_view,
+          "model": (_ub[-1] if _ub else _desc_model()),
+          "at": _tz.now().strftime("%Y-%m-%d %H:%M"), "edited": False}
+    offer.view_descriptions = vd
+    fields = ["view_descriptions", "updated_at"]
+    glob = " ".join(str(data.get("global") or "").split())
+    if glob and (replace_main or not (offer.description or "").strip()):
+        offer.description = glob
+        fields.append("description")
+    offer.save(update_fields=fields)
+    return True, "ok"
 
 
 def _desc_model():
@@ -6539,7 +6718,10 @@ def _match_product_by_image_once(local_images, url_images, offers_data, model=No
             "avec 6 à 10 mots-clés EN FRANÇAIS ET EN ANGLAIS (type, couleurs, "
             "matière, motif), ex: « KEYWORDS: ensemble set, gris grey, velours "
             "côtelé corduroy, rayures verticales vertical stripes, chemise "
-            "shirt, pantalon trousers »."
+            "shirt, pantalon trousers ».\n"
+            "Puis une DERNIÈRE ligne « VUE: porté » si le vêtement est PORTÉ par "
+            "une personne/mannequin (« VUE: dos » si vu de dos), ou « VUE: à "
+            "plat » s'il est posé à plat / sur cintre / au sol sans personne."
         )
         # Big cap because the STRONG model (gpt-6.1-terra) is a REASONING model:
         # it spends tokens on internal reasoning BEFORE the visible answer, so a
@@ -6578,10 +6760,20 @@ def _match_product_by_image_once(local_images, url_images, offers_data, model=No
                     "à", "d", "l", "the", "a", "of", "with"}
             return set(w for w in words if len(w) >= 3 and w not in stop)
         seen_tok = _tokens(seen)
+        _cview = _seen_view(seen)  # customer photo: worn / flat lay / ''
         scored = []
         for od in offers_data:
             ot = _tokens(od.get("desc", "")) | _tokens(od.get("name", ""))
             overlap = len(seen_tok & ot)
+            # Per-version descriptions (« Descriptions IA »): score with the
+            # BEST version (+ the base text), so describing more versions
+            # never inflates an offer just by adding words. The customer's own
+            # version (worn / flat lay) gets a small head start.
+            for _vk, _vt in (od.get("views") or {}).items():
+                _ov = len(seen_tok & (ot | _tokens(_vt)))
+                if _cview and _vk == _cview:
+                    _ov += 1
+                overlap = max(overlap, _ov)
             scored.append((overlap, od))
         # Rank best keyword guesses FIRST, but NEVER silently drop the rest.
         # The old code kept only offers that shared a word with the vision text
@@ -6622,7 +6814,10 @@ def _match_product_by_image_once(local_images, url_images, offers_data, model=No
                     _off = (_OfferV.objects.filter(name__iexact=_c["name"],
                                                    is_active=True).first()
                             or _OfferV.objects.filter(name__iexact=_c["name"]).first())
-                    _php = _offer_desc_photos(_off, cap=1) if _off else []
+                    # Same VERSION as the customer's photo (worn vs flat lay)
+                    # when « Descriptions IA » tagged the offer's photos.
+                    _pv = _offer_photo_for_view(_off, _cview) if _off else None
+                    _php = [_pv] if _pv else []
                 except Exception:
                     _php = []
             if _php:
@@ -6708,6 +6903,8 @@ def _match_product_by_image_once(local_images, url_images, offers_data, model=No
         clist = "\n".join(
             f"{i+1}. {c['name']} [{_seas_lbl.get((c.get('season') or ''), 'saison ?')}]"
             f" : {c['price']} DT — {(c.get('desc','') or '')[:1200]}"
+            + "".join(f" | [{_vk}] {str(_vt)[:400]}"
+                      for _vk, _vt in (c.get('views') or {}).items())
             for i, c in enumerate(candidates))
         pick_prompt = (
             "Regarde la PHOTO ci-jointe (ce que le client a envoyé). "
@@ -6919,6 +7116,7 @@ def _capture_page_offers_data(sales_page, limit=400):
             _full = ((_offer_desc + " ; ") if _offer_desc else "") + " ; ".join(descs)
             out.append({"name": o.name, "price": _fmt_price(price),
                         "desc": _full.strip(" ;"),
+                        "views": _offer_view_texts(o),
                         "season": (getattr(o, "season", "") or ""),
                         "category": (getattr(o, "category", "") or "")})
     except Exception:
@@ -16800,6 +16998,216 @@ def api_team_tasks(request):
         })
     return JsonResponse({"status": "ok", "count": len(rows), "rows": rows,
                          "pages": _luna_page_list()})
+
+
+@login_required(login_url="/login/")
+def descriptions_page(request):
+    """« 📝 Descriptions IA » (owner 2026-12-12): every offer's photos tagged by
+    version (porté / dos / à plat / détail) + one terra description per version
+    + the main description — what luna reads to recognise a customer's photo."""
+    if not _team_inbox_access(request):
+        return redirect("home")
+    return render(request, "inventory/descriptions.html",
+                  {"views": OFFER_VIEWS})
+
+
+def _desc_job_key(offer_id):
+    return "viewdesc_job:%s" % offer_id
+
+
+def _offer_desc_payload(o):
+    from django.core.cache import cache
+    vd = o.view_descriptions or {}
+    photos = []
+    _views_by_img = {oi.id: (oi.view or "") for oi in o.images.all()}
+    for key, _path, url, label in _offer_view_photo_items(o, cap=12):
+        if key.startswith("img:"):
+            v = _views_by_img.get(int(key[4:]), "")
+        elif key == "main":
+            v = vd.get("main_view", "")
+        else:
+            v = ""
+        photos.append({"key": key, "url": url, "label": label, "view": v})
+    prods = []
+    for op in o.products.all():
+        p = getattr(op, "product", None)
+        if p is not None:
+            prods.append({"name": p.name,
+                          "description": (p.description or "").strip()})
+    return {
+        "id": o.id, "name": o.name, "active": o.is_active,
+        "pages": [sp.name for sp in o.sales_pages.all()],
+        "description": o.description or "",
+        "views": _offer_view_texts(o),
+        "model": vd.get("model", ""), "at": vd.get("at", ""),
+        "edited": bool(vd.get("edited")),
+        "photos": photos, "products": prods,
+        "job": cache.get(_desc_job_key(o.id)) or "",
+    }
+
+
+@login_required(login_url="/login/")
+def api_descriptions(request):
+    """GET: all offers with photos (+ version), descriptions, bulk progress."""
+    if not _team_inbox_access(request):
+        return JsonResponse({"status": "error", "message": "Accès refusé."}, status=403)
+    from .models import Offer
+    qs = (Offer.objects.all().order_by("-is_active", "name")
+          .prefetch_related("images", "sales_pages", "products__product"))
+    oid = request.GET.get("id")
+    if oid:
+        qs = qs.filter(pk=oid)
+    try:
+        bulk = json.loads(_cfg("offer_view_regen_status", "") or "{}")
+    except Exception:
+        bulk = {}
+    return JsonResponse({"status": "ok",
+                         "offers": [_offer_desc_payload(o) for o in qs],
+                         "views": [{"key": k, "label": l} for k, l in OFFER_VIEWS],
+                         "bulk": bulk})
+
+
+@csrf_exempt
+@login_required(login_url="/login/")
+def api_description_save(request, pk):
+    """POST {description, views: {worn: "...", ...}, photo_views: {key: view}}"""
+    if not _team_inbox_access(request):
+        return JsonResponse({"status": "error", "message": "Accès refusé."}, status=403)
+    if request.method != "POST":
+        return JsonResponse({"status": "error", "message": "POST requis."}, status=405)
+    from .models import Offer, OfferImage
+    o = Offer.objects.filter(pk=pk).first()
+    if o is None:
+        return JsonResponse({"status": "error", "message": "Introuvable."}, status=404)
+    try:
+        d = json.loads(request.body.decode("utf-8") or "{}")
+    except Exception:
+        d = {}
+    fields = ["updated_at"]
+    if "description" in d:
+        o.description = str(d.get("description") or "").strip()[:4000]
+        fields.append("description")
+    vd = dict(o.view_descriptions or {})
+    if isinstance(d.get("views"), dict):
+        vd["views"] = {k: " ".join(str(v or "").split())[:1500]
+                       for k, v in d["views"].items()
+                       if k in _OFFER_VIEW_KEYS and str(v or "").strip()}
+        vd["edited"] = True
+    for key, v in (d.get("photo_views") or {}).items():
+        v = str(v or "")
+        if v and v not in _OFFER_VIEW_KEYS:
+            continue
+        if str(key).startswith("img:"):
+            try:
+                OfferImage.objects.filter(pk=int(str(key)[4:]), offer=o).update(view=v)
+            except Exception:
+                pass
+        elif key == "main":
+            vd["main_view"] = v
+    o.view_descriptions = vd
+    fields.append("view_descriptions")
+    o.save(update_fields=fields)
+    o = Offer.objects.prefetch_related("images", "sales_pages",
+                                       "products__product").get(pk=o.pk)
+    return JsonResponse({"status": "ok", "offer": _offer_desc_payload(o)})
+
+
+def _offer_views_job(offer_id, replace_main):
+    from django.core.cache import cache
+    from django.db import close_old_connections
+    from .models import Offer
+    try:
+        o = Offer.objects.filter(pk=offer_id).first()
+        if o is None:
+            cache.set(_desc_job_key(offer_id), "erreur: introuvable", 600)
+            return
+        ok, msg = _generate_offer_views(o, replace_main=replace_main)
+        cache.set(_desc_job_key(offer_id), "" if ok else ("erreur: " + msg), 600)
+    except Exception as e:
+        cache.set(_desc_job_key(offer_id), "erreur: %s" % str(e)[:80], 600)
+    finally:
+        close_old_connections()
+
+
+@csrf_exempt
+@login_required(login_url="/login/")
+def api_description_generate(request, pk):
+    """POST {replace_main?: bool} -> terra (re)describes this offer in the
+    background (≈30-90 s); the page polls GET /api/descriptions/?id=<pk>."""
+    if not _team_inbox_access(request):
+        return JsonResponse({"status": "error", "message": "Accès refusé."}, status=403)
+    if request.method != "POST":
+        return JsonResponse({"status": "error", "message": "POST requis."}, status=405)
+    from django.core.cache import cache
+    try:
+        d = json.loads(request.body.decode("utf-8") or "{}")
+    except Exception:
+        d = {}
+    if cache.get(_desc_job_key(pk)) == "running":
+        return JsonResponse({"status": "ok", "message": "déjà en cours"})
+    cache.set(_desc_job_key(pk), "running", 600)
+    import threading
+    threading.Thread(target=_offer_views_job,
+                     args=(pk, bool(d.get("replace_main"))), daemon=True).start()
+    return JsonResponse({"status": "ok", "message": "démarré"})
+
+
+def _offer_views_bulk_worker():
+    import json as _json
+    from django.db import close_old_connections
+    from .models import Offer
+
+    def _stat(s):
+        try:
+            _set_cfg("offer_view_regen_status", _json.dumps(s))
+        except Exception:
+            pass
+    st = {"running": True, "total": 0, "done": 0, "filled": 0, "failed": []}
+    try:
+        offers = [o for o in Offer.objects.filter(is_active=True).order_by("name")
+                  if not _offer_view_texts(o)]
+        st["total"] = len(offers)
+        _stat(st)
+        for o in offers:
+            try:
+                ok, msg = _generate_offer_views(o)
+            except Exception as e:
+                ok, msg = False, str(e)[:60]
+            if ok:
+                st["filled"] += 1
+            else:
+                st["failed"].append("%s: %s" % (o.name, msg))
+            st["done"] += 1
+            _stat(st)
+    except Exception as e:
+        st["error"] = str(e)[:150]
+    finally:
+        st["running"] = False
+        _stat(st)
+        close_old_connections()
+
+
+@csrf_exempt
+@login_required(login_url="/login/")
+def api_descriptions_generate_all(request):
+    """POST: terra describes every ACTIVE offer that has no per-version
+    description yet (background). GET: progress."""
+    if not _team_inbox_access(request):
+        return JsonResponse({"status": "error", "message": "Accès refusé."}, status=403)
+    try:
+        cur = json.loads(_cfg("offer_view_regen_status", "") or "{}")
+    except Exception:
+        cur = {}
+    if request.method == "POST":
+        if cur.get("running"):
+            return JsonResponse({"status": "ok", "message": "déjà en cours",
+                                 "progress": cur})
+        _set_cfg("offer_view_regen_status", json.dumps(
+            {"running": True, "total": 0, "done": 0, "filled": 0, "failed": []}))
+        import threading
+        threading.Thread(target=_offer_views_bulk_worker, daemon=True).start()
+        return JsonResponse({"status": "ok", "message": "démarré"})
+    return JsonResponse({"status": "ok", "progress": cur})
 
 
 @login_required(login_url="/login/")

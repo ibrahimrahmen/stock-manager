@@ -1,0 +1,234 @@
+<!DOCTYPE html>
+<html lang="fr" data-theme="{{ user_theme|default:'dark' }}">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Descriptions IA — Barats</title>
+<link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0;}
+:root{--bg:#18191a;--panel:#242526;--hover:#3a3b3c;--border:rgba(255,255,255,.08);--text:#e4e6eb;
+  --muted:#b0b3b8;--accent:#7b5cff;--input:#3a3b3c;--green:#31a24c;--red:#f02849;--orange:#f7b928;--chip:#2d3f5c;}
+html[data-theme="light"]{--bg:#f0f2f5;--panel:#ffffff;--hover:#f2f2f2;--border:rgba(0,0,0,.09);--text:#050505;
+  --muted:#65676b;--accent:#6a4cf0;--input:#f0f2f5;--chip:#e7f3ff;--orange:#c77c00;}
+body{background:var(--bg);color:var(--text);font-family:'DM Sans',system-ui,sans-serif;font-size:15px;}
+button,input,select,textarea{font:inherit;}
+.topbar{display:flex;align-items:center;gap:10px;padding:12px max(16px,env(safe-area-inset-left,0px));
+  background:var(--panel);border-bottom:1px solid var(--border);position:sticky;top:0;z-index:5;}
+.topbar h1{font-size:18px;font-weight:700;}
+.topbar-right{margin-left:auto;display:flex;gap:8px;align-items:center;}
+.topbar-right a{color:var(--muted);text-decoration:none;font-size:13px;padding:6px 11px;border:1px solid var(--border);border-radius:20px;white-space:nowrap;}
+.wrap{max-width:980px;margin:0 auto;padding:16px max(16px,env(safe-area-inset-left,0px)) 60px;display:flex;flex-direction:column;gap:12px;}
+.intro{color:var(--muted);font-size:13.5px;line-height:1.55;}
+.tools{display:flex;gap:8px;flex-wrap:wrap;align-items:center;}
+.tools input,.tools select{background:var(--panel);border:1px solid var(--border);color:var(--text);border-radius:20px;padding:9px 14px;}
+.tools input{flex:1;min-width:180px;}
+.btn{border:none;border-radius:10px;padding:9px 14px;font-weight:600;cursor:pointer;background:var(--accent);color:#fff;}
+.btn:disabled{opacity:.55;cursor:default;}
+.btn.ghost{background:var(--hover);color:var(--text);}
+.bulk{font-size:13px;color:var(--muted);}
+.stats{display:flex;gap:8px;flex-wrap:wrap;font-size:12.5px;}
+.stats span{background:var(--panel);border:1px solid var(--border);border-radius:999px;padding:4px 10px;}
+.card{background:var(--panel);border:1px solid var(--border);border-radius:14px;overflow:hidden;}
+.head{display:flex;gap:12px;align-items:center;padding:10px 12px;cursor:pointer;}
+.head img,.head .noimg{width:54px;height:54px;border-radius:10px;object-fit:cover;background:var(--hover);flex-shrink:0;}
+.head .noimg{display:flex;align-items:center;justify-content:center;font-size:20px;}
+.head .t{flex:1;min-width:0;}
+.head .nm{font-weight:700;}
+.head .sub{font-size:12.5px;color:var(--muted);margin-top:2px;}
+.badge{display:inline-block;font-size:11.5px;font-weight:600;padding:2px 8px;border-radius:999px;margin:3px 4px 0 0;background:var(--chip);color:var(--accent);}
+.badge.warn{background:rgba(247,185,40,.15);color:var(--orange);}
+.badge.bad{background:rgba(240,40,73,.13);color:var(--red);}
+.badge.ok{background:rgba(49,162,76,.15);color:var(--green);}
+.chev{color:var(--muted);font-size:18px;}
+.body{border-top:1px solid var(--border);padding:14px;display:flex;flex-direction:column;gap:14px;}
+.sec h3{font-size:13px;text-transform:uppercase;letter-spacing:.04em;color:var(--muted);margin-bottom:8px;}
+.photos{display:grid;grid-template-columns:repeat(auto-fill,minmax(120px,1fr));gap:10px;}
+.ph{display:flex;flex-direction:column;gap:5px;}
+.ph img{width:100%;aspect-ratio:3/4;object-fit:cover;border-radius:10px;background:var(--hover);border:2px solid transparent;}
+.ph.v-worn img{border-color:#4a8cff;} .ph.v-back img{border-color:#8f6bff;}
+.ph.v-flatlay img{border-color:#31a24c;} .ph.v-detail img{border-color:#f7b928;}
+.ph .lb{font-size:11.5px;color:var(--muted);}
+.ph select{background:var(--input);border:1px solid var(--border);color:var(--text);border-radius:8px;padding:5px 6px;font-size:13px;}
+textarea{width:100%;background:var(--input);border:1px solid var(--border);color:var(--text);border-radius:10px;padding:9px 11px;min-height:74px;resize:vertical;line-height:1.45;}
+.vrow{display:flex;flex-direction:column;gap:4px;margin-bottom:10px;}
+.vrow label{font-size:13px;font-weight:600;}
+.prod{font-size:13px;line-height:1.45;padding:8px 10px;background:var(--hover);border-radius:10px;margin-bottom:6px;}
+.prod b{display:block;}
+.acts{display:flex;gap:8px;flex-wrap:wrap;align-items:center;}
+.acts label{font-size:13px;color:var(--muted);display:flex;gap:6px;align-items:center;}
+.msg{font-size:13px;}
+.msg.err{color:var(--red);} .msg.ok{color:var(--green);}
+.empty{text-align:center;color:var(--muted);padding:50px 10px;}
+.legend{display:flex;gap:10px;flex-wrap:wrap;font-size:12px;color:var(--muted);}
+.legend i{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:4px;vertical-align:-1px;}
+</style>
+{% include "inventory/_tp_chrome.html" %}
+</head>
+<body>
+<div class="topbar">
+  <h1>📝 Descriptions IA</h1>
+  <div class="topbar-right"><a href="/connaissances/">🧠 Connaissances</a><a href="/dashboard/">🏠 Dashboard</a></div>
+</div>
+<div class="wrap">
+  <p class="intro">Ce que <b>luna</b> lit pour reconnaître un produit sur la photo d'un client. Un client envoie soit une
+    photo <b>portée</b> (quelqu'un qui le porte), soit une photo <b>à plat</b> — elles ne se ressemblent pas. Ici
+    <b>terra</b> classe chaque photo de l'offre par version et écrit <b>une description par version</b>.
+    luna compare ensuite la photo du client avec la photo catalogue de la <b>même version</b>.
+    Corrigez ce qui est faux (ex. « T-shirt inclus » si ce n'est pas vrai) puis Enregistrer.</p>
+  <div class="legend"><span><i style="background:#4a8cff"></i>Porté</span><span><i style="background:#8f6bff"></i>Dos</span>
+    <span><i style="background:#31a24c"></i>À plat</span><span><i style="background:#f7b928"></i>Détail</span></div>
+  <div class="tools">
+    <input id="q" type="search" placeholder="🔍 Chercher une offre">
+    <select id="flt">
+      <option value="active">Offres actives</option>
+      <option value="noviews">Sans versions</option>
+      <option value="nodesc">Sans description</option>
+      <option value="nophoto">Sans photo</option>
+      <option value="all">Toutes</option>
+    </select>
+    <button class="btn" id="bulk-btn" type="button">✨ Décrire toutes les offres sans versions</button>
+  </div>
+  <div class="bulk" id="bulk"></div>
+  <div class="stats" id="stats"></div>
+  <div id="list"><div class="empty">Chargement…</div></div>
+</div>
+
+<script>
+let OFFERS = [], VIEWS = [], OPEN = new Set();
+const VL = {worn: 'Porté', back: 'Dos', flatlay: 'À plat', detail: 'Détail', other: 'Autre'};
+const esc = s => String(s == null ? '' : s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+async function load(){
+  const r = await fetch('/api/descriptions/', {credentials: 'include'}); const j = await r.json();
+  if (j.status !== 'ok') { document.getElementById('list').innerHTML = '<div class="empty">Accès refusé.</div>'; return; }
+  OFFERS = j.offers; VIEWS = j.views; showBulk(j.bulk); render();
+  OFFERS.filter(o => o.job === 'running').forEach(o => poll(o.id));
+}
+function stats(){
+  const act = OFFERS.filter(o => o.active);
+  const s = [['Actives', act.length], ['Avec versions', act.filter(o => Object.keys(o.views).length).length],
+    ['Sans description', act.filter(o => !o.description.trim()).length], ['Sans photo', act.filter(o => !o.photos.length).length]];
+  document.getElementById('stats').innerHTML = s.map(x => '<span>' + x[0] + ' : <b>' + x[1] + '</b></span>').join('');
+}
+function match(o){
+  const q = document.getElementById('q').value.trim().toLowerCase(), f = document.getElementById('flt').value;
+  if (q && !o.name.toLowerCase().includes(q)) return false;
+  if (f === 'all') return true;
+  if (!o.active) return false;
+  if (f === 'noviews') return !Object.keys(o.views).length;
+  if (f === 'nodesc') return !o.description.trim();
+  if (f === 'nophoto') return !o.photos.length;
+  return true;
+}
+function badges(o){
+  let b = '';
+  if (!o.active) b += '<span class="badge bad">inactive</span>';
+  if (!o.photos.length) b += '<span class="badge bad">aucune photo</span>';
+  const vk = Object.keys(o.views);
+  b += vk.length ? '<span class="badge ok">✓ ' + vk.map(k => VL[k] || k).join(' · ') + '</span>'
+    : '<span class="badge warn">pas de versions</span>';
+  if (!o.description.trim()) b += '<span class="badge warn">pas de description</span>';
+  if (o.job === 'running') b += '<span class="badge">⏳ terra décrit…</span>';
+  return b;
+}
+function cardHtml(o){
+  const p0 = o.photos[0];
+  let h = '<div class="card" id="c' + o.id + '"><div class="head" data-tog="' + o.id + '">'
+    + (p0 ? '<img loading="lazy" src="' + esc(p0.url) + '" alt="">' : '<div class="noimg">📷</div>')
+    + '<div class="t"><div class="nm">' + esc(o.name) + '</div><div class="sub">' + esc(o.pages.join(' · ') || 'aucune page')
+    + (o.at ? ' · décrit le ' + esc(o.at) + (o.model ? ' (' + esc(o.model) + ')' : '') + (o.edited ? ' · corrigé à la main' : '') : '')
+    + '</div><div>' + badges(o) + '</div></div><div class="chev">' + (OPEN.has(o.id) ? '▾' : '▸') + '</div></div>';
+  if (OPEN.has(o.id)) h += bodyHtml(o);
+  return h + '</div>';
+}
+function bodyHtml(o){
+  const opts = v => '<option value="">— version ? —</option>' + VIEWS.concat([{key: 'other', label: 'Autre'}])
+    .map(x => '<option value="' + x.key + '"' + (x.key === v ? ' selected' : '') + '>' + x.label + '</option>').join('');
+  let h = '<div class="body">';
+  h += '<div class="sec"><h3>Photos (' + o.photos.length + ') — la version de chaque photo</h3>';
+  h += o.photos.length ? '<div class="photos">' + o.photos.map(p => '<div class="ph v-' + (p.view || 'none') + '">'
+      + '<a href="' + esc(p.url) + '" target="_blank" rel="noopener"><img loading="lazy" src="' + esc(p.url) + '" alt=""></a>'
+      + '<span class="lb">' + esc(p.label || '') + '</span>'
+      + '<select data-pv="' + esc(p.key) + '">' + opts(p.view) + '</select></div>').join('') + '</div>'
+    : '<div class="msg err">Aucune photo : ajoutez des photos à l\'offre (Admin offres) puis « Décrire avec terra ».</div>';
+  h += '</div>';
+  h += '<div class="sec"><h3>Description principale (luna la lit en premier)</h3><textarea data-main>' + esc(o.description) + '</textarea></div>';
+  h += '<div class="sec"><h3>Description par version</h3>' + VIEWS.map(v => '<div class="vrow"><label>' + v.label + '</label>'
+      + '<textarea data-view="' + v.key + '" placeholder="(pas de photo ' + v.label.toLowerCase() + ' — laisser vide)">'
+      + esc(o.views[v.key] || '') + '</textarea></div>').join('') + '</div>';
+  if (o.products.length) h += '<div class="sec"><h3>Produits de l\'offre (luna lit aussi leur description)</h3>'
+    + o.products.map(p => '<div class="prod"><b>' + esc(p.name) + '</b>' + (p.description ? esc(p.description) : '<i>pas de description</i>') + '</div>').join('') + '</div>';
+  h += '<div class="acts"><button class="btn" type="button" data-save="' + o.id + '">💾 Enregistrer</button>'
+    + '<button class="btn ghost" type="button" data-gen="' + o.id + '"' + (o.job === 'running' || !o.photos.length ? ' disabled' : '') + '>✨ Décrire avec terra</button>'
+    + '<label><input type="checkbox" data-repl> remplacer aussi la description principale</label>'
+    + '<span class="msg" data-msg>' + (o.job && o.job !== 'running' ? '<span class="err">' + esc(o.job) + '</span>' : (o.job === 'running' ? '⏳ terra regarde les photos (30 s à 2 min)…' : '')) + '</span></div>';
+  return h + '</div>';
+}
+function render(){
+  stats();
+  const list = OFFERS.filter(match);
+  document.getElementById('list').innerHTML = list.length ? '<div style="display:flex;flex-direction:column;gap:10px">' + list.map(cardHtml).join('') + '</div>'
+    : '<div class="empty">Rien ne correspond.</div>';
+}
+function redraw(id){
+  const o = OFFERS.find(x => x.id === id), el = document.getElementById('c' + id);
+  if (o && el) el.outerHTML = cardHtml(o); stats();
+}
+async function refreshOne(id){
+  const j = await (await fetch('/api/descriptions/?id=' + id, {credentials: 'include'})).json();
+  if (j.status === 'ok' && j.offers[0]) { const i = OFFERS.findIndex(x => x.id === id); OFFERS[i] = j.offers[0]; redraw(id); return j.offers[0]; }
+}
+function poll(id){
+  setTimeout(async () => { const o = await refreshOne(id); if (o && o.job === 'running') poll(id); }, 5000);
+}
+document.getElementById('list').addEventListener('click', async e => {
+  const tg = e.target.closest('[data-tog]'), sv = e.target.closest('[data-save]'), gn = e.target.closest('[data-gen]');
+  if (tg) { const id = +tg.dataset.tog; OPEN.has(id) ? OPEN.delete(id) : OPEN.add(id); redraw(id); return; }
+  if (sv) {
+    const id = +sv.dataset.save, card = document.getElementById('c' + id), msg = card.querySelector('[data-msg]');
+    const views = {}; card.querySelectorAll('[data-view]').forEach(t => views[t.dataset.view] = t.value);
+    const pv = {}; card.querySelectorAll('[data-pv]').forEach(s => pv[s.dataset.pv] = s.value);
+    sv.disabled = true; msg.textContent = 'Enregistrement…';
+    const j = await (await fetch('/api/descriptions/' + id + '/save/', {method: 'POST', credentials: 'include',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({description: card.querySelector('[data-main]').value, views, photo_views: pv})})).json();
+    if (j.status === 'ok') { const i = OFFERS.findIndex(x => x.id === id); OFFERS[i] = j.offer; redraw(id);
+      const m2 = document.getElementById('c' + id).querySelector('[data-msg]'); if (m2) { m2.className = 'msg ok'; m2.textContent = '✓ Enregistré'; } }
+    else { sv.disabled = false; msg.className = 'msg err'; msg.textContent = j.message || 'Erreur'; }
+  }
+  if (gn) {
+    const id = +gn.dataset.gen, card = document.getElementById('c' + id);
+    gn.disabled = true;
+    const j = await (await fetch('/api/descriptions/' + id + '/generate/', {method: 'POST', credentials: 'include',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({replace_main: card.querySelector('[data-repl]').checked})})).json();
+    if (j.status === 'ok') { const o = OFFERS.find(x => x.id === id); o.job = 'running'; redraw(id); poll(id); }
+    else { gn.disabled = false; }
+  }
+});
+document.getElementById('list').addEventListener('change', e => {
+  const s = e.target.closest('[data-pv]'); if (!s) return;
+  const ph = s.closest('.ph'); ph.className = 'ph v-' + (s.value || 'none');
+});
+function showBulk(b){
+  const el = document.getElementById('bulk'), btn = document.getElementById('bulk-btn');
+  if (!b || !b.total && !b.running) { el.textContent = ''; btn.disabled = false; return; }
+  btn.disabled = !!b.running;
+  el.innerHTML = (b.running ? '⏳ terra décrit les offres : ' : '✓ Dernier passage : ') + b.done + ' / ' + b.total
+    + ' (' + b.filled + ' décrites' + (b.failed && b.failed.length ? ', ' + b.failed.length + ' impossibles : ' + esc(b.failed.slice(0, 6).join(' · ')) : '') + ')';
+  if (b.running) setTimeout(async () => {
+    const j = await (await fetch('/api/descriptions/generate-all/', {credentials: 'include'})).json();
+    showBulk(j.progress); if (!j.progress.running) load();
+  }, 6000);
+}
+document.getElementById('bulk-btn').onclick = async () => {
+  const btn = document.getElementById('bulk-btn'); btn.disabled = true;
+  const j = await (await fetch('/api/descriptions/generate-all/', {method: 'POST', credentials: 'include'})).json();
+  if (j.status === 'ok') showBulk(j.progress || {running: true, total: 0, done: 0, filled: 0});
+};
+document.getElementById('q').oninput = render;
+document.getElementById('flt').onchange = render;
+load();
+</script>
+</body>
+</html>

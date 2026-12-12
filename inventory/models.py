@@ -1174,6 +1174,12 @@ class Offer(models.Model):
     # Hide this product from the public storefront without deleting it (it still
     # exists for orders, Converty, etc.). Toggled in the Vitrine editor.
     shop_hidden = models.BooleanField(default=False, db_index=True)
+    # « 📝 Descriptions IA » page (owner 2026-12-12): one description PER
+    # VERSION of the photos (worn / flat lay / back / detail), written by terra,
+    # so a customer's flat-lay photo is matched against the flat-lay look:
+    # {"views": {"worn": "...", "flatlay": "..."}, "main_view": "flatlay",
+    #  "model": "gpt-6.1-terra", "at": "...", "edited": bool}
+    view_descriptions = models.JSONField(default=dict, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -1247,6 +1253,18 @@ class OfferImage(models.Model):
         help_text="Nom de la couleur affiché, ex: Blanc")
     image = models.ImageField(upload_to="offers/")
     sort = models.PositiveIntegerField(default=0)
+    # Which VERSION this photo shows — set by terra on the « Descriptions IA »
+    # page (editable there). The photo matcher compares a customer's photo with
+    # the catalogue photo of the SAME version.
+    VIEW_CHOICES = [
+        ("worn", "Porté"),
+        ("back", "Dos"),
+        ("flatlay", "À plat"),
+        ("detail", "Détail"),
+        ("other", "Autre"),
+    ]
+    view = models.CharField(max_length=10, choices=VIEW_CHOICES, blank=True,
+                            default="")
 
     class Meta:
         ordering = ["sort", "id"]
