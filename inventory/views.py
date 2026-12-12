@@ -1227,6 +1227,27 @@ def _price_agent_trace(conv, page, allow_vision=True, allow_photo_tiers=True,
     return trace
 
 
+def _is_real_share_marker(m):
+    """A stored message that really is a SHARED post/reel (caption or raw
+    attachment WITH content). Instagram adds an EMPTY template
+    ({"type": "template", "payload": {"generic": {"elements": []}}}) to any
+    message containing a PHONE NUMBER (call button) — that is NOT a share
+    (sami__dhibi + rayen_mh_m 2026-12-12: it made every later photo « a shared
+    post » -> answered with the old caption's / ad's price)."""
+    import json as _json
+    k = (m or {}).get("kind")
+    if k in ("shared_post_caption", "shared_reel"):
+        return True
+    if k != "shared_attachment_raw":
+        return False
+    try:
+        s = _json.dumps(m.get("raw") or [], ensure_ascii=False)
+    except Exception:
+        return True
+    return any(w in s for w in ('"url"', '"title"', "media_id", '"src"',
+                                '"image_url"', '"elements": [{'))
+
+
 def _price_agent_trace_raw(conv, page, allow_vision=True, allow_photo_tiers=True,
                            allow_ad_fetch=True, force_price=False):
     """PRICE AGENT (private test). Runs the 3-tier price cascade and returns a
@@ -1326,8 +1347,7 @@ def _price_agent_trace_raw(conv, page, allow_vision=True, allow_photo_tiers=True
     # "share:<url>" referral — so it always routes to the caption/ad tier, never
     # to the photo tiers.
     _is_shared_post = (
-        any((m.get("kind") in ("shared_post_caption", "shared_reel",
-                                "shared_attachment_raw"))
+        any(_is_real_share_marker(m)
             for m in (getattr(conv, "messages", None) or []))
         or str(getattr(conv, "source_ad_ref", "") or "").startswith("share:"))
     # ...but only for the photos that came WITH the share. A photo the customer
@@ -1340,8 +1360,7 @@ def _price_agent_trace_raw(conv, page, allow_vision=True, allow_photo_tiers=True
         try:
             _msgs_s = getattr(conv, "messages", None) or []
             _share_ts = [_parse_msg_ts(_m.get("ts")) for _m in _msgs_s
-                         if _m.get("kind") in ("shared_post_caption", "shared_reel",
-                                               "shared_attachment_raw")]
+                         if _is_real_share_marker(_m)]
             if str(getattr(conv, "source_ad_ref", "") or "").startswith("share:"):
                 # the shared link arrives with the customer's first message
                 for _m in _msgs_s:
