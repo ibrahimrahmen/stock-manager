@@ -3920,7 +3920,38 @@ _TEAM_REASONS = {
     "photo_request": "📸 le client veut voir une photo / vidéo",
     "photo_other_page": "⚠️ photo = produit d'une autre page — choisir le bon",
     "unhappy": "😠 client mécontent — à rappeler",
+    "call_pending": "📞 attend notre appel de confirmation",
 }
+
+
+# « ltaw ma kalmtounich / ma kalmni 7ad / ما كلمنيش » — Anas Boussama 2026-12-12
+# (Barats): ordered on 08/12, team wrote « ghodwe nkalmouk », 4 days later
+# « Slm ltaw lkalmtouni rahou » (= still nobody called me) — luna read « the
+# team just called him ».
+_CALL_WORDS = ("kalm", "kallem", "kelm", "klm", "appel", "telephon", "téléphon",
+               "كلم", "تكلم", "اتصل", "تلفون")
+_NOT_YET_WORDS = ("ltaw", "l taw", "lil taw", "7atta", "hatta", "mazel", "mazelt",
+                  "mazeltou", "ma ", "mch", "mouch", "pas encore", "toujours pas",
+                  "personne", "7ad", "حتى", "مازال", "مازلت", "ما ", "حد", "لتو",
+                  "لتوا", "للتو")
+
+
+def _waiting_for_our_call(conv, text):
+    """True when the customer says he still hasn't received our confirmation
+    call AND his order in this chat is still « non confirmée »."""
+    t = " %s " % " ".join((text or "").lower().split())
+    if not any(w in t for w in _CALL_WORDS):
+        return False
+    if not any(w in t for w in _NOT_YET_WORDS):
+        return False
+    try:
+        po = getattr(conv, "pending_order", None)
+        if po is None:
+            o = _find_order_for_conv(conv)
+            po = o
+        return po is not None and po.status == po.NON_CONFIRMEE
+    except Exception:
+        return False
 
 # « tewrini / warini / ab3athli taswira / ورّيني / نحب نشوف … » = show me.
 _PHOTO_REQ_WORDS = (
@@ -15601,6 +15632,16 @@ def _ai_fallback_brain(conv, page=None, model=None, free=False):
         "produit s'il est dans tes données), pas de gratuit ni de remise, et "
         "s'il le veut il envoie sa taille, son adresse et son numéro. Ne promets "
         "rien, ne t'excuse pas, ne le passe pas à l'équipe (needs_human=false). "
+        "APPEL PROMIS PAS REÇU : si le client dit qu'on ne l'a TOUJOURS PAS "
+        "appelé (« ltaw ma kalmtounich », « ma kalmni 7ad », « mazeltou ma "
+        "kalmtounich », « حتى حد ما كلمني », « ما كلمتونيش ») — ou même sans "
+        "négation (« ltaw lkalmtouni ») quand nous avions promis de l'appeler et "
+        "que sa commande est encore NON CONFIRMÉE dans la MÉMOIRE CLIENT — c'est "
+        "un client qui ATTEND NOTRE APPEL. Ne dis JAMAIS que l'équipe vient de "
+        "l'appeler. Réponds TOI-MÊME (needs_human=false) : excuse-toi du retard "
+        "et dis que l'équipe va l'appeler pour confirmer sa commande, sans heure "
+        "précise (ex. « Samahna 3al ta5ir 🤍 el équipe bech tkalmek bech "
+        "nconfirmiw el commande mte3ek »). L'équipe est prévenue à part. "
         "VENTE EN GROS (règle du patron 2026-12-12) : si le client veut acheter "
         "EN GROS (« begros », « bel gros », « en gros », « jomla », « جملة », "
         "« grossiste », « pour revendre », une grosse quantité) → réponds "
@@ -33945,6 +33986,17 @@ def api_messenger_webhook(request):
                         _dint = _classify_intent(conv)[0]
                         try:
                             _log_decision(conv.pk, text, _dint, has_phone_now)
+                        except Exception:
+                            pass
+                        # « ltaw ma kalmtounich » = we promised to call and his
+                        # order is still unconfirmed: alert the team (luna still
+                        # apologises — brain rule « APPEL PROMIS PAS REÇU »).
+                        try:
+                            if _waiting_for_our_call(conv, text):
+                                _open_team_task(
+                                    conv.id, "call_pending",
+                                    summary="Il attend toujours notre appel de "
+                                            "confirmation : « %s »" % (text or "")[:120])
                         except Exception:
                             pass
                         # « Mfhmtich / ma fhemtch / ما فهمتش » = he didn't get our
