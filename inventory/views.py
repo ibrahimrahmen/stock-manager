@@ -6340,6 +6340,8 @@ def _match_product_by_image(local_images, url_images, offers_data):
     the strong model ONLY on uncertain photos, and a low-confidence match always
     gets a second, stronger opinion before it's shown."""
     base = _match_product_by_image_once(local_images, url_images, offers_data)
+    _photo_stat("photos")
+    _photo_stat("model:" + (_vision_model() or "?"))
     # Escalation CHAIN (owner 2026-12-12): luna -> terra -> gpt-4o-mini. Each
     # next model runs ONLY if the best answer so far is still weak (< 90% / not
     # confident / no product). gpt-4o-mini is great on photos but bills images
@@ -6362,6 +6364,7 @@ def _match_product_by_image(local_images, url_images, offers_data):
                      or _weak_score) and not b.get("_not_product")
             if not needs:
                 break
+            _photo_stat("model:" + strong)
             s = _match_product_by_image_once(
                 local_images, url_images, offers_data, model=strong)
             if s and s.get("name"):
@@ -6381,7 +6384,73 @@ def _match_product_by_image(local_images, url_images, offers_data):
                 best = s
         except Exception:
             continue
+    try:
+        _bb = best or {}
+        if _bb.get("name") and _bb.get("score") is not None \
+                and _bb.get("score") >= VISION_ESCALATE_SCORE:
+            _photo_stat("recognised_90")
+        elif _bb.get("_not_product"):
+            _photo_stat("not_clothing")
+        else:
+            _photo_stat("unsure_to_team")
+    except Exception:
+        pass
     return best
+
+
+def _photo_stat(key):
+    """Daily counter of photo analyses (owner 2026-12-12: « how many pictures
+    analysed yesterday and with which model? »). Stored as an AppSetting row per
+    day (shared by every server process, survives restarts). Never raises."""
+    try:
+        import json as _js
+        from django.utils import timezone as _tzp
+        from django.db import transaction as _tx
+        from .models import AppKeyValue as AppSetting
+        day = _tzp.localdate().isoformat()
+        k = "photo_stats:%s" % day
+        with _tx.atomic():
+            row = AppSetting.objects.select_for_update().filter(key=k).first()
+            data = {}
+            if row is not None:
+                try:
+                    data = _js.loads(row.value or "{}")
+                except Exception:
+                    data = {}
+            data[key] = int(data.get(key, 0)) + 1
+            if row is None:
+                AppSetting.objects.create(key=k, value=_js.dumps(data))
+            else:
+                row.value = _js.dumps(data)
+                row.save(update_fields=["value"])
+    except Exception:
+        pass
+
+
+@login_required(login_url="/login/")
+def api_photo_stats(request):
+    """GET ?days=7 -> photo analyses per day: how many, per model, outcome."""
+    if not request.user.is_superuser:
+        return JsonResponse({"status": "error", "message": "Accès refusé."}, status=403)
+    import json as _js
+    from datetime import timedelta as _td
+    from django.utils import timezone as _tzp
+    from .models import AppKeyValue as AppSetting
+    try:
+        days = max(1, min(60, int(request.GET.get("days") or 7)))
+    except Exception:
+        days = 7
+    today = _tzp.localdate()
+    out = []
+    for i in range(days):
+        d = (today - _td(days=i)).isoformat()
+        row = AppSetting.objects.filter(key="photo_stats:%s" % d).first()
+        try:
+            data = _js.loads(row.value) if row else {}
+        except Exception:
+            data = {}
+        out.append({"day": d, **data})
+    return JsonResponse({"status": "ok", "days": out})
 
 
 def _vision_model_final():
