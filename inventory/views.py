@@ -3919,6 +3919,7 @@ _TEAM_REASONS = {
     "team_talking": "🧑 l'équipe parle avec ce client — à vous de répondre",
     "photo_request": "📸 le client veut voir une photo / vidéo",
     "photo_other_page": "⚠️ photo = produit d'une autre page — choisir le bon",
+    "unhappy": "😠 client mécontent — à rappeler",
 }
 
 # « tewrini / warini / ab3athli taswira / ورّيني / نحب نشوف … » = show me.
@@ -14475,6 +14476,65 @@ _FEEDBACK_NEG_WORDS = (
 def _feedback_is_negative(text):
     t = " %s " % " ".join((text or "").lower().split())
     return any(k in t for k in _FEEDBACK_NEG_WORDS)
+
+
+# A customer who is UNHAPPY / complaining / leaving (Lill Yamall 2026-12-12,
+# Arrow: « qualité médiocre… 100 % polyester… déçu », then « je ne commanderai
+# plus jamais… au revoir », then a sarcastic public comment). After such a
+# message luna must not chirp « Marhbé » or ask him to complete an order.
+_UNHAPPY_WORDS = (
+    "médiocre", "mediocre", "déçu", "decu", "déçue", "décevant", "decevant",
+    "non satisfait", "pas satisfait", "insatisfait", "arnaque", "escroc",
+    "honte", "rembours", "plus jamais", "jamais plus", "qualité nulle",
+    "qualite nulle", "ma 3ejbetnich", "ma3jbetnich", "ma 3jbetnich", "khayeb",
+    "khayba", "khayba barcha", "tna7ilt", "t7ayel", "ما عجبتنيش", "ماعجبتنيش",
+    "خايب", "خايبة", "تحيل", "سرقة", "الوداع", "ماعداش باش", "ماعادش باش",
+    "ما عادش باش", "مانيش باش نعاود", "ما نعاودش", "manich bech n3awed",
+    "ma3adech bech", "ma 3adech bech")
+
+
+def _is_unhappy_text(text):
+    t = " %s " % " ".join((text or "").lower().split())
+    return any(k in t for k in _UNHAPPY_WORDS)
+
+
+def _customer_unhappy_recent(conv, hours=48, last=4):
+    """True when one of the customer's last few messages (last 48 h) is a
+    complaint / « goodbye, never again »."""
+    import time as _t
+    try:
+        now = _t.time()
+        seen = 0
+        for m in reversed(_clean_conversation_messages(conv.messages or [])):
+            if m.get("from") != "user":
+                continue
+            txt = m.get("text") or ""
+            if _is_meta_system_user_text(txt):
+                continue
+            ts = _parse_msg_ts(m.get("ts"))
+            if ts is not None and now - ts > hours * 3600:
+                break
+            if _is_unhappy_text(txt):
+                return True
+            seen += 1
+            if seen >= last:
+                break
+    except Exception:
+        pass
+    return False
+
+
+def _order_still_open(conv):
+    """The chat has no order yet, or its order is still « non confirmée ».
+    Once the team confirmed / shipped it, the « complete your order » flow must
+    never ask him for his address / size / colour again (Lill Yamall's order
+    #37759 was EN COURS and got « send us the address, size and colour »
+    twice — only because his old phone number is still in the chat)."""
+    try:
+        po = getattr(conv, "pending_order", None)
+        return po is None or po.status == po.NON_CONFIRMEE
+    except Exception:
+        return True
 
 
 def _has_received_order(conv):
@@ -34203,6 +34263,37 @@ def api_messenger_webhook(request):
                                 _ans = (_xa.get("reply") or "") if _xa.get("mode") == "auto" else ""
                                 if _xa.get("mode") == "propose":
                                     _faq_fired = True  # sensitive -> wall, stay silent
+                                # Already told him to call (any language) and he
+                                # writes AGAIN, still unhappy -> never repeat the
+                                # line (Lill Yamall got it in Latin then Arabic);
+                                # hand him to the team to call back.
+                                try:
+                                    _xsent = any(
+                                        m.get("from") == "page"
+                                        and _EXCHANGE_NUMBER in (m.get("text") or "")
+                                        for m in (conv.messages or [])[-12:])
+                                    if _ans and _xsent:
+                                        _ans = ""
+                                        _faq_fired = True
+                                        _open_team_task(
+                                            conv.id, "unhappy",
+                                            summary="Il a déjà eu le numéro "
+                                                    "d'échange et réécrit "
+                                                    "(mécontent ?) — à rappeler.",
+                                            suggestion="")
+                                    elif _ans and _is_unhappy_text(text):
+                                        # first answer to a complaint: apologise
+                                        _ans = ({"fr": "Toutes nos excuses 🤍 ",
+                                                 "ar": "سامحنا برشا 🤍 "}
+                                                .get(_lang, "Samahna barcha 🤍 ")
+                                                + _ans)
+                                        _open_team_task(
+                                            conv.id, "unhappy",
+                                            summary="Réclamation : « %s »"
+                                                    % (text or "")[:160],
+                                            suggestion="")
+                                except Exception:
+                                    pass
                         elif _dint == "order_lookup":
                             try:
                                 _ans = _order_lookup_reply(conv, _lang) or ""
@@ -34404,8 +34495,28 @@ def api_messenger_webhook(request):
                 # it carries no order request. Deduped (two acks in a row don't
                 # both get a marhbé) and Barats-only. The 10s _delayed_autoreply
                 # still cancels if a human replies first.
+                # An UNHAPPY customer (complaint / « never again » in his last
+                # messages) or a bare « ........ » (frustration, not an « ok »)
+                # gets NO cheerful « Marhbé » — the team is told instead.
+                _unhappy_now = False
                 if (_price_only_on and not _faq_fired and not is_echo
                         and not _reply_dup and not images
+                        and _is_bare_ack(text)):
+                    try:
+                        _unhappy_now = (_customer_unhappy_recent(conv)
+                                        or bool(_price_re_mod.fullmatch(
+                                            r"[.\s…]{2,}", (text or "").strip())))
+                    except Exception:
+                        _unhappy_now = False
+                    if _unhappy_now:
+                        _faq_fired = True
+                        _open_team_task(conv.id, "unhappy",
+                                        summary="Client mécontent (réclamation "
+                                                "récente) — pas de réponse "
+                                                "automatique, à rappeler.")
+                if (_price_only_on and not _faq_fired and not is_echo
+                        and not _reply_dup and not images
+                        and not _unhappy_now
                         and _is_bare_ack(text)):
                     _acked = any(
                         m.get("from") == "page" and m.get("ack")
@@ -34727,7 +34838,8 @@ def api_messenger_webhook(request):
                         except Exception:
                             pass
 
-                if not _external_agent and not conv.auto_replied and has_phone_now:
+                if (not _external_agent and not conv.auto_replied and has_phone_now
+                        and _order_still_open(conv)):
                     from django.utils import timezone as _tz2
                     from datetime import timedelta as _td2
                     recently_greeted = (MessengerConversation.objects
