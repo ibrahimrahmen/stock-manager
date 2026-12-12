@@ -1317,6 +1317,43 @@ class OfferFingerprintImage(models.Model):
                 pass
 
 
+class UnrecognizedPhoto(models.Model):
+    """« 📷 Photos non reconnues » (owner 2026-12-12): a customer photo that NO
+    model recognised (luna -> terra -> gpt-4o-mini). A COPY is kept (Facebook
+    links expire) with what each model saw/answered, so the team can say which
+    product it is -> it becomes an AI-only photo of that offer (free exact match
+    next time + a better example for luna). Internal only; auto-deleted after
+    60 days."""
+    PENDING, ASSIGNED, NOT_OURS, NOT_CLOTHING = ("pending", "assigned",
+                                                 "not_ours", "not_clothing")
+    STATUS_CHOICES = [(PENDING, "À trier"), (ASSIGNED, "Produit trouvé"),
+                      (NOT_OURS, "Pas chez nous"), (NOT_CLOTHING, "Pas un vêtement")]
+    conversation_id = models.IntegerField(db_index=True)
+    sender_name = models.CharField(max_length=200, blank=True, default="")
+    platform = models.CharField(max_length=20, blank=True, default="")
+    sales_page_id = models.IntegerField(null=True, blank=True)
+    image = models.ImageField(upload_to="unrecognized/")
+    img_hash = models.CharField(max_length=40, blank=True, default="", db_index=True)
+    customer_view = models.CharField(max_length=10, blank=True, default="")
+    seen = models.TextField(blank=True, default="")
+    # [{model, mode, seen, guess, score, confident, candidates, no_match}]
+    attempts = models.JSONField(default=list, blank=True)
+    status = models.CharField(max_length=15, choices=STATUS_CHOICES,
+                              default=PENDING, db_index=True)
+    offer = models.ForeignKey(Offer, on_delete=models.SET_NULL, null=True,
+                              blank=True, related_name="unrecognized_photos")
+    view = models.CharField(max_length=10, blank=True, default="")
+    resolved_by = models.CharField(max_length=120, blank=True, default="")
+    resolved_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"Photo non reconnue #{self.pk} — {self.sender_name}"
+
+
 # ---------------------------------------------------------------------------
 # ADS — Meta/Facebook ad campaigns synced from the Google Sheet (n8n fills it).
 # Each ad links to ONE offer; an offer can have MANY ads. Spend is synced from

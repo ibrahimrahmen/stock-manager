@@ -6579,6 +6579,29 @@ VISION_ESCALATE_SCORE = 90  # below this correspondence %, re-check on the stron
 VISION_VISUAL_SHORTLIST = 6  # top-N candidates whose REAL catalogue photo is compared visually
 
 
+def _photo_attempt(res, model, mode):
+    """Note one model's attempt (for « Photos non reconnues »). Never raises."""
+    try:
+        lst = getattr(_PHOTO_CTX, "attempts", None)
+        if lst is None:
+            return
+        r = res if isinstance(res, dict) else {}
+        seen = (r.get("_seen") or "").strip()
+        lst.append({
+            "model": (r.get("model") or model or "?"),
+            "mode": mode,
+            "seen": seen[:600],
+            "guess": r.get("name") or "",
+            "score": r.get("score"),
+            "confident": bool(r.get("confident")),
+            "candidates": list(r.get("visual_candidates") or [])[:8],
+            "no_match": bool(r.get("_no_candidate")) or not r.get("name"),
+            "error": (not r) and "pas de réponse" or "",
+        })
+    except Exception:
+        pass
+
+
 def _match_product_by_image(local_images, url_images, offers_data):
     """Cheap-model-first, escalate-to-STRONG-on-weak-match wrapper. Runs the cheap
     model; it re-runs on the stronger model (gpt-6.1-terra on OpenAI) when the
@@ -6587,6 +6610,7 @@ def _match_product_by_image(local_images, url_images, offers_data):
     the strong model ONLY on uncertain photos, and a low-confidence match always
     gets a second, stronger opinion before it's shown."""
     base = _match_product_by_image_once(local_images, url_images, offers_data)
+    _photo_attempt(base, _vision_model(), "décrit + compare")
     _photo_stat("photos")
     _photo_stat("model:" + (_vision_model() or "?"))
     # Escalation CHAIN (owner 2026-12-12): luna -> terra -> gpt-4o-mini. Each
@@ -6618,6 +6642,7 @@ def _match_product_by_image(local_images, url_images, offers_data):
                 s = _match_product_by_image_once(
                     local_images, url_images, offers_data, model=strong,
                     prepared_seen=_base_seen)
+                _photo_attempt(s, strong, "compare (liste de luna)")
                 if not s or s.get("_no_candidate"):
                     # SECOND CHANCE: none of luna's 6 matches -> this model
                     # describes the photo itself, new catalogue search, new 6
@@ -6626,11 +6651,13 @@ def _match_product_by_image(local_images, url_images, offers_data):
                     _photo_stat("second_chance")
                     s2 = _match_product_by_image_once(
                         local_images, url_images, offers_data, model=strong)
+                    _photo_attempt(s2, strong, "2e chance : décrit + compare")
                     if s2:
                         s = s2
             else:
                 s = _match_product_by_image_once(
                     local_images, url_images, offers_data, model=strong)
+                _photo_attempt(s, strong, "décrit + compare")
             if s and s.get("name"):
                 _sscore = s.get("score")
                 # Take the stronger model's answer when it's confident, when the
@@ -7763,6 +7790,116 @@ def _resolve_ad_line_offer(conv, page, local_images, url_images):
 
 
 def _identify_offer_for_conv(conv, page=None, persist=False):
+    """Wrapper: runs the identification and, when NO model recognised the
+    customer's photo, keeps a copy + every model's attempt in « 📷 Photos non
+    reconnues » for the team to sort (owner 2026-12-12)."""
+    _PHOTO_CTX.attempts = []
+    try:
+        res = _identify_offer_for_conv_inner(conv, page=page, persist=persist)
+        try:
+            _maybe_record_unrecognized(conv, page, res,
+                                       list(_PHOTO_CTX.attempts or []))
+        except Exception:
+            pass
+        return res
+    finally:
+        _PHOTO_CTX.attempts = None
+
+
+def _maybe_record_unrecognized(conv, page, res, attempts):
+    """Save the customer's photo when the vision chain ran THIS time and ended
+    unsure (no product, or < 90% / not confident). Skips test requests, stored
+    re-uses, 'not clothing' and duplicates (same photo, same chat)."""
+    if not attempts or not isinstance(res, dict):
+        return
+    if (getattr(_VISION_TEST_OVERRIDE, "model", "")
+            or getattr(_VISION_TEST_OVERRIDE, "v2", None) is not None):
+        return
+    if not getattr(conv, "pk", None) or res.get("_from_store") \
+            or res.get("_not_product") or not res.get("_has_customer_photo"):
+        return
+    _sc = res.get("score")
+    ok = bool(res.get("name")) and bool(res.get("confident")) and (
+        _sc is None or _sc >= VISION_ESCALATE_SCORE)
+    if ok:
+        return
+    raw = None
+    for p in (res.get("match_local") or [])[:1]:
+        try:
+            with open(p, "rb") as f:
+                raw = f.read()
+        except Exception:
+            raw = None
+    if raw is None:
+        import urllib.request as _ureq
+        for u in (res.get("match_urls") or [])[:1]:
+            try:
+                req = _ureq.Request(u, headers={"User-Agent": "Mozilla/5.0"})
+                with _ureq.urlopen(req, timeout=10) as r:
+                    raw = r.read()
+            except Exception:
+                raw = None
+    if not raw:
+        return
+    import io as _io
+    from PIL import Image as _Img
+    from django.core.files.base import ContentFile
+    from .models import UnrecognizedPhoto
+    try:
+        im = _Img.open(_io.BytesIO(raw)).convert("RGB")
+        im.thumbnail((1200, 1200))
+        buf = _io.BytesIO()
+        im.save(buf, "JPEG", quality=85)
+        jpg = buf.getvalue()
+    except Exception:
+        return
+    try:
+        h = _image_dhash(jpg) or ""
+    except Exception:
+        h = ""
+    if h and UnrecognizedPhoto.objects.filter(conversation_id=conv.pk,
+                                              img_hash=h).exists():
+        return
+    seen = ""
+    for a in attempts:
+        if a.get("seen"):
+            seen = a["seen"]
+            break
+    try:
+        sp = _conv_sp_id(conv)
+    except Exception:
+        sp = getattr(page, "pk", None)
+    rec = UnrecognizedPhoto(
+        conversation_id=conv.pk,
+        sender_name=(getattr(conv, "sender_name", "") or "")[:200],
+        platform=(getattr(conv, "platform", "") or "")[:20],
+        sales_page_id=sp, img_hash=h[:40], customer_view=_seen_view(seen),
+        seen=seen[:2000], attempts=attempts[:8])
+    rec.image.save("conv%s_%s.jpg" % (conv.pk, (h or "x")[:12]), ContentFile(jpg),
+                   save=True)
+    _purge_old_unrecognized()
+
+
+def _purge_old_unrecognized(days=60):
+    """Customer photos are kept 60 days max (internal; sorted ones already
+    copied to the offer). Runs at most once an hour."""
+    from django.core.cache import cache
+    if cache.get("unrec_purge"):
+        return
+    cache.set("unrec_purge", 1, 3600)
+    from django.utils import timezone as _tz
+    from datetime import timedelta as _td
+    from .models import UnrecognizedPhoto
+    for r in UnrecognizedPhoto.objects.filter(
+            created_at__lt=_tz.now() - _td(days=days))[:500]:
+        try:
+            r.image.delete(save=False)
+        except Exception:
+            pass
+        r.delete()
+
+
+def _identify_offer_for_conv_inner(conv, page=None, persist=False):
     """SHARED product identification used by BOTH the reply bot and the capture
     cascade. Runs the same cascade: compare the customer's photo to the ad image
     (fetched, or the shared-ad image in the chat) -> if it's the ad's product,
@@ -11091,6 +11228,9 @@ import threading as _threading_vt
 # WITHOUT changing the live configuration. Thread-local: never leaks to the
 # customer-facing workers.
 _VISION_TEST_OVERRIDE = _threading_vt.local()
+# « Photos non reconnues »: each model's attempt on the current photo, collected
+# by _match_product_by_image while _identify_offer_for_conv runs.
+_PHOTO_CTX = _threading_vt.local()
 
 
 def _vision_test_override():
@@ -17065,6 +17205,132 @@ def api_team_tasks(request):
         })
     return JsonResponse({"status": "ok", "count": len(rows), "rows": rows,
                          "pages": _luna_page_list()})
+
+
+@login_required(login_url="/login/")
+def unrecognized_page(request):
+    """« 📷 Photos non reconnues » — customer photos no model recognised."""
+    if not _team_inbox_access(request):
+        return redirect("home")
+    return render(request, "inventory/unrecognized.html", {})
+
+
+def _unrec_payload(r, sp_names):
+    from django.utils import timezone as _tz
+    try:
+        url = r.image.url
+    except Exception:
+        url = ""
+    return {
+        "id": r.id, "url": url, "conv": r.conversation_id,
+        "name": r.sender_name or "client", "platform": r.platform,
+        "page": sp_names.get(r.sales_page_id, ""),
+        "view": r.customer_view, "seen": r.seen, "attempts": r.attempts or [],
+        "status": r.status, "offer": r.offer.name if r.offer_id else "",
+        "offer_id": r.offer_id, "by": r.resolved_by,
+        "at": _tz.localtime(r.created_at).strftime("%d/%m %H:%M"),
+    }
+
+
+@login_required(login_url="/login/")
+def api_unrecognized(request):
+    """GET ?status=pending|done -> photos + offers list + simple stats."""
+    if not _team_inbox_access(request):
+        return JsonResponse({"status": "error", "message": "Accès refusé."}, status=403)
+    from django.utils import timezone as _tz
+    from datetime import timedelta as _td
+    from django.db.models import Count
+    from .models import UnrecognizedPhoto, Offer, SalesPage
+    try:
+        _purge_old_unrecognized()
+    except Exception:
+        pass
+    sp_names = dict(SalesPage.objects.values_list("id", "name"))
+    st = request.GET.get("status", "pending")
+    qs = UnrecognizedPhoto.objects.select_related("offer")
+    qs = (qs.filter(status=UnrecognizedPhoto.PENDING) if st == "pending"
+          else qs.exclude(status=UnrecognizedPhoto.PENDING))
+    rows = [_unrec_payload(r, sp_names) for r in qs[:200]]
+    since = _tz.now() - _td(days=7)
+    week = UnrecognizedPhoto.objects.filter(created_at__gte=since)
+    per_day = {}
+    for d in week.values_list("created_at", flat=True):
+        k = _tz.localtime(d).strftime("%d/%m")
+        per_day[k] = per_day.get(k, 0) + 1
+    top = list(UnrecognizedPhoto.objects.filter(status=UnrecognizedPhoto.ASSIGNED)
+               .values("offer__name").annotate(n=Count("id")).order_by("-n")[:8])
+    return JsonResponse({
+        "status": "ok", "photos": rows,
+        "pending": UnrecognizedPhoto.objects.filter(
+            status=UnrecognizedPhoto.PENDING).count(),
+        "per_day": per_day,
+        "top": [{"offer": t["offer__name"] or "?", "n": t["n"]} for t in top],
+        "offers": [{"id": o.id, "name": o.name} for o in
+                   Offer.objects.filter(is_active=True).order_by("name")],
+        "views": [{"key": k, "label": l} for k, l in OFFER_VIEWS],
+    })
+
+
+@csrf_exempt
+@login_required(login_url="/login/")
+def api_unrecognized_action(request, pk):
+    """POST {action: assign|not_ours|not_clothing|reopen|delete, offer_id?, view?}
+    assign = the photo becomes an AI-only photo of that offer (+ free hash)."""
+    if not _team_inbox_access(request):
+        return JsonResponse({"status": "error", "message": "Accès refusé."}, status=403)
+    if request.method != "POST":
+        return JsonResponse({"status": "error", "message": "POST requis."}, status=405)
+    from django.utils import timezone as _tz
+    from django.core.files.base import ContentFile
+    from .models import UnrecognizedPhoto, Offer, OfferFingerprintImage, SalesPage
+    r = UnrecognizedPhoto.objects.filter(pk=pk).first()
+    if r is None:
+        return JsonResponse({"status": "error", "message": "Introuvable."}, status=404)
+    try:
+        d = json.loads(request.body.decode("utf-8") or "{}")
+    except Exception:
+        d = {}
+    act = d.get("action")
+    who = (getattr(request.user, "username", "") or "")[:120]
+    if act == "delete":
+        try:
+            r.image.delete(save=False)
+        except Exception:
+            pass
+        r.delete()
+        return JsonResponse({"status": "ok", "deleted": True})
+    if act == "assign":
+        o = Offer.objects.filter(pk=d.get("offer_id")).first()
+        if o is None:
+            return JsonResponse({"status": "error", "message": "Choisissez le produit."},
+                                status=400)
+        view = str(d.get("view") or r.customer_view or "")
+        if view not in _OFFER_VIEW_KEYS:
+            view = "other"
+        try:
+            with r.image.open("rb") as f:
+                raw = f.read()
+            fp = OfferFingerprintImage(offer=o, view=view,
+                                       note="Photo client non reconnue",
+                                       sort=o.fingerprint_images.count())
+            fp.image.save("client_%s.jpg" % r.id, ContentFile(raw), save=True)
+            _add_offer_hashes(o, [fp.image.path])
+        except Exception as e:
+            return JsonResponse({"status": "error",
+                                 "message": "Copie impossible : %s" % str(e)[:80]},
+                                status=500)
+        r.offer, r.view, r.status = o, view, UnrecognizedPhoto.ASSIGNED
+    elif act in (UnrecognizedPhoto.NOT_OURS, UnrecognizedPhoto.NOT_CLOTHING):
+        r.status = act
+    elif act == "reopen":
+        r.status, r.offer = UnrecognizedPhoto.PENDING, None
+    else:
+        return JsonResponse({"status": "error", "message": "Action inconnue."},
+                            status=400)
+    r.resolved_by, r.resolved_at = who, _tz.now()
+    r.save()
+    sp_names = dict(SalesPage.objects.values_list("id", "name"))
+    return JsonResponse({"status": "ok", "photo": _unrec_payload(r, sp_names)})
 
 
 @login_required(login_url="/login/")

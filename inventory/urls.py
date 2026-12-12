@@ -224,6 +224,10 @@ urlpatterns = [
     # Product knowledge luna learns from the team (owner 2026-12-10)
     path("connaissances/", views.knowledge_page, name="knowledge_page"),
     path("descriptions/", views.descriptions_page, name="descriptions_page"),
+    path("photos-non-reconnues/", views.unrecognized_page, name="unrecognized_page"),
+    path("api/unrecognized/", views.api_unrecognized, name="api_unrecognized"),
+    path("api/unrecognized/<int:pk>/action/", views.api_unrecognized_action,
+         name="api_unrecognized_action"),
     path("api/descriptions/", views.api_descriptions, name="api_descriptions"),
     path("api/descriptions/generate-all/", views.api_descriptions_generate_all,
          name="api_descriptions_generate_all"),

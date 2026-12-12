@@ -701,6 +701,15 @@
       </div>
       <div class="bubble-arrow">→</div>
     </a>
+    <!-- PHOTOS NON RECONNUES (aucun modèle n'a reconnu le produit) -->
+    <a href="{% url 'unrecognized_page' %}" class="bubble bubble-shipping" style="border-color:rgba(240,40,73,0.25);">
+      <div class="bubble-icon" style="background:rgba(240,40,73,0.10);font-size:20px;">📷</div>
+      <div>
+        <div class="bubble-title">Photos non reconnues</div>
+        <div class="bubble-sub">Ni luna, ni terra, ni gpt-4o-mini — dites quel produit c'est</div>
+      </div>
+      <div class="bubble-arrow">→</div>
+    </a>
     <script>
     fetch('/api/team-tasks/', {credentials: 'include'}).then(r => r.json()).then(j => {
       const el = document.getElementById('luna-cnt');

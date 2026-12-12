@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html lang="fr" data-theme="{{ user_theme|default:'dark' }}">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Photos non reconnues — Barats</title>
+<link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0;}
+:root{--bg:#18191a;--panel:#242526;--hover:#3a3b3c;--border:rgba(255,255,255,.08);--text:#e4e6eb;
+  --muted:#b0b3b8;--accent:#7b5cff;--input:#3a3b3c;--green:#31a24c;--red:#f02849;--orange:#f7b928;--chip:#2d3f5c;}
+html[data-theme="light"]{--bg:#f0f2f5;--panel:#ffffff;--hover:#f2f2f2;--border:rgba(0,0,0,.09);--text:#050505;
+  --muted:#65676b;--accent:#6a4cf0;--input:#f0f2f5;--chip:#e7f3ff;--orange:#c77c00;}
+body{background:var(--bg);color:var(--text);font-family:'DM Sans',system-ui,sans-serif;font-size:15px;}
+button,input,select{font:inherit;}
+.topbar{display:flex;align-items:center;gap:10px;padding:12px max(16px,env(safe-area-inset-left,0px));
+  background:var(--panel);border-bottom:1px solid var(--border);position:sticky;top:0;z-index:5;}
+.topbar h1{font-size:18px;font-weight:700;}
+.topbar-right{margin-left:auto;display:flex;gap:8px;align-items:center;}
+.topbar-right a{color:var(--muted);text-decoration:none;font-size:13px;padding:6px 11px;border:1px solid var(--border);border-radius:20px;white-space:nowrap;}
+.wrap{max-width:980px;margin:0 auto;padding:16px max(16px,env(safe-area-inset-left,0px)) 60px;display:flex;flex-direction:column;gap:12px;}
+.intro{color:var(--muted);font-size:13.5px;line-height:1.55;}
+.tabs{display:flex;gap:8px;flex-wrap:wrap;}
+.tab{border:1px solid var(--border);background:var(--panel);color:var(--muted);border-radius:20px;padding:7px 14px;cursor:pointer;font-weight:600;}
+.tab.on{background:var(--accent);color:#fff;border-color:transparent;}
+.stats{display:flex;gap:8px;flex-wrap:wrap;font-size:12.5px;}
+.stats span{background:var(--panel);border:1px solid var(--border);border-radius:999px;padding:4px 10px;}
+.card{background:var(--panel);border:1px solid var(--border);border-radius:14px;display:flex;gap:14px;padding:12px;}
+.card .ph{width:190px;flex-shrink:0;}
+.card .ph img{width:100%;max-height:300px;object-fit:contain;border-radius:10px;background:var(--hover);display:block;}
+.card .b{flex:1;min-width:0;display:flex;flex-direction:column;gap:10px;}
+.who{font-weight:700;}
+.meta{font-size:12.5px;color:var(--muted);}
+.badge{display:inline-block;font-size:11.5px;font-weight:600;padding:2px 8px;border-radius:999px;background:var(--chip);color:var(--accent);margin-right:4px;}
+.badge.ok{background:rgba(49,162,76,.15);color:var(--green);}
+.badge.bad{background:rgba(240,40,73,.13);color:var(--red);}
+table{width:100%;border-collapse:collapse;font-size:12.5px;}
+.tw{overflow-x:auto;}
+th,td{text-align:left;padding:6px 7px;border-bottom:1px solid var(--border);vertical-align:top;}
+th{color:var(--muted);font-weight:600;font-size:11.5px;text-transform:uppercase;letter-spacing:.03em;}
+td.m{font-weight:700;white-space:nowrap;}
+td .saw{color:var(--muted);max-width:360px;}
+.cands{font-size:12px;color:var(--muted);}
+.acts{display:flex;gap:8px;flex-wrap:wrap;align-items:center;}
+.acts input,.acts select{background:var(--input);border:1px solid var(--border);color:var(--text);border-radius:9px;padding:8px 10px;}
+.acts input{min-width:220px;flex:1;}
+.btn{border:none;border-radius:10px;padding:8px 13px;font-weight:600;cursor:pointer;background:var(--accent);color:#fff;}
+.btn.ghost{background:var(--hover);color:var(--text);}
+.btn.ok{background:var(--green);}
+.msg{font-size:12.5px;}
+.msg.err{color:var(--red);}
+.empty{text-align:center;color:var(--muted);padding:50px 10px;line-height:1.6;}
+details summary{cursor:pointer;color:var(--muted);font-size:12.5px;}
+@media (max-width:640px){.card{flex-direction:column;}.card .ph{width:100%;}.card .ph img{max-height:240px;}}
+</style>
+{% include "inventory/_tp_chrome.html" %}
+</head>
+<body>
+<div class="topbar">
+  <h1>📷 Photos non reconnues</h1>
+  <div class="topbar-right"><a href="/descriptions/">📝 Descriptions IA</a><a href="/dashboard/">🏠 Dashboard</a></div>
+</div>
+<div class="wrap">
+  <p class="intro">Les photos de clients qu'<b>aucun modèle</b> n'a reconnues (luna → terra → gpt-4o-mini), avec ce que
+    chaque modèle a vu et répondu. Dites quel produit c'est : la photo devient une photo <b>🔒 IA seulement</b> de ce
+    produit — la prochaine fois la même photo est reconnue gratuitement, et luna reconnaît mieux les photos du même genre.
+    Interne seulement, supprimées automatiquement après 60 jours.</p>
+  <div class="tabs"><button class="tab on" data-st="pending" type="button">À trier <span id="n-p"></span></button>
+    <button class="tab" data-st="done" type="button">Déjà triées</button></div>
+  <div class="stats" id="stats"></div>
+  <datalist id="offers"></datalist>
+  <div id="list"><div class="empty">Chargement…</div></div>
+</div>
+<script>
+let ST = 'pending', DATA = null;
+const VL = {worn: 'Porté', back: 'Dos', flatlay: 'À plat', detail: 'Détail', other: 'Autre', '': '?'};
+const SL = {assigned: 'Produit trouvé', not_ours: 'Pas chez nous', not_clothing: 'Pas un vêtement'};
+const esc = s => String(s == null ? '' : s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+async function load(){
+  const j = await (await fetch('/api/unrecognized/?status=' + ST, {credentials: 'include'})).json();
+  if (j.status !== 'ok') { document.getElementById('list').innerHTML = '<div class="empty">Accès refusé.</div>'; return; }
+  DATA = j;
+  document.getElementById('n-p').textContent = j.pending ? '(' + j.pending + ')' : '';
+  document.getElementById('offers').innerHTML = j.offers.map(o => '<option value="' + esc(o.name) + '">').join('');
+  const days = Object.entries(j.per_day).map(([d, n]) => d + ' : ' + n).join(' · ');
+  document.getElementById('stats').innerHTML = '<span>7 derniers jours : <b>' + (days || '0') + '</b></span>'
+    + (j.top.length ? '<span>Produits les plus ratés : ' + j.top.map(t => esc(t.offer) + ' (' + t.n + ')').join(', ') + '</span>' : '');
+  render();
+}
+function attemptsHtml(a){
+  if (!a.length) return '';
+  return '<div class="tw"><table><tr><th>Modèle</th><th>Ce qu\'il a fait</th><th>Ce qu\'il a vu</th><th>Réponse</th></tr>'
+    + a.map(x => '<tr><td class="m">' + esc(x.model) + '</td><td>' + esc(x.mode) + '</td><td><div class="saw">'
+      + esc((x.seen || '').replace(/KEYWORDS:.*$/s, '').slice(0, 220)) + '</div>'
+      + (x.candidates && x.candidates.length ? '<div class="cands">comparé à : ' + esc(x.candidates.join(', ')) + '</div>' : '') + '</td><td>'
+      + (x.guess ? esc(x.guess) + (x.score != null ? ' — <b>' + x.score + '%</b>' : '') + (x.confident ? '' : ' (pas sûr)')
+        : '<span class="badge bad">aucun</span>') + '</td></tr>').join('') + '</table></div>';
+}
+function cardHtml(p){
+  const best = (p.attempts || []).filter(a => a.guess).sort((a, b) => (b.score || 0) - (a.score || 0))[0];
+  let h = '<div class="card" id="u' + p.id + '"><div class="ph"><a href="' + esc(p.url) + '" target="_blank" rel="noopener"><img loading="lazy" src="' + esc(p.url) + '" alt=""></a></div><div class="b">'
+    + '<div><span class="who">' + esc(p.name) + '</span> <span class="meta">· ' + esc(p.page || p.platform) + ' · ' + esc(p.at)
+    + ' · photo <b>' + esc(VL[p.view] || '?') + '</b></span></div>' + attemptsHtml(p.attempts || []);
+  if (p.status === 'pending') {
+    h += '<div class="acts"><input list="offers" placeholder="Quel produit ? (tapez le nom)" data-offer value="' + esc(best ? best.guess : '') + '">'
+      + '<select data-view>' + DATA.views.concat([{key: 'other', label: 'Autre'}]).map(v => '<option value="' + v.key + '"' + (v.key === (p.view || 'other') ? ' selected' : '') + '>' + v.label + '</option>').join('') + '</select>'
+      + '<button class="btn ok" type="button" data-act="assign">✓ C\'est ce produit</button></div>'
+      + '<div class="acts"><button class="btn ghost" type="button" data-act="not_ours">Pas chez nous</button>'
+      + '<button class="btn ghost" type="button" data-act="not_clothing">Pas un vêtement</button>'
+      + '<button class="btn ghost" type="button" data-act="delete">🗑️</button><span class="msg" data-msg></span></div>';
+  } else {
+    h += '<div class="acts"><span class="badge ' + (p.status === 'assigned' ? 'ok' : '') + '">' + esc(SL[p.status] || p.status)
+      + (p.offer ? ' : ' + esc(p.offer) : '') + '</span><span class="meta">' + esc(p.by || '') + '</span>'
+      + '<button class="btn ghost" type="button" data-act="reopen">↺ Remettre à trier</button><span class="msg" data-msg></span></div>';
+  }
+  return h + '</div></div>';
+}
+function render(){
+  const l = DATA.photos;
+  document.getElementById('list').innerHTML = l.length ? '<div style="display:flex;flex-direction:column;gap:10px">' + l.map(cardHtml).join('') + '</div>'
+    : '<div class="empty">' + (ST === 'pending' ? 'Rien à trier 🎉<br>Les photos qu\'aucun modèle ne reconnaît apparaîtront ici.' : 'Aucune photo triée.') + '</div>';
+}
+document.getElementById('list').addEventListener('click', async e => {
+  const b = e.target.closest('[data-act]'); if (!b) return;
+  const card = b.closest('.card'), id = +card.id.slice(1), msg = card.querySelector('[data-msg]');
+  const body = {action: b.dataset.act};
+  if (body.action === 'assign') {
+    const name = card.querySelector('[data-offer]').value.trim();
+    const o = DATA.offers.find(x => x.name.toLowerCase() === name.toLowerCase());
+    if (!o) { msg.className = 'msg err'; msg.textContent = 'Choisissez un produit de la liste.'; return; }
+    body.offer_id = o.id; body.view = card.querySelector('[data-view]').value;
+  }
+  if (body.action === 'delete' && b.dataset.armed !== '1') { b.dataset.armed = '1'; b.textContent = 'Supprimer ?'; setTimeout(() => { b.dataset.armed = ''; b.textContent = '🗑️'; }, 3000); return; }
+  b.disabled = true;
+  const j = await (await fetch('/api/unrecognized/' + id + '/action/', {method: 'POST', credentials: 'include',
+    headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)})).json();
+  if (j.status === 'ok') { DATA.photos = DATA.photos.filter(x => x.id !== id); if (ST === 'pending') DATA.pending = Math.max(0, DATA.pending - 1);
+    document.getElementById('n-p').textContent = DATA.pending ? '(' + DATA.pending + ')' : ''; render(); }
+  else { b.disabled = false; msg.className = 'msg err'; msg.textContent = j.message || 'Erreur'; }
+});
+document.querySelectorAll('.tab').forEach(t => t.onclick = () => {
+  document.querySelectorAll('.tab').forEach(x => x.classList.toggle('on', x === t)); ST = t.dataset.st; load();
+});
+load();
+</script>
+</body>
+</html>
