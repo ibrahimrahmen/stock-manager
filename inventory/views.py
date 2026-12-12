@@ -6347,13 +6347,15 @@ def _offer_photo_for_view(offer, view):
     customer's photo (worn vs flat lay), else the usual first photo."""
     if offer is not None and view:
         try:
-            for oi in offer.images.all():
-                if oi.image and (oi.view or "") == view:
-                    return oi.image.path
-            # AI-only photos added on « Descriptions IA » (never on the site)
+            # AI-only photos added on « Descriptions IA » FIRST (owner
+            # 2026-12-12): the team adds them on purpose — they look like what
+            # customers send (ad shots, screenshots) — then the site photos.
             for fp in offer.fingerprint_images.all():
                 if fp.image and (fp.view or "") == view:
                     return fp.image.path
+            for oi in offer.images.all():
+                if oi.image and (oi.view or "") == view:
+                    return oi.image.path
             vd = getattr(offer, "view_descriptions", None) or {}
             if offer.image and vd.get("main_view") == view:
                 return offer.image.path
@@ -6365,7 +6367,7 @@ def _offer_photo_for_view(offer, view):
     return _p[0] if _p else None
 
 
-def _offer_view_photo_items(offer, cap=10):
+def _offer_view_photo_items(offer, cap=15):
     """[(key, path, url, label)] — the offer's photos with a stable key (img:<id>,
     fp:<id>, main, var:<id>) so terra's per-photo version can be stored back.
     AI-only photos added on « Descriptions IA » come first (the team added them
@@ -6381,7 +6383,7 @@ def _offer_view_photo_items(offer, cap=10):
                                   "🔒 IA"))
                 except Exception:
                     pass
-            if len(items) >= 6:
+            if len(items) >= 8:
                 break
     except Exception:
         pass
@@ -17086,7 +17088,7 @@ def _offer_desc_payload(o):
     photos = []
     _views_by_img = {oi.id: (oi.view or "") for oi in o.images.all()}
     _views_by_fp = {fp.id: (fp.view or "") for fp in o.fingerprint_images.all()}
-    for key, _path, url, label in _offer_view_photo_items(o, cap=16):
+    for key, _path, url, label in _offer_view_photo_items(o, cap=20):
         if key.startswith("img:"):
             v = _views_by_img.get(int(key[4:]), "")
         elif key.startswith("fp:"):
