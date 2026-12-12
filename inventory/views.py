@@ -6350,6 +6350,10 @@ def _offer_photo_for_view(offer, view):
             for oi in offer.images.all():
                 if oi.image and (oi.view or "") == view:
                     return oi.image.path
+            # AI-only photos added on « Descriptions IA » (never on the site)
+            for fp in offer.fingerprint_images.all():
+                if fp.image and (fp.view or "") == view:
+                    return fp.image.path
             vd = getattr(offer, "view_descriptions", None) or {}
             if offer.image and vd.get("main_view") == view:
                 return offer.image.path
@@ -6363,8 +6367,24 @@ def _offer_photo_for_view(offer, view):
 
 def _offer_view_photo_items(offer, cap=10):
     """[(key, path, url, label)] — the offer's photos with a stable key (img:<id>,
-    main, var:<id>) so terra's per-photo version can be stored back."""
+    fp:<id>, main, var:<id>) so terra's per-photo version can be stored back.
+    AI-only photos added on « Descriptions IA » come first (the team added them
+    on purpose), then the site photos and the main image."""
     items = []
+    try:
+        for fp in offer.fingerprint_images.all():
+            # only the ones added with a version (the « Descriptions IA »
+            # upload) — the old fingerprint bank is ad screenshots, not views
+            if fp.image and fp.view:
+                try:
+                    items.append(("fp:%d" % fp.id, fp.image.path, fp.image.url,
+                                  "🔒 IA"))
+                except Exception:
+                    pass
+            if len(items) >= 6:
+                break
+    except Exception:
+        pass
     try:
         for oi in offer.images.all():
             if oi.image:
@@ -6400,6 +6420,52 @@ def _offer_view_photo_items(offer, cap=10):
         except Exception:
             pass
     return items[:cap]
+
+
+def _set_photo_view(offer, key, view):
+    """Store a photo's version by its key (img:<id> site photo, fp:<id> AI-only
+    photo). Never raises. AI-only photos never go back to '' (that would hide
+    them from terra), they fall back to 'other'."""
+    from .models import OfferImage, OfferFingerprintImage
+    key = str(key or "")
+    try:
+        if key.startswith("img:"):
+            OfferImage.objects.filter(pk=int(key[4:]), offer=offer).update(view=view)
+        elif key.startswith("fp:"):
+            OfferFingerprintImage.objects.filter(pk=int(key[3:]), offer=offer).update(
+                view=(view or "other"))
+    except Exception:
+        pass
+
+
+def _add_offer_hashes(offer, paths):
+    """Add the fingerprint hashes of NEW photos to the stored map right away
+    (free exact match when a customer sends that same photo) — no full rebuild.
+    A hash already used by another offer is skipped (ambiguous)."""
+    import json as _json
+    try:
+        store = _json.loads(_cfg("offer_photo_hashes", "") or "{}")
+    except Exception:
+        store = {}
+    used = {h for k, rec in store.items() if k != str(offer.id)
+            for h in (rec.get("hashes") or [])}
+    rec = store.get(str(offer.id)) or {"name": offer.name, "hashes": []}
+    added = 0
+    for p in paths:
+        try:
+            h = _image_dhash(p)
+        except Exception:
+            h = None
+        if h and h not in used and h not in rec["hashes"]:
+            rec["hashes"].append(h)
+            added += 1
+    if added:
+        store[str(offer.id)] = rec
+        try:
+            _set_cfg("offer_photo_hashes", _json.dumps(store))
+        except Exception:
+            pass
+    return added
 
 
 def _generate_offer_views(offer, replace_main=False):
@@ -6459,7 +6525,6 @@ def _generate_offer_views(offer, replace_main=False):
              if k in _OFFER_VIEW_KEYS and str(v or "").strip()}
     if not views:
         return False, "aucune description"
-    from .models import OfferImage
     main_view = ""
     for ph in (data.get("photos") or []):
         try:
@@ -6470,10 +6535,10 @@ def _generate_offer_views(offer, replace_main=False):
         if not (0 <= n < len(items)) or v not in _OFFER_VIEW_KEYS:
             continue
         key = items[n][0]
-        if key.startswith("img:"):
-            OfferImage.objects.filter(pk=int(key[4:]), offer=offer).update(view=v)
-        elif key == "main":
+        if key == "main":
             main_view = v
+        else:
+            _set_photo_view(offer, key, v)
     vd = {"views": views, "main_view": main_view,
           "model": (_ub[-1] if _ub else _desc_model()),
           "at": _tz.now().strftime("%Y-%m-%d %H:%M"), "edited": False}
@@ -17020,14 +17085,18 @@ def _offer_desc_payload(o):
     vd = o.view_descriptions or {}
     photos = []
     _views_by_img = {oi.id: (oi.view or "") for oi in o.images.all()}
-    for key, _path, url, label in _offer_view_photo_items(o, cap=12):
+    _views_by_fp = {fp.id: (fp.view or "") for fp in o.fingerprint_images.all()}
+    for key, _path, url, label in _offer_view_photo_items(o, cap=16):
         if key.startswith("img:"):
             v = _views_by_img.get(int(key[4:]), "")
+        elif key.startswith("fp:"):
+            v = _views_by_fp.get(int(key[3:]), "")
         elif key == "main":
             v = vd.get("main_view", "")
         else:
             v = ""
-        photos.append({"key": key, "url": url, "label": label, "view": v})
+        photos.append({"key": key, "url": url, "label": label, "view": v,
+                       "ai": key.startswith("fp:")})
     prods = []
     for op in o.products.all():
         p = getattr(op, "product", None)
@@ -17053,7 +17122,8 @@ def api_descriptions(request):
         return JsonResponse({"status": "error", "message": "Accès refusé."}, status=403)
     from .models import Offer
     qs = (Offer.objects.all().order_by("-is_active", "name")
-          .prefetch_related("images", "sales_pages", "products__product"))
+          .prefetch_related("images", "fingerprint_images", "sales_pages",
+                            "products__product"))
     oid = request.GET.get("id")
     if oid:
         qs = qs.filter(pk=oid)
@@ -17097,18 +17167,81 @@ def api_description_save(request, pk):
         v = str(v or "")
         if v and v not in _OFFER_VIEW_KEYS:
             continue
-        if str(key).startswith("img:"):
-            try:
-                OfferImage.objects.filter(pk=int(str(key)[4:]), offer=o).update(view=v)
-            except Exception:
-                pass
-        elif key == "main":
+        if key == "main":
             vd["main_view"] = v
+        else:
+            _set_photo_view(o, key, v)
     o.view_descriptions = vd
     fields.append("view_descriptions")
     o.save(update_fields=fields)
-    o = Offer.objects.prefetch_related("images", "sales_pages",
+    o = Offer.objects.prefetch_related("images", "fingerprint_images", "sales_pages",
                                        "products__product").get(pk=o.pk)
+    return JsonResponse({"status": "ok", "offer": _offer_desc_payload(o)})
+
+
+@csrf_exempt
+@login_required(login_url="/login/")
+def api_description_upload(request, pk):
+    """POST multipart: files (repeatable) + view (worn/back/flatlay/detail or
+    empty = terra decides). Adds AI-ONLY photos (OfferFingerprintImage — never
+    shown on the site / Unifunl) used by terra and by luna's photo matching."""
+    if not _team_inbox_access(request):
+        return JsonResponse({"status": "error", "message": "Accès refusé."}, status=403)
+    if request.method != "POST":
+        return JsonResponse({"status": "error", "message": "POST requis."}, status=405)
+    from .models import Offer, OfferFingerprintImage
+    o = Offer.objects.filter(pk=pk).first()
+    if o is None:
+        return JsonResponse({"status": "error", "message": "Introuvable."}, status=404)
+    files = request.FILES.getlist("files")
+    if not files:
+        return JsonResponse({"status": "error", "message": "Aucune photo reçue."},
+                            status=400)
+    view = (request.POST.get("view") or "").strip()
+    if view not in _OFFER_VIEW_KEYS:
+        view = "other"  # terra sets the real version when it describes
+    base = o.fingerprint_images.count()
+    paths, n = [], 0
+    for i, f in enumerate(files[:12]):
+        if not (getattr(f, "content_type", "") or "").startswith("image/"):
+            continue
+        try:
+            fp = OfferFingerprintImage.objects.create(
+                offer=o, image=f, sort=base + i, view=view,
+                note="Descriptions IA")
+            paths.append(fp.image.path)
+            n += 1
+        except Exception:
+            continue
+    if not n:
+        return JsonResponse({"status": "error", "message": "Photo(s) illisible(s)."},
+                            status=400)
+    _add_offer_hashes(o, paths)
+    o = Offer.objects.prefetch_related("images", "fingerprint_images", "sales_pages",
+                                       "products__product").get(pk=o.pk)
+    return JsonResponse({"status": "ok", "added": n, "offer": _offer_desc_payload(o)})
+
+
+@csrf_exempt
+@login_required(login_url="/login/")
+def api_description_photo_delete(request, pk, fp_id):
+    """POST: delete one AI-only photo (and its file). Site photos are NOT
+    deletable here (they're managed in Admin offres)."""
+    if not _team_inbox_access(request):
+        return JsonResponse({"status": "error", "message": "Accès refusé."}, status=403)
+    if request.method != "POST":
+        return JsonResponse({"status": "error", "message": "POST requis."}, status=405)
+    from .models import Offer, OfferFingerprintImage
+    fp = OfferFingerprintImage.objects.filter(pk=fp_id, offer_id=pk).first()
+    if fp is None:
+        return JsonResponse({"status": "error", "message": "Introuvable."}, status=404)
+    try:
+        fp.image.delete(save=False)
+    except Exception:
+        pass
+    fp.delete()
+    o = Offer.objects.prefetch_related("images", "fingerprint_images", "sales_pages",
+                                       "products__product").get(pk=pk)
     return JsonResponse({"status": "ok", "offer": _offer_desc_payload(o)})
 
 

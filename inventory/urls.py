@@ -231,6 +231,10 @@ urlpatterns = [
          name="api_description_save"),
     path("api/descriptions/<int:pk>/generate/", views.api_description_generate,
          name="api_description_generate"),
+    path("api/descriptions/<int:pk>/upload/", views.api_description_upload,
+         name="api_description_upload"),
+    path("api/descriptions/<int:pk>/photo/<int:fp_id>/delete/",
+         views.api_description_photo_delete, name="api_description_photo_delete"),
     path("api/facts/", views.api_facts, name="api_facts"),
     path("api/facts/save/", views.api_fact_save, name="api_fact_save"),
     # Photo analyses per day and per model (owner 2026-12-12)

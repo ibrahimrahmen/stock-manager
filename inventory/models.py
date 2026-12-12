@@ -1295,6 +1295,11 @@ class OfferFingerprintImage(models.Model):
     note = models.CharField(max_length=80, blank=True, default="",
                             help_text="Optionnel : d'où vient la photo (ex: pub, story).")
     sort = models.PositiveIntegerField(default=0)
+    # Version of the photo (porté / dos / à plat / détail) — added from the
+    # « Descriptions IA » page; terra describes it and luna compares a
+    # customer's photo with the same version. Never shown on the site.
+    view = models.CharField(max_length=10, choices=OfferImage.VIEW_CHOICES,
+                            blank=True, default="")
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:

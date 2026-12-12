@@ -60,6 +60,11 @@ textarea{width:100%;background:var(--input);border:1px solid var(--border);color
 .msg{font-size:13px;}
 .msg.err{color:var(--red);} .msg.ok{color:var(--green);}
 .empty{text-align:center;color:var(--muted);padding:50px 10px;}
+.up{margin-top:12px;padding:12px;border:1px dashed var(--border);border-radius:12px;display:flex;flex-direction:column;gap:8px;font-size:13.5px;}
+.up select{background:var(--input);border:1px solid var(--border);color:var(--text);border-radius:8px;padding:7px 8px;}
+.filebtn{display:inline-flex;align-items:center;gap:6px;cursor:pointer;}
+.del{margin-left:4px;border:1px solid var(--border);background:transparent;color:var(--muted);border-radius:7px;padding:1px 6px;cursor:pointer;font-size:12px;}
+.del:hover{color:var(--red);}
 .legend{display:flex;gap:10px;flex-wrap:wrap;font-size:12px;color:var(--muted);}
 .legend i{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:4px;vertical-align:-1px;}
 </style>
@@ -148,9 +153,16 @@ function bodyHtml(o){
   h += '<div class="sec"><h3>Photos (' + o.photos.length + ') — la version de chaque photo</h3>';
   h += o.photos.length ? '<div class="photos">' + o.photos.map(p => '<div class="ph v-' + (p.view || 'none') + '">'
       + '<a href="' + esc(p.url) + '" target="_blank" rel="noopener"><img loading="lazy" src="' + esc(p.url) + '" alt=""></a>'
-      + '<span class="lb">' + esc(p.label || '') + '</span>'
-      + '<select data-pv="' + esc(p.key) + '">' + opts(p.view) + '</select></div>').join('') + '</div>'
-    : '<div class="msg err">Aucune photo : ajoutez des photos à l\'offre (Admin offres) puis « Décrire avec terra ».</div>';
+      + '<span class="lb">' + (p.ai ? '<span class="badge" title="Photo pour luna seulement — jamais sur le site">🔒 IA seulement</span>'
+        + '<button type="button" class="del" data-delph="' + esc(p.key.slice(3)) + '" data-oid="' + o.id + '">🗑️</button>' : esc(p.label || '') + ' · site')
+      + '</span><select data-pv="' + esc(p.key) + '">' + opts(p.view) + '</select></div>').join('') + '</div>'
+    : '<div class="msg err">Aucune photo — ajoutez-en ci-dessous puis « Décrire avec terra ».</div>';
+  h += '<div class="up"><b>＋ Ajouter des photos</b> <span class="lb">pour luna seulement — elles n\'apparaissent jamais sur le site'
+    + ' (ex. le produit porté, à plat, une capture de pub)</span>'
+    + '<div class="acts"><select data-upview><option value="">Version : terra décide</option>'
+    + VIEWS.map(x => '<option value="' + x.key + '">' + x.label + '</option>').join('') + '</select>'
+    + '<label class="btn ghost filebtn">📷 Choisir des photos<input type="file" accept="image/*" multiple data-upfile="' + o.id + '" hidden></label>'
+    + '<span class="msg" data-upmsg></span></div></div>';
   h += '</div>';
   h += '<div class="sec"><h3>Description principale (luna la lit en premier)</h3><textarea data-main>' + esc(o.description) + '</textarea></div>';
   h += '<div class="sec"><h3>Description par version</h3>' + VIEWS.map(v => '<div class="vrow"><label>' + v.label + '</label>'
@@ -206,9 +218,29 @@ document.getElementById('list').addEventListener('click', async e => {
     else { gn.disabled = false; }
   }
 });
-document.getElementById('list').addEventListener('change', e => {
-  const s = e.target.closest('[data-pv]'); if (!s) return;
-  const ph = s.closest('.ph'); ph.className = 'ph v-' + (s.value || 'none');
+document.getElementById('list').addEventListener('change', async e => {
+  const s = e.target.closest('[data-pv]');
+  if (s) { const ph = s.closest('.ph'); ph.className = 'ph v-' + (s.value || 'none'); return; }
+  const f = e.target.closest('[data-upfile]'); if (!f || !f.files.length) return;
+  const id = +f.dataset.upfile, card = document.getElementById('c' + id), msg = card.querySelector('[data-upmsg]');
+  const fd = new FormData(); [...f.files].slice(0, 12).forEach(x => fd.append('files', x));
+  fd.append('view', card.querySelector('[data-upview]').value);
+  msg.className = 'msg'; msg.textContent = '⏳ Envoi de ' + Math.min(f.files.length, 12) + ' photo(s)…';
+  try {
+    const j = await (await fetch('/api/descriptions/' + id + '/upload/', {method: 'POST', credentials: 'include', body: fd})).json();
+    if (j.status === 'ok') { const i = OFFERS.findIndex(x => x.id === id); OFFERS[i] = j.offer; redraw(id);
+      const m2 = document.getElementById('c' + id).querySelector('[data-msg]');
+      if (m2) { m2.className = 'msg ok'; m2.textContent = '✓ ' + j.added + ' photo(s) ajoutée(s) — cliquez « Décrire avec terra » pour mettre à jour les descriptions'; } }
+    else { msg.className = 'msg err'; msg.textContent = j.message || 'Erreur'; }
+  } catch (err) { msg.className = 'msg err'; msg.textContent = 'Erreur réseau'; }
+});
+document.getElementById('list').addEventListener('click', async e => {
+  const d = e.target.closest('[data-delph]'); if (!d) return;
+  e.preventDefault();
+  if (d.dataset.armed !== '1') { d.dataset.armed = '1'; d.textContent = 'Supprimer ?'; setTimeout(() => { d.dataset.armed = ''; d.textContent = '🗑️'; }, 3000); return; }
+  const id = +d.dataset.oid;
+  const j = await (await fetch('/api/descriptions/' + id + '/photo/' + d.dataset.delph + '/delete/', {method: 'POST', credentials: 'include'})).json();
+  if (j.status === 'ok') { const i = OFFERS.findIndex(x => x.id === id); OFFERS[i] = j.offer; redraw(id); }
 });
 function showBulk(b){
   const el = document.getElementById('bulk'), btn = document.getElementById('bulk-btn');
