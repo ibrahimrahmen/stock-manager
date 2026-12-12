@@ -1330,6 +1330,38 @@ def _price_agent_trace_raw(conv, page, allow_vision=True, allow_photo_tiers=True
                                 "shared_attachment_raw"))
             for m in (getattr(conv, "messages", None) or []))
         or str(getattr(conv, "source_ad_ref", "") or "").startswith("share:"))
+    # ...but only for the photos that came WITH the share. A photo the customer
+    # uploads LATER (> 30 s after the last share) is a NEW raw photo and must be
+    # analysed — never answered with the ad's price (sami__dhibi 2026-12-12,
+    # Next Gen: one « shared_attachment_raw » after his phone number made every
+    # later screenshot « a shared post » -> his photo of the « veste nk double
+    # face » (119 DT) got « Aywa mawjoud — Gillet capuche nk 79 Dt » from the ad).
+    if _is_shared_post:
+        try:
+            _msgs_s = getattr(conv, "messages", None) or []
+            _share_ts = [_parse_msg_ts(_m.get("ts")) for _m in _msgs_s
+                         if _m.get("kind") in ("shared_post_caption", "shared_reel",
+                                               "shared_attachment_raw")]
+            if str(getattr(conv, "source_ad_ref", "") or "").startswith("share:"):
+                # the shared link arrives with the customer's first message
+                for _m in _msgs_s:
+                    if _m.get("from") == "user":
+                        _share_ts.append(_parse_msg_ts(_m.get("ts")))
+                        break
+            _share_ts = [t for t in _share_ts if t is not None]
+            _img_ts = [_parse_msg_ts(_m.get("ts")) for _m in _msgs_s
+                       if _m.get("from") == "user"
+                       and [u for u in (_m.get("images") or []) if u and u != "local"]]
+            _img_ts = [t for t in _img_ts if t is not None]
+            if _share_ts and _img_ts and max(_img_ts) - max(_share_ts) > 30:
+                _is_shared_post = False
+                trace["steps"].append({
+                    "tier": 0, "name": "Nouvelle photo", "tried": True,
+                    "found": True, "cost": "0",
+                    "why": "photo envoyée APRÈS le partage — c'est elle qui décide "
+                           "(jamais le prix de la pub)"})
+        except Exception:
+            pass
     _has_shared_caption = _is_shared_post
 
     # AI opens the shared LINK: a reel shared as a link only has no image/caption
