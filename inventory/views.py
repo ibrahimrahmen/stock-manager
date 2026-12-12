@@ -6365,8 +6365,25 @@ def _match_product_by_image(local_images, url_images, offers_data):
             if not needs:
                 break
             _photo_stat("model:" + strong)
-            s = _match_product_by_image_once(
-                local_images, url_images, offers_data, model=strong)
+            _base_seen = (base or {}).get("_seen") if isinstance(base, dict) else None
+            if _vision_v2_on() and _base_seen:
+                # Reuse luna's description -> same 6 products, ONE call.
+                s = _match_product_by_image_once(
+                    local_images, url_images, offers_data, model=strong,
+                    prepared_seen=_base_seen)
+                if not s or s.get("_no_candidate"):
+                    # SECOND CHANCE: none of luna's 6 matches -> this model
+                    # describes the photo itself, new catalogue search, new 6
+                    # (the right product may be missing from luna's shortlist —
+                    # Ensemble 3pcs NK case).
+                    _photo_stat("second_chance")
+                    s2 = _match_product_by_image_once(
+                        local_images, url_images, offers_data, model=strong)
+                    if s2:
+                        s = s2
+            else:
+                s = _match_product_by_image_once(
+                    local_images, url_images, offers_data, model=strong)
             if s and s.get("name"):
                 _sscore = s.get("score")
                 # Take the stronger model's answer when it's confident, when the
@@ -6402,6 +6419,10 @@ def _photo_stat(key):
     """Daily counter of photo analyses (owner 2026-12-12: « how many pictures
     analysed yesterday and with which model? »). Stored as an AppSetting row per
     day (shared by every server process, survives restarts). Never raises."""
+    # test requests (price-agent-test overrides) are not real customer photos
+    if (getattr(_VISION_TEST_OVERRIDE, "model", "")
+            or getattr(_VISION_TEST_OVERRIDE, "v2", None) is not None):
+        return
     try:
         import json as _js
         from django.utils import timezone as _tzp
@@ -6464,7 +6485,8 @@ def _vision_model_final():
     return (_cfg("OPENAI_VISION_FINAL_MODEL", "") or "").strip()
 
 
-def _match_product_by_image_once(local_images, url_images, offers_data, model=None):
+def _match_product_by_image_once(local_images, url_images, offers_data, model=None,
+                                 prepared_seen=None):
     """Two-step visual match. Step 1: Claude describes the photo (type, colors,
     logo, pattern). Step 2: we preselect offers whose stored description shares
     keywords, then ask Claude to pick the best among that short list. Returns a
@@ -6524,10 +6546,16 @@ def _match_product_by_image_once(local_images, url_images, offers_data, model=No
         # cap is free for gpt-4o-mini (it still stops after ~2 sentences); it only
         # gives reasoning models the room they need. Reasoning is internal, so the
         # visible content stays the clean short description we parse.
-        seen = _claude_generate(seen_prompt, max_tokens=2000, temperature=0.0,
-                                image_urls=url_images or None,
-                                local_images=local_images or None,
-                                max_images=1, model=_mdl)
+        # vision_v2: a fallback model REUSES the previous model's description
+        # (same text -> the same 6-product shortlist below, computed without
+        # any AI call) and only does the visual comparison.
+        if prepared_seen:
+            seen = prepared_seen
+        else:
+            seen = _claude_generate(seen_prompt, max_tokens=2000, temperature=0.0,
+                                    image_urls=url_images or None,
+                                    local_images=local_images or None,
+                                    max_images=1, model=_mdl)
         seen = (seen or "").strip()
         # A bare "NON" means: not a garment photo. Only treat a SHORT reply as
         # the gate rejection, so a real description that happens to contain the
@@ -6635,7 +6663,9 @@ def _match_product_by_image_once(local_images, url_images, offers_data, model=No
                 vprompt, max_tokens=3000, temperature=0.0,
                 image_urls=_cust_urls or None,
                 local_images=(_cust_local + _cand_paths) or None,
-                max_images=1 + len(_cand_paths), model=_mdl, usedbox=_uboxv)
+                max_images=1 + len(_cand_paths), model=_mdl, usedbox=_uboxv,
+                # vision_v2: customer photo (1st) HIGH detail, catalogue LOW
+                low_detail_after=(1 if _vision_v2_on() else None))
             vpick = (vpick or "").strip().lower()
             _vmdl = _uboxv[-1] if _uboxv else _mdl
             _vm = _re.search(r"\d+", vpick)
@@ -10445,7 +10475,7 @@ def _agent_generate(prompt, **kwargs):
 def _openai_generate(prompt, max_tokens=1024, temperature=0.0, cached_prefix=None,
                      image_urls=None, local_images=None, max_images=3,
                      errbox=None, system=None, model=None, timeout=15,
-                     usedbox=None):
+                     usedbox=None, low_detail_after=None):
     """Call the OpenAI Chat Completions API. Returns text or None. Mirrors
     _claude_generate so it is a drop-in for the agent (decider / sales replies /
     photo Vision). Reads OPENAI_API_KEY. Images go as base64 data URLs. On ANY
@@ -10530,6 +10560,12 @@ def _openai_generate(prompt, max_tokens=1024, temperature=0.0, cached_prefix=Non
                 _append_img(_lf.read())
         except Exception:
             continue
+    # Photo cost (owner 2026-12-12): the CUSTOMER photo (first image) in HIGH
+    # detail, the CATALOGUE photos after it in LOW detail — a fixed, much lower
+    # image cost (gpt-4o-mini: ~2.8k tokens instead of up to ~25k each).
+    if low_detail_after is not None:
+        for _i, _p in enumerate(_img_parts):
+            _p["image_url"]["detail"] = "low" if _i >= low_detail_after else "high"
 
     _utext = prompt if not cached_prefix else (cached_prefix + "\n\n" + prompt)
     _ucontent = ([{"type": "text", "text": _utext}] + _img_parts
@@ -10795,6 +10831,18 @@ def _vision_test_override():
     return (getattr(_VISION_TEST_OVERRIDE, "model", "") or "").strip()
 
 
+def _vision_v2_on():
+    """New photo pipeline (owner + ChatGPT review 2026-12-12): catalogue photos
+    in LOW detail (customer photo HIGH), fallbacks reuse luna's description +
+    6-product shortlist (1 call instead of 2), and a « second chance » with
+    their own description + new shortlist when none of the 6 matches. OFF until
+    validated: config « vision_v2 » = on, or a single test request
+    (/api/price-agent-test/ with "vision_v2": true)."""
+    if getattr(_VISION_TEST_OVERRIDE, "v2", None) is not None:
+        return bool(_VISION_TEST_OVERRIDE.v2)
+    return str(_cfg("vision_v2", "off")).strip().lower() in ("on", "1", "yes")
+
+
 def _vision_model():
     """Model for the photo-identification steps (describe + pick + classify).
     When the agent runs on OpenAI (_agent_on) this returns a GPT vision model so
@@ -10811,7 +10859,7 @@ def _vision_model():
             or os.environ.get("ANTHROPIC_MODEL", "claude-haiku-4-5-20251001")).strip()
 
 
-def _claude_generate(prompt, max_tokens=1024, temperature=0.0, cached_prefix=None, image_urls=None, local_images=None, max_images=3, errbox=None, system=None, model=None, timeout=15, usedbox=None):
+def _claude_generate(prompt, max_tokens=1024, temperature=0.0, cached_prefix=None, image_urls=None, local_images=None, max_images=3, errbox=None, system=None, model=None, timeout=15, usedbox=None, low_detail_after=None):
     """Call the Anthropic Claude API. Returns response text or None on failure.
     Replaces Gemini for DM order extraction and transliteration. Uses
     ANTHROPIC_API_KEY. On rate limit (429) it bails out immediately so a worker
@@ -10836,7 +10884,7 @@ def _claude_generate(prompt, max_tokens=1024, temperature=0.0, cached_prefix=Non
                 cached_prefix=cached_prefix, image_urls=image_urls,
                 local_images=local_images, max_images=max_images,
                 errbox=errbox, system=system, model=model, timeout=timeout,
-                usedbox=usedbox)
+                usedbox=usedbox, low_detail_after=low_detail_after)
         model = None
     api_key = _cfg("ANTHROPIC_API_KEY", "").strip()
     if not api_key:
@@ -13603,10 +13651,16 @@ def api_price_agent_test(request):
                                  "message": "Modèle inconnu : %s" % _vm[:40]},
                                 status=400)
         _VISION_TEST_OVERRIDE.model = _vm
+        # TEST-ONLY: run the new photo pipeline (vision_v2) for this request,
+        # whatever the live switch says (true / false; absent = live setting).
+        _v2t = data.get("vision_v2")
+        _VISION_TEST_OVERRIDE.v2 = (bool(_v2t) if _v2t is not None else None)
         try:
             trace = _price_agent_trace(conv, page)
         finally:
             _VISION_TEST_OVERRIDE.model = ""
+            _VISION_TEST_OVERRIDE.v2 = None
+        trace["vision_v2_tested"] = _vision_v2_on() if _v2t is None else bool(_v2t)
         trace["vision_model_tested"] = _vm or "(config en place)"
         try:
             _drep, _dagent = _decider_dispatch(conv, page)
