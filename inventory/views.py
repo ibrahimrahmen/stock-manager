@@ -2242,6 +2242,7 @@ _CONFIG_SECTIONS = [
         ("OPENAI_VISION_MODEL", "Modèle GPT pour l'analyse des photos (déf. gpt-4o-mini, qui voit les images).", False),
         ("OPENAI_VISION_STRONG_MODEL", "Modèle GPT FORT pour re-vérifier une photo quand la correspondance est faible (< 90%). Déf. gpt-6.1-terra. Plus cher, utilisé seulement sur les photos douteuses.", False),
         ("OPENAI_VISION_FINAL_MODEL", "3e et DERNIÈRE vérification photo, seulement si le 1er ET le 2e modèle sont sous 90% (ex. gpt-4o-mini : très bon sur les photos mais cher en images). Vide = pas de 3e vérification.", False),
+        ("vision_v2", "Nouvelle analyse photo (on / off). on = photos du catalogue en basse définition (moins cher), les modèles de secours réutilisent la liste de luna + 2e chance. off = ancienne méthode. Déf. on.", False),
         ("bot_use_vision", "Analyse des photos par le bot (1 = oui / 0 = non). Mettez 0 pour NE PLUS envoyer les photos clients à Claude (le bot répond en texte seulement) — c'est ce qui coûte cher.", False),
         ("ANTHROPIC_VISION_STRONG_MODEL", "Modèle fort pour les photos difficiles (déf. Sonnet, cher). Mettez claude-haiku-4-5-20251001 pour payer Haiku seulement.", False),
         ("GEMINI_API_KEY", "Clé API Gemini", True),
@@ -10840,7 +10841,9 @@ def _vision_v2_on():
     (/api/price-agent-test/ with "vision_v2": true)."""
     if getattr(_VISION_TEST_OVERRIDE, "v2", None) is not None:
         return bool(_VISION_TEST_OVERRIDE.v2)
-    return str(_cfg("vision_v2", "off")).strip().lower() in ("on", "1", "yes")
+    # validated 2026-12-12 on real photos (owner: « do it ») -> ON by default;
+    # « off » in Configuration switches back to the old pipeline.
+    return str(_cfg("vision_v2", "on") or "on").strip().lower() in ("on", "1", "yes")
 
 
 def _vision_model():
