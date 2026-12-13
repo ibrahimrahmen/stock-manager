@@ -3422,7 +3422,26 @@ def _delayed_price_autoreply(conv_id, page_id, sender_id, platform=""):
                 if _vision_ok:
                     try:
                         _vo = _offer_by_name((_tr.get("identified_product") or ""))
-                        if _vo is not None and not _offer_sold_on_page(_vo, _pg):
+                        # Owner's rule 2026-12-14 (Mou Na, Barats: « Pantalon Chic
+                        # Nolan » sold on another of our pages -> silence all
+                        # night): not on THIS page but sold on one of OUR OTHER
+                        # FB/IG pages -> quote that page's price. Website-only
+                        # (no FB/IG page) or different prices on several pages
+                        # -> still held for the team (the Medamine look-alike).
+                        _op = (_other_social_page_price(_vo, _pg)
+                               if _vo is not None and not _offer_sold_on_page(_vo, _pg)
+                               else None)
+                        if _op is not None:
+                            _ans = "%s %s Dt + %s dt livraison" % (
+                                _vo.name, _fmt_price_dt(_op), _LIVRAISON_FEE_DT)
+                            try:
+                                _ans = _warm_reply(_c, _ans)
+                            except Exception:
+                                pass
+                            _brain_outcome(conv_id, "prix : « %s » pas sur cette page "
+                                           "mais vendu sur une autre de nos pages — "
+                                           "prix de cette page envoyé" % _vo.name[:60])
+                        elif _vo is not None and not _offer_sold_on_page(_vo, _pg):
                             _here = ", ".join(
                                 "%s (%s DT)" % (o.get("name"), o.get("price"))
                                 for o in (_tr.get("price_options") or [])[:4])
@@ -7339,6 +7358,27 @@ def _offer_sold_on_page(offer, sales_page):
         return (not ids) or (sales_page.id in ids)
     except Exception:
         return True
+
+
+def _other_social_page_price(offer, sales_page):
+    """The price of `offer` on our OTHER Facebook / Instagram pages (the pages
+    in MESSENGER_PAGE_TO_SALESPAGE — websites don't count), when it is sold on
+    at least one of them and they all agree on ONE price. None otherwise
+    (website-only, or several pages with different prices -> the team picks)."""
+    try:
+        social = set(MESSENGER_PAGE_TO_SALESPAGE.values())
+        here = getattr(sales_page, "id", None)
+        pages = [p for p in offer.sales_pages.all()
+                 if p.id in social and p.id != here and p.is_active]
+        if not pages:
+            return None
+        prices = {offer.price_for_page(p) for p in pages}
+        prices = {p for p in prices if p is not None and p > 0}
+        if len(prices) != 1:
+            return None
+        return prices.pop()
+    except Exception:
+        return None
 
 
 def _offers_page_first(sales_page, limit=400):
