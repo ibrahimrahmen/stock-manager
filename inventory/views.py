@@ -6835,7 +6835,74 @@ def api_photo_stats(request):
         except Exception:
             data = {}
         out.append({"day": d, **data})
-    return JsonResponse({"status": "ok", "days": out})
+    costs = {}
+    for m in _photo_stat_models(out):
+        try:
+            v = float(str(_cfg("photo_cost:" + m, "") or "").replace(",", "."))
+            costs[m] = v
+        except Exception:
+            pass
+    return JsonResponse({"status": "ok", "days": out, "costs": costs,
+                         "models": _photo_stat_models(out)})
+
+
+def _photo_stat_models(days_rows):
+    """Models that actually appear in the counters, in chain order (current
+    luna -> terra -> final first, then any older model)."""
+    seen = []
+    for r in days_rows:
+        for k in r:
+            if k.startswith("model:") and k[6:] not in seen and k[6:] not in ("", "?"):
+                seen.append(k[6:])
+    try:
+        order = [m for m in (_vision_model(), _vision_model_strong(),
+                             _vision_model_final()) if m]
+    except Exception:
+        order = []
+    rank = {m: i for i, m in enumerate(order)}
+    return sorted(seen, key=lambda m: (rank.get(m, 99), seen.index(m)))
+
+
+@login_required(login_url="/login/")
+def photo_stats_page(request):
+    """« 📊 Analyse photos » (owner 2026-12-13): how many customer photos each
+    model (luna -> terra -> gpt-4o-mini) looked at per day + estimated cost."""
+    if not request.user.is_superuser:
+        return redirect("home")
+    return render(request, "inventory/photo_stats.html", {})
+
+
+@csrf_exempt
+@login_required(login_url="/login/")
+@require_POST
+def api_photo_costs(request):
+    """POST {"costs": {"gpt-4o-mini": 0.004, ...}} -> $ per call, per model
+    (owner's estimate, used only for the cost column)."""
+    if not request.user.is_superuser:
+        return JsonResponse({"status": "error", "message": "Accès refusé."}, status=403)
+    import json as _js
+    try:
+        body = _js.loads(request.body or b"{}")
+    except Exception:
+        body = {}
+    saved = {}
+    for m, v in (body.get("costs") or {}).items():
+        m = str(m or "").strip()[:60]
+        if not m:
+            continue
+        s = str(v if v is not None else "").strip().replace(",", ".")
+        if s == "":
+            _set_cfg("photo_cost:" + m, "")
+            continue
+        try:
+            f = float(s)
+        except Exception:
+            continue
+        if f < 0 or f > 10:
+            continue
+        _set_cfg("photo_cost:" + m, repr(f))
+        saved[m] = f
+    return JsonResponse({"status": "ok", "costs": saved})
 
 
 def _vision_model_final():
@@ -10376,6 +10443,30 @@ _CAT_LABEL = {
 }
 
 
+# « 3adit m'en page o5ra wesltni lyoum » (WâsSïm SãllĒmi 2026-12-13) = he
+# ordered from ANOTHER shop — « o5ra » there is « another page », not « other
+# models »: he got the « Hethom modelet okhrin » carousel. Phrases naming
+# another shop / page / site are removed before looking for browse words, and
+# such a complaint is not OUR exchange.
+_OTHER_SHOP_RE = (
+    r"(?:page|paget|pagé|boutique|magasin|site|blasa|blassa|blasaa|7anout|7anut|"
+    r"hanout|store|shop|sahfa|sa7fa|s7if[a]?|fb|facebook|insta|instagram)"
+    r"\s+(?:o5ra|okhra|ukhra|o5or|okhor|o5rin|okhrin|e5er|ekher|akher|a5er|"
+    r"autre|other|wa7da o5ra)"
+    r"|(?:une\s+|l'|d'|1\s+)?autre\s+(?:page|boutique|magasin|site|shop|store)"
+    r"|another\s+(?:page|shop|store|site)"
+    r"|(?:صفحة|صفحه|بلاصة|بلاصه|حانوت|محل|بوتيك|سيت)\s+(?:أخرى|اخرى|اخري|أخري|اخر|آخر|أخر|اخرين)")
+
+
+def _mentions_other_shop(text):
+    """True when the customer talks about ANOTHER shop / page / site."""
+    import re as _re
+    try:
+        return bool(_re.search(_OTHER_SHOP_RE, (text or "").lower()))
+    except Exception:
+        return False
+
+
 def _current_season():
     """Tunisia: winter Oct→Mar, summer Apr→Sep."""
     return "winter" if _tunis_today().month in (10, 11, 12, 1, 2, 3) else "summer"
@@ -10445,6 +10536,13 @@ def _browse_request(conv):
     import re as _re
     texts = _recent_client_texts(conv)
     low = " ".join(texts).lower()
+    if not low.strip():
+        return None
+    # « page o5ra / autre boutique » = another SHOP, not « other models »
+    try:
+        low = _re.sub(_OTHER_SHOP_RE, " ", low)
+    except Exception:
+        pass
     if not low.strip():
         return None
     cat = _text_category(low)
@@ -10754,7 +10852,15 @@ def _carousel_pick(conv):
         msgs = [m for m in msgs
                 if not ((_parse_msg_ts(m.get("ts")) or _ut) < _ut - 3 * 86400)]
     texts, car = [], None
-    for m in reversed(msgs):
+    # Facebook's ECHO of a line we sent is stored again LATER (after the
+    # carousel record) — WâsSïm SãllĒmi 2026-12-13: the echo of « Hethom
+    # modelet okhrin… » sat between the carousel and « Veset nik double fase »
+    # so the pick was never seen. A page line whose exact text already appears
+    # in an EARLIER page message is such a copy -> skip it.
+    def _pnorm(t):
+        return " ".join((t or "").lower().split())
+    for _i in range(len(msgs) - 1, -1, -1):
+        m = msgs[_i]
         if m.get("from") == "system" or _thread_msg_flag(m) == "system":
             continue
         if m.get("from") == "user":
@@ -10764,7 +10870,12 @@ def _carousel_pick(conv):
         if m.get("from") == "page":
             if m.get("carousel"):
                 car = m
-            break  # first page message going back: must be the carousel
+                break
+            _pt = _pnorm(m.get("text"))
+            if _pt and any(p.get("from") == "page" and _pnorm(p.get("text")) == _pt
+                           for p in msgs[:_i]):
+                continue  # echo of a line we already have
+            break  # first real page message going back: must be the carousel
     if car is None or not texts:
         return None
     ids = [i for i in (car.get("offers") or []) if i]
@@ -10801,7 +10912,27 @@ def _carousel_pick(conv):
                 hits.add(o.id)
     if len(hits) == 1:
         return offers.get(hits.pop())
+    # 3) brand nicknames / misspellings (« veset nik double fase » = « veste nk
+    #    double face »): the name says « nk » / « tnf », the customer « nik ».
+    _ctoks = set(_norm_match_tokens(low)) | set(low.split())
+    hits = set()
+    for o in ordered:
+        _otoks = set(_norm_match_tokens(o.name))
+        for key, aliases in _PICK_BRAND_ALIASES.items():
+            if key in _otoks and any(a in _ctoks for a in aliases):
+                hits.add(o.id)
+    if len(hits) == 1:
+        return offers.get(hits.pop())
     return None
+
+
+_PICK_BRAND_ALIASES = {
+    "nk": ("nk", "nik", "nike", "naik", "nayk", "nayek", "نايك", "نايكي"),
+    "tnf": ("tnf", "north", "nort", "northface", "nortface", "نورث"),
+    "ferrari": ("ferrari", "ferari", "firari", "ferrar", "فيراري", "فراري"),
+    "ralph": ("ralph", "ralf", "rolf", "lauren", "polo", "رالف"),
+    "adidas": ("adidas", "addidas", "adidass", "اديداس", "أديداس"),
+}
 
 
 def _carousel_pick_reply(conv, offer):
@@ -15642,6 +15773,16 @@ def _ai_fallback_brain(conv, page=None, model=None, free=False):
         "et dis que l'équipe va l'appeler pour confirmer sa commande, sans heure "
         "précise (ex. « Samahna 3al ta5ir 🤍 el équipe bech tkalmek bech "
         "nconfirmiw el commande mte3ek »). L'équipe est prévenue à part. "
+        "MAUVAISE EXPÉRIENCE AILLEURS : si le client raconte une commande ratée "
+        "chez une AUTRE page / boutique (« 3adit m'en page o5ra », « wesltni "
+        "taswech 40d », « qualité 0 ») ou envoie une capture d'écran d'une "
+        "conversation avec une autre boutique, ce n'est PAS une réclamation contre "
+        "nous : ne t'excuse pas comme si c'était nous, ne demande pas son numéro "
+        "de commande, ne critique pas l'autre boutique. Réponds TOI-MÊME "
+        "(needs_human=false), court et rassurant : notre qualité est comme sur "
+        "les photos et il peut vérifier le colis avant de payer, puis reviens au "
+        "produit qui l'intéresse (prix + taille/adresse/numéro s'il veut "
+        "commander). "
         "VENTE EN GROS (règle du patron 2026-12-12) : si le client veut acheter "
         "EN GROS (« begros », « bel gros », « en gros », « jomla », « جملة », "
         "« grossiste », « pour revendre », une grosse quantité) → réponds "
@@ -34298,6 +34439,19 @@ def api_messenger_webhook(request):
                                                           sender_id, platform)
                             except Exception:
                                 pass
+                            _ans = ""
+                        elif (_dint == "exchange" and _price_only_on
+                              and _mentions_other_shop(
+                                  " ".join(_recent_client_texts(conv)) or text)):
+                            # « 3adit m'en page o5ra, wesltni taswech 40d,
+                            # qualité 0 » (WâsSïm SãllĒmi 2026-12-13): a bad
+                            # order from ANOTHER shop — not our exchange. No
+                            # « send the number you ordered with », no apology
+                            # as if it were us: luna answers (reassures on OUR
+                            # quality / open-before-pay, back to his product).
+                            _faq_fired = True
+                            _delayed_brain_autoreply(conv.id, page_id, sender_id,
+                                                     platform, free=True)
                             _ans = ""
                         elif _dint == "exchange":
                             # EXCHANGE / return agent (Barats — the number 26200219

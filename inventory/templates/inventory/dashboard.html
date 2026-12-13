@@ -710,6 +710,17 @@
       </div>
       <div class="bubble-arrow">→</div>
     </a>
+    {% if user.is_superuser %}
+    <!-- ANALYSE PHOTOS (combien de photos chaque modèle a traitées + coût) -->
+    <a href="{% url 'photo_stats_page' %}" class="bubble bubble-shipping" style="border-color:rgba(242,153,74,0.25);">
+      <div class="bubble-icon" style="background:rgba(242,153,74,0.10);font-size:20px;">📊</div>
+      <div>
+        <div class="bubble-title">Analyse photos</div>
+        <div class="bubble-sub">Combien de photos luna, terra et gpt-4o-mini ont traitées</div>
+      </div>
+      <div class="bubble-arrow">→</div>
+    </a>
+    {% endif %}
     <script>
     fetch('/api/team-tasks/', {credentials: 'include'}).then(r => r.json()).then(j => {
       const el = document.getElementById('luna-cnt');

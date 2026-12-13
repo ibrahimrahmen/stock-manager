@@ -243,6 +243,8 @@ urlpatterns = [
     path("api/facts/save/", views.api_fact_save, name="api_fact_save"),
     # Photo analyses per day and per model (owner 2026-12-12)
     path("api/photo-stats/", views.api_photo_stats, name="api_photo_stats"),
+    path("api/photo-stats/costs/", views.api_photo_costs, name="api_photo_costs"),
+    path("analyse-photos/", views.photo_stats_page, name="photo_stats_page"),
     path("api/team-tasks/", views.api_team_tasks, name="api_team_tasks"),
     path("api/team-tasks/<int:pk>/<str:action>/", views.api_team_task_action,
          name="api_team_task_action"),

@@ -1,0 +1,174 @@
+<!DOCTYPE html>
+<html lang="fr" data-theme="{{ user_theme|default:'dark' }}">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Analyse photos — Barats</title>
+<link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0;}
+:root{--bg:#18191a;--panel:#242526;--hover:#3a3b3c;--border:rgba(255,255,255,.08);--text:#e4e6eb;
+  --muted:#b0b3b8;--accent:#7b5cff;--input:#3a3b3c;--green:#31a24c;--red:#f02849;--orange:#f7b928;--chip:#2d3f5c;
+  --luna:#7b5cff;--terra:#2d9cdb;--final:#f2994a;}
+html[data-theme="light"]{--bg:#f0f2f5;--panel:#ffffff;--hover:#f2f2f2;--border:rgba(0,0,0,.09);--text:#050505;
+  --muted:#65676b;--accent:#6a4cf0;--input:#f0f2f5;--chip:#e7f3ff;--orange:#c77c00;--luna:#6a4cf0;--terra:#1b7fbd;--final:#d9731c;}
+body{background:var(--bg);color:var(--text);font-family:'DM Sans',system-ui,sans-serif;font-size:15px;}
+button,input{font:inherit;}
+.topbar{display:flex;align-items:center;gap:10px;padding:12px max(16px,env(safe-area-inset-left,0px));
+  background:var(--panel);border-bottom:1px solid var(--border);position:sticky;top:0;z-index:5;}
+.topbar h1{font-size:18px;font-weight:700;}
+.topbar-right{margin-left:auto;display:flex;gap:8px;align-items:center;flex-wrap:wrap;justify-content:flex-end;}
+.topbar-right a{color:var(--muted);text-decoration:none;font-size:13px;padding:6px 11px;border:1px solid var(--border);border-radius:20px;white-space:nowrap;}
+.wrap{max-width:980px;margin:0 auto;padding:16px max(16px,env(safe-area-inset-left,0px)) 60px;display:flex;flex-direction:column;gap:14px;}
+.intro{color:var(--muted);font-size:13.5px;line-height:1.55;}
+.tabs{display:flex;gap:8px;flex-wrap:wrap;}
+.tab{border:1px solid var(--border);background:var(--panel);color:var(--muted);border-radius:20px;padding:7px 14px;cursor:pointer;font-weight:600;}
+.tab.on{background:var(--accent);color:#fff;border-color:transparent;}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;}
+.kpi{background:var(--panel);border:1px solid var(--border);border-radius:14px;padding:12px 14px;}
+.kpi .l{font-size:12px;color:var(--muted);font-weight:600;}
+.kpi .v{font-size:26px;font-weight:700;margin-top:4px;font-variant-numeric:tabular-nums;}
+.kpi .s{font-size:12px;color:var(--muted);margin-top:2px;}
+.panel{background:var(--panel);border:1px solid var(--border);border-radius:14px;padding:14px;display:flex;flex-direction:column;gap:12px;}
+.panel h2{font-size:15px;font-weight:700;}
+.chain{display:flex;flex-direction:column;gap:10px;}
+.row{display:grid;grid-template-columns:130px 1fr 150px;gap:10px;align-items:center;}
+.row .n{font-weight:700;font-size:14px;}
+.row .n small{display:block;color:var(--muted);font-weight:500;font-size:11.5px;}
+.bar{height:22px;background:var(--hover);border-radius:6px;overflow:hidden;}
+.bar i{display:block;height:100%;border-radius:6px;}
+.row .r{text-align:right;font-variant-numeric:tabular-nums;font-size:13px;}
+.row .r b{font-size:15px;}
+.tw{overflow-x:auto;}
+table{width:100%;border-collapse:collapse;font-size:13px;font-variant-numeric:tabular-nums;}
+th,td{text-align:right;padding:7px 8px;border-bottom:1px solid var(--border);white-space:nowrap;}
+th:first-child,td:first-child{text-align:left;}
+th{color:var(--muted);font-weight:600;font-size:11.5px;text-transform:uppercase;letter-spacing:.03em;}
+td.z{color:var(--muted);}
+tr.tot td{font-weight:700;border-top:2px solid var(--border);}
+.costs{display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end;}
+.costs label{display:flex;flex-direction:column;gap:4px;font-size:12.5px;color:var(--muted);font-weight:600;}
+.costs input{background:var(--input);border:1px solid var(--border);color:var(--text);border-radius:9px;padding:8px 10px;width:150px;}
+.btn{border:none;border-radius:10px;padding:9px 14px;font-weight:600;cursor:pointer;background:var(--accent);color:#fff;}
+.msg{font-size:12.5px;color:var(--muted);}
+.dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:6px;vertical-align:middle;}
+@media (max-width:640px){.row{grid-template-columns:96px 1fr;}.row .r{grid-column:1/-1;text-align:left;}}
+</style>
+{% include "inventory/_tp_chrome.html" %}
+</head>
+<body>
+<div class="topbar">
+  <h1>📊 Analyse photos</h1>
+  <div class="topbar-right"><a href="/photos-non-reconnues/">📷 Non reconnues</a><a href="/dashboard/">🏠 Dashboard</a></div>
+</div>
+<div class="wrap">
+  <p class="intro">Chaque photo envoyée par un client est d'abord regardée par <b>luna</b>. Si elle n'est pas sûre à 90 %,
+    <b>terra</b> regarde à son tour, puis <b>gpt-4o-mini</b> en dernier (le plus cher). Ce tableau montre combien de fois
+    chaque modèle a travaillé. Il compte des <b>analyses</b> : une même photo vérifiée deux fois compte deux fois.
+    Le compteur a démarré le 12/12/2026.</p>
+  <div class="tabs" id="tabs">
+    <button class="tab" data-d="1">Aujourd'hui</button>
+    <button class="tab on" data-d="7">7 jours</button>
+    <button class="tab" data-d="14">14 jours</button>
+    <button class="tab" data-d="30">30 jours</button>
+  </div>
+  <div class="kpis" id="kpis"></div>
+  <div class="panel">
+    <h2>Jusqu'où vont les photos</h2>
+    <div class="chain" id="chain"></div>
+  </div>
+  <div class="panel">
+    <h2>Par jour</h2>
+    <div class="tw"><table id="tbl"></table></div>
+  </div>
+  <div class="panel">
+    <h2>Coût estimé</h2>
+    <p class="intro">Mettez le prix moyen d'<b>un appel</b> (en $) pour chaque modèle — vous le trouvez dans la facture
+      OpenAI (montant du jour ÷ nombre d'appels ci-dessus). Laissez vide si vous ne savez pas : la page compte seulement.</p>
+    <div class="costs" id="costs"></div>
+    <div class="msg" id="cmsg"></div>
+  </div>
+</div>
+<script>
+let DAYS = 7, DATA = null;
+const COLORS = ['var(--luna)', 'var(--terra)', 'var(--final)', 'var(--green)', 'var(--orange)'];
+const LABEL = m => m.indexOf('luna') >= 0 ? 'luna' : m.indexOf('terra') >= 0 ? 'terra' : m;
+const n = v => (v || 0).toLocaleString('fr-FR');
+const pct = (a, b) => b ? Math.round(100 * a / b) + ' %' : '—';
+const money = v => v == null ? '—' : '$' + (v < 10 ? v.toFixed(2) : v.toFixed(1));
+function esc(s){ return String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+
+function dayCost(r){
+  let t = 0, any = false;
+  for (const m of DATA.models) { const c = DATA.costs[m]; if (c != null) { any = true; t += c * (r['model:' + m] || 0); } }
+  return any ? t : null;
+}
+
+function render(){
+  const rows = DATA.days.slice(0, DAYS);
+  const sum = k => rows.reduce((a, r) => a + (r[k] || 0), 0);
+  const P = sum('photos'), OK = sum('recognised_90'), NC = sum('not_clothing'), TEAM = sum('unsure_to_team');
+  let cost = null; rows.forEach(r => { const c = dayCost(r); if (c != null) cost = (cost || 0) + c; });
+  document.getElementById('kpis').innerHTML = [
+    ['Photos analysées', n(P), ''],
+    ['✅ Reconnues (90 %+)', n(OK), pct(OK, P) + ' des photos'],
+    ['🚫 Pas un vêtement', n(NC), pct(NC, P) + ' des photos'],
+    ['🤔 Pas sûr → équipe', n(TEAM), pct(TEAM, P) + ' des photos'],
+    ['💵 Coût estimé', money(cost), cost == null ? 'mettez les prix plus bas' : 'sur la période'],
+  ].map(k => '<div class="kpi"><div class="l">' + k[0] + '</div><div class="v">' + k[1] + '</div><div class="s">' + k[2] + '</div></div>').join('');
+
+  document.getElementById('chain').innerHTML = DATA.models.map((m, i) => {
+    const c = sum('model:' + m), w = P ? Math.min(100, 100 * c / P) : 0, pc = DATA.costs[m];
+    return '<div class="row"><div class="n"><span class="dot" style="background:' + COLORS[i % 5] + '"></span>' + esc(LABEL(m)) +
+      '<small>' + esc(m) + '</small></div><div class="bar"><i style="width:' + w + '%;background:' + COLORS[i % 5] + '"></i></div>' +
+      '<div class="r"><b>' + n(c) + '</b> fois · ' + pct(c, P) + (pc != null ? '<br><span class="msg">≈ ' + money(pc * c) + '</span>' : '') + '</div></div>';
+  }).join('') + (sum('second_chance') ? '<div class="msg">🔁 « 2e chance » (terra / gpt-4o-mini ont re-décrit la photo eux-mêmes) : <b>' +
+      n(sum('second_chance')) + '</b> fois</div>' : '');
+
+  const head = '<tr><th>Jour</th><th>Photos</th>' + DATA.models.map(m => '<th>' + esc(LABEL(m)) + '</th>').join('') +
+    '<th>2e chance</th><th>✅</th><th>🚫</th><th>🤔</th><th>Coût</th></tr>';
+  const cell = v => v ? '<td>' + n(v) + '</td>' : '<td class="z">0</td>';
+  const body = rows.map(r => {
+    const d = r.day.split('-');
+    return '<tr><td>' + d[2] + '/' + d[1] + '</td>' + cell(r.photos) + DATA.models.map(m => cell(r['model:' + m])).join('') +
+      cell(r.second_chance) + cell(r.recognised_90) + cell(r.not_clothing) + cell(r.unsure_to_team) +
+      '<td>' + money(dayCost(r)) + '</td></tr>';
+  }).join('');
+  const tot = '<tr class="tot"><td>Total</td><td>' + n(P) + '</td>' + DATA.models.map(m => '<td>' + n(sum('model:' + m)) + '</td>').join('') +
+    '<td>' + n(sum('second_chance')) + '</td><td>' + n(OK) + '</td><td>' + n(NC) + '</td><td>' + n(TEAM) + '</td><td>' + money(cost) + '</td></tr>';
+  document.getElementById('tbl').innerHTML = head + body + (rows.length > 1 ? tot : '');
+}
+
+function renderCosts(){
+  document.getElementById('costs').innerHTML = DATA.models.map(m =>
+    '<label>' + esc(LABEL(m)) + ' — $ / appel<input type="text" inputmode="decimal" data-m="' + esc(m) + '" value="' +
+    (DATA.costs[m] != null ? DATA.costs[m] : '') + '" placeholder="ex : 0.002"></label>').join('') +
+    '<button class="btn" id="save">Enregistrer</button>';
+  document.getElementById('save').onclick = async () => {
+    const costs = {};
+    document.querySelectorAll('#costs input').forEach(i => costs[i.dataset.m] = i.value.trim());
+    const msg = document.getElementById('cmsg'); msg.textContent = '…';
+    try {
+      const j = await (await fetch('/api/photo-stats/costs/', {method: 'POST', credentials: 'include',
+        headers: {'Content-Type': 'application/json'}, body: JSON.stringify({costs})})).json();
+      if (j.status !== 'ok') throw 0;
+      msg.textContent = '✓ Enregistré'; load();
+    } catch (e) { msg.textContent = 'Erreur — réessayez.'; }
+  };
+}
+
+async function load(){
+  const j = await (await fetch('/api/photo-stats/?days=30', {credentials: 'include'})).json();
+  if (j.status !== 'ok') { document.querySelector('.wrap').innerHTML = '<p class="intro">Accès refusé.</p>'; return; }
+  DATA = j; DATA.costs = j.costs || {};
+  render(); renderCosts();
+}
+document.getElementById('tabs').onclick = e => {
+  const b = e.target.closest('.tab'); if (!b || !DATA) return;
+  document.querySelectorAll('.tab').forEach(t => t.classList.toggle('on', t === b));
+  DAYS = +b.dataset.d; render();
+};
+load();
+</script>
+</body>
+</html>
