@@ -1845,6 +1845,16 @@ def _price_agent_trace_raw(conv, page, allow_vision=True, allow_photo_tiers=True
             trace["resolved_by"] = "need_human"
             trace["cost_est"] = ("~0,01–0,03 DT" if allow_photo_tiers
                                  else "0 DT (gratuit)")
+        elif (_is_shared_post
+              or str(getattr(conv, "source_ad_ref", "") or "").startswith("share:")):
+            # He SHARED a post / reel (lmousseui_x2 2026-12-13: Traffic reel +
+            # « Dispo ? ») — asking him for a photo makes him think we didn't
+            # look. The team checks what he shared.
+            trace["reply"] = ("📎 Post / reel partagé — produit pas identifié avec "
+                              "certitude, à confirmer par un humain.")
+            trace["resolved_by"] = "need_human"
+            trace["cost_est"] = ("~0,01–0,03 DT" if allow_photo_tiers
+                                 else "0 DT (gratuit)")
         else:
             _lq = _customer_lang(conv)
             if _lq == "fr":
@@ -1867,7 +1877,11 @@ def _fetch_ig_post_media(page_id, media_id):
     """A customer can SHARE one of our Instagram posts in a DM (attachment
     type == 'ig_post'). The webhook only gives us the post's media_id, so we
     resolve it to the image URL (and caption) here, then Vision can identify
-    the product. Returns {media_url, caption} or None. Best-effort.
+    the product. Returns {media_url, caption, media_type, thumbnail_url,
+    image} or None — `image` is the picture Vision can read: the thumbnail for
+    a VIDEO / reel (media_url is then the video), else media_url. Best-effort.
+    (lmousseui_x2 2026-12-13: thumbnail_url was never requested, so a shared
+    reel never gave luna a picture.)
     """
     import json as _json
     import urllib.request as _ureq
@@ -1877,14 +1891,18 @@ def _fetch_ig_post_media(page_id, media_id):
         return None
     try:
         url = ("https://graph.instagram.com/v21.0/%s"
-               "?fields=media_url,caption,media_type&access_token=%s"
+               "?fields=media_url,caption,media_type,thumbnail_url&access_token=%s"
                % (media_id, token))
         with _ureq.urlopen(url, timeout=12) as r:
             d = _json.load(r)
         murl = d.get("media_url") or ""
-        if not murl:
+        thumb = d.get("thumbnail_url") or ""
+        mtype = (d.get("media_type") or "").upper()
+        if not murl and not thumb:
             return None
-        return {"media_url": murl, "caption": d.get("caption") or ""}
+        image = thumb if (mtype == "VIDEO" or not murl) else murl
+        return {"media_url": murl, "caption": d.get("caption") or "",
+                "media_type": mtype, "thumbnail_url": thumb, "image": image}
     except Exception:
         return None
 
@@ -15820,7 +15838,11 @@ def _ai_fallback_brain(conv, page=None, model=None, free=False):
         "un non-sens qui frustre le client. Si le client demande le prix et que "
         "tu ne connais pas le produit, demande-lui simplement une PHOTO de "
         "l'article (ex: « ab3athelna taswira mte3 el article bech na3tiwek el "
-        "prix bel dhabt 🤍 »). "
+        "prix bel dhabt 🤍 »). SAUF s'il a DÉJÀ envoyé une photo, une vidéo ou "
+        "PARTAGÉ un post / reel (« [photo] », « 🎥 », « 🎬 Reel partagé », "
+        "« Post partagé », une légende de post) : ne lui redemande JAMAIS une "
+        "photo (il croirait qu'on n'a pas regardé — lmousseui_x2 2026-12-13) ; "
+        "mets needs_human=true, l'équipe regarde ce qu'il a envoyé. "
         "NE PROMETS JAMAIS d'envoyer des photos ou vidéos réelles de l'article. "
         "Si on demande des photos réelles ou de voir le produit, réponds NOTRE "
         "politique sans rien promettre : « el quality mte3na top 🤍, tnajem ta7el "
@@ -33582,8 +33604,8 @@ def api_messenger_webhook(request):
                         if _pmid and not _shared_caption:
                             _pm = _fetch_ig_post_media(page_id, _pmid)
                             if _pm:
-                                if _pm.get("media_url") and not _u:
-                                    images.append(_pm["media_url"])
+                                if _pm.get("image") and not _u:
+                                    images.append(_pm["image"])
                                 _shared_post_media = _pmid
                                 _cap = (_pm.get("caption") or "").strip()
                                 if _cap and not _shared_caption:
@@ -33617,11 +33639,16 @@ def api_messenger_webhook(request):
                             _shared_caption = _ptitle
                         _rid = str(_pl.get("reel_video_id") or _pl.get("id") or "")
                         _shared_post_media = _shared_post_media or _rid
-                        if _rid and not _shared_caption:
+                        # ALWAYS fetch the reel's PICTURE (thumbnail), even when
+                        # the caption came with it: captions are often generic
+                        # (« Livraison gratuite Available now … #doudoune
+                        # #balaclava » — lmousseui_x2 2026-12-13) and without a
+                        # picture luna could only ask « ab3athelna taswira ».
+                        if _rid:
                             _pm = _fetch_ig_post_media(page_id, _rid)
                             if _pm:
                                 _cap = (_pm.get("caption") or "").strip()
-                                if _cap:
+                                if _cap and not _shared_caption:
                                     _shared_caption = _cap
                                 _th = _pm.get("thumbnail_url") or ""
                                 if _th:
