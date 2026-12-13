@@ -6702,7 +6702,15 @@ def _match_product_by_image(local_images, url_images, offers_data):
     base = _match_product_by_image_once(local_images, url_images, offers_data)
     _photo_attempt(base, _vision_model(), "décrit + compare")
     _photo_stat("photos")
-    _photo_stat("model:" + (_vision_model() or "?"))
+    # Count the model that REALLY answered: when OpenAI refuses (no credit,
+    # 2026-12-13) the call silently falls back to Claude Haiku — the stats
+    # must show it, not « luna ».
+    _base_model = ((base or {}).get("model") if isinstance(base, dict) else "") \
+        or _vision_model() or "?"
+    _photo_stat("model:" + _base_model)
+    _fell_back = bool(_vision_model() and _base_model != _vision_model())
+    if _fell_back:
+        _photo_stat("fallback_claude")
     # Escalation CHAIN (owner 2026-12-12): luna -> terra -> gpt-4o-mini. Each
     # next model runs ONLY if the best answer so far is still weak (< 90% / not
     # confident / no product). gpt-4o-mini is great on photos but bills images
@@ -6715,6 +6723,11 @@ def _match_product_by_image(local_images, url_images, offers_data):
                 chain.append(_m)
     except Exception:
         chain = []
+    if _fell_back:
+        # luna's call was refused and the backup answered: terra / gpt-4o-mini
+        # would be refused the same way and the SAME backup would just repeat
+        # its answer (ranimmhirthi 2026-12-13: 3 identical Haiku rows).
+        chain = []
     best = base
     for strong in chain:
         try:
@@ -6725,7 +6738,6 @@ def _match_product_by_image(local_images, url_images, offers_data):
                      or _weak_score) and not b.get("_not_product")
             if not needs:
                 break
-            _photo_stat("model:" + strong)
             _base_seen = (base or {}).get("_seen") if isinstance(base, dict) else None
             if _vision_v2_on() and _base_seen:
                 # Reuse luna's description -> same 6 products, ONE call.
@@ -6748,6 +6760,8 @@ def _match_product_by_image(local_images, url_images, offers_data):
                 s = _match_product_by_image_once(
                     local_images, url_images, offers_data, model=strong)
                 _photo_attempt(s, strong, "décrit + compare")
+            _photo_stat("model:" + (((s or {}).get("model") if isinstance(s, dict)
+                                     else "") or strong))
             if s and s.get("name"):
                 _sscore = s.get("score")
                 # Take the stronger model's answer when it's confident, when the

@@ -122,7 +122,9 @@ function render(){
     return '<div class="row"><div class="n"><span class="dot" style="background:' + COLORS[i % 5] + '"></span>' + esc(LABEL(m)) +
       '<small>' + esc(m) + '</small></div><div class="bar"><i style="width:' + w + '%;background:' + COLORS[i % 5] + '"></i></div>' +
       '<div class="r"><b>' + n(c) + '</b> fois · ' + pct(c, P) + (pc != null ? '<br><span class="msg">≈ ' + money(pc * c) + '</span>' : '') + '</div></div>';
-  }).join('') + (sum('second_chance') ? '<div class="msg">🔁 « 2e chance » (terra / gpt-4o-mini ont re-décrit la photo eux-mêmes) : <b>' +
+  }).join('') + (sum('fallback_claude') ? '<div class="msg" style="color:var(--red)">⚠️ <b>' + n(sum('fallback_claude')) +
+      '</b> photos analysées par la roue de secours Claude : OpenAI a refusé (souvent : plus de crédit sur le compte OpenAI).</div>' : '') +
+    (sum('second_chance') ? '<div class="msg">🔁 « 2e chance » (terra / gpt-4o-mini ont re-décrit la photo eux-mêmes) : <b>' +
       n(sum('second_chance')) + '</b> fois</div>' : '');
 
   const head = '<tr><th>Jour</th><th>Photos</th>' + DATA.models.map(m => '<th>' + esc(LABEL(m)) + '</th>').join('') +
