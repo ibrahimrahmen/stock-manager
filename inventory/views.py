@@ -16967,6 +16967,37 @@ def _guess_source_label(tr):
     return ""
 
 
+def _wall_waiting_ids(base_qs, key, ttl=60, cap=3000):
+    """Ids of chats in `base_qs` whose latest real message (chronological,
+    system notes skipped) is the CUSTOMER's — i.e. possibly waiting on us.
+    Over-inclusion is fine (the wall's own loop decides precisely); the goal is
+    never to MISS one. Cached `ttl` seconds (shared DatabaseCache)."""
+    from django.core.cache import cache as _wc
+    ck = "wall_waiting_ids:%s" % key
+    hit = _wc.get(ck)
+    if hit is not None:
+        return hit
+    out = []
+    for c in base_qs.only("id", "messages").order_by("-updated_at")[:cap].iterator(chunk_size=200):
+        try:
+            msgs = _clean_conversation_messages(c.messages or [])
+        except Exception:
+            msgs = c.messages or []
+        for m in reversed(msgs):
+            if m.get("from") == "system" or _thread_msg_flag(m) == "system":
+                continue
+            if (m.get("text") or "").strip() or [u for u in (m.get("images") or [])
+                                                 if u and u != "local"]:
+                if m.get("from") == "user":
+                    out.append(c.id)
+                break
+    try:
+        _wc.set(ck, out, ttl)
+    except Exception:
+        pass
+    return out
+
+
 @login_required(login_url="/login/")
 def api_conversations_live(request):
     """JSON feed for the live Conversations page: ongoing Barats chats +
@@ -17010,7 +17041,25 @@ def api_conversations_live(request):
           .exclude(status=MessengerConversation.IGNORED))
     if pids:
         qs = qs.filter(page_id__in=pids)
+    _base_qs = qs
     qs = qs.order_by("-updated_at")[:_qlimit]
+    if not _waiting_mode:
+        # With luna on 7 pages, far more than 150 chats get saved within a few
+        # minutes (echoes, reads, background passes bump updated_at), so a
+        # customer STILL WAITING could fall past the 150 and vanish from the
+        # « Toutes les pages » wall while the Arrow filter showed it (Bien Sur
+        # 2026-12-14). A full scan of the window (cached 60 s) lists every
+        # waiting chat; they are always loaded on top of the 150 most recent.
+        try:
+            _wids = _wall_waiting_ids(_base_qs, "%s:%s" % (",".join(sorted(pids or [])), hours))
+            if _wids:
+                _top = list(_base_qs.order_by("-updated_at")
+                            .values_list("id", flat=True)[:_qlimit])
+                qs = (MessengerConversation.objects
+                      .filter(id__in=set(_top) | set(_wids))
+                      .order_by("-updated_at"))
+        except Exception:
+            pass
     now = _tz.now()
     # Pass 1 (cheap): keep chats either WAITING on us, or answered in the last
     # 10 min. Waiting customers are ALWAYS kept, so a busy page (lots of newer
