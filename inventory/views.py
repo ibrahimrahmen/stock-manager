@@ -1396,6 +1396,24 @@ def _price_agent_trace_raw(conv, page, allow_vision=True, allow_photo_tiers=True
                            "(jamais le prix de la pub)"})
         except Exception:
             pass
+    # A reply to OUR STORY (p.r.v__maayna 2026-12-15: story « VESTE HOMME – 99
+    # DT SEULEMENT ! » + « bgdeh ? »): the picture is our story, not his own
+    # photo — the story's text decides the price, the picture is the backup.
+    try:
+        if (not _is_shared_post
+                and str(getattr(conv, "source_ad_ref", "") or "").startswith("story:")):
+            _st_imgs = [m for m in (getattr(conv, "messages", None) or [])
+                        if m.get("from") == "user"
+                        and [u for u in (m.get("images") or []) if u and u != "local"]]
+            if _st_imgs and all(m.get("story_reply") or m.get("kind") == "story_reply"
+                                for m in _st_imgs):
+                _is_shared_post = True
+                trace["steps"].append({
+                    "tier": 0, "name": "Réponse à notre story", "tried": True,
+                    "found": True, "cost": "0",
+                    "why": "l'image est notre story — son texte décide le prix"})
+    except Exception:
+        pass
     _has_shared_caption = _is_shared_post
 
     # AI opens the shared LINK: a reel shared as a link only has no image/caption
