@@ -7633,20 +7633,37 @@ def _match_named_product_from_campaign(campaign):
     if not campaign:
         return ""
     from .models import Product
-    # distinctive words from the campaign (drop generic ones)
+    # distinctive words from the campaign (drop generic ones). Garment TYPES
+    # and caption filler never identify a product on their own (mareimjohry
+    # 2026-12-14: « une VESTE haut de gamme au toucher cachemire » picked
+    # « Veste Ferrari Double Face » -> luna gave the Ferrari's colours).
     _generic = {"traffic", "barats", "pub", "ad", "offer", "promo", "tenue",
-                "ensemble", "pack", "sport", "nike", "the", "de", "la", "le"}
+                "ensemble", "pack", "sport", "nike", "the", "de", "la", "le",
+                "veste", "vest", "pull", "hoodie", "sweat", "pantalon", "jean",
+                "jogging", "short", "chemise", "polo", "doudoune", "manteau",
+                "gilet", "robe", "tshirt", "shirt", "maillot", "survetement",
+                "jacket", "homme", "femme", "enfant", "kids", "nouveau",
+                "nouvelle", "collection", "double", "face", "reel", "post",
+                "instagram", "facebook", "publication", "livraison", "taille",
+                "tailles", "prix", "avec", "pour", "dans", "seulement",
+                "disponible", "commande", "commandez", "hiver", "summer",
+                "winter", "arrow", "sportswear", "coucou", "handsome",
+                "generation", "next", "primefit", "camp", "store",
+                # « Next Generation | TEST VESTE FORRURE » (Basem Kachbouri
+                # 2026-12-14) also got the Ferrari's description
+                "test", "testing", "new", "offre", "special", "spécial"}
     _cw = [w for w in _r.split(r"[^\w]+", campaign.lower())
            if len(w) >= 4 and w not in _generic]
     if not _cw:
         return ""
     for p in Product.objects.filter(archived=False):
-        _pn = (p.name or "").lower()
-        # normalize jordan/jordon
-        _pn_norm = _pn.replace("jordon", "jordan")
+        _pn = (p.name or "").lower().replace("jordon", "jordan")
+        _ptoks = [t for t in _r.split(r"[^\w]+", _pn) if t]
         for w in _cw:
             _w = w.replace("jordon", "jordan")
-            if _w in _pn_norm:
+            # a WHOLE word of the product name (« jordan » in « Tenue Jordan »),
+            # never a piece of one
+            if _w in _ptoks:
                 return p.name
     return ""
 
@@ -8077,6 +8094,7 @@ def _ad_offer_for_conv(conv):
                 return o
         camp = ((getattr(conv, "source_campaign_name", "") or "")
                 or (getattr(conv, "source_campaign", "") or "")).strip().lower()
+        _camp_only = camp  # the campaign name alone (no caption) — see below
         # A customer can come from a SHARED reel/post (source_ad_ref), whose
         # CAPTION names the product ('balaclava hoodie') — add it to the text we
         # match offers against, so a reel with no ad_id still resolves. The
@@ -8098,7 +8116,9 @@ def _ad_offer_for_conv(conv):
                         best = o
             if best:
                 return best
-            pname = _match_named_product_from_campaign(camp)
+            # The loose word-match runs on the CAMPAIGN NAME only — a whole
+            # caption is full of words that hit some product name by chance.
+            pname = _match_named_product_from_campaign(_camp_only)
             if pname:
                 return Offer.objects.filter(name__iexact=pname).first()
     except Exception:
