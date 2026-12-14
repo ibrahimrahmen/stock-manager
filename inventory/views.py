@@ -6579,6 +6579,10 @@ def _add_offer_hashes(offer, paths):
     used = {h for k, rec in store.items() if k != str(offer.id)
             for h in (rec.get("hashes") or [])}
     rec = store.get(str(offer.id)) or {"name": offer.name, "hashes": []}
+    # keep « hashes16 » aligned with « hashes » (older stores don't have it)
+    _h16 = list(rec.get("hashes16") or [])
+    _h16 += [""] * (len(rec["hashes"]) - len(_h16))
+    rec["hashes16"] = _h16[:len(rec["hashes"])]
     added = 0
     for p in paths:
         try:
@@ -6587,6 +6591,10 @@ def _add_offer_hashes(offer, paths):
             h = None
         if h and h not in used and h not in rec["hashes"]:
             rec["hashes"].append(h)
+            try:
+                rec["hashes16"].append(_image_dhash(p, size=16))
+            except Exception:
+                rec["hashes16"].append("")
             added += 1
     if added:
         store[str(offer.id)] = rec
@@ -30325,13 +30333,15 @@ def _rebuild_offer_hashes(sales_page_id=None):
         _stat(st)
         store = {}
         for o in offers:
-            hs = []
+            hs, hs16 = [], []
             for p in _offer_all_photos(o):
                 h = _image_dhash(p)
                 if h and h not in hs:
                     hs.append(h)
+                    hs16.append(_image_dhash(p, size=16))  # sharper re-check
             if hs:
-                store[str(o.id)] = {"name": o.name, "hashes": hs}
+                store[str(o.id)] = {"name": o.name, "hashes": hs,
+                                    "hashes16": hs16}
                 st["offers"] += 1
                 st["hashes"] += len(hs)
             st["done"] += 1
@@ -30348,9 +30358,12 @@ def _rebuild_offer_hashes(sales_page_id=None):
                 _count[h] = _count.get(h, 0) + 1
         _dropped = 0
         for rec in list(store.values()):
-            keep = [h for h in rec["hashes"] if _count.get(h, 0) == 1]
-            _dropped += len(rec["hashes"]) - len(keep)
-            rec["hashes"] = keep
+            _pairs = list(zip(rec["hashes"], rec.get("hashes16") or
+                              [""] * len(rec["hashes"])))
+            _keep = [(h, h16) for h, h16 in _pairs if _count.get(h, 0) == 1]
+            _dropped += len(rec["hashes"]) - len(_keep)
+            rec["hashes"] = [h for h, _ in _keep]
+            rec["hashes16"] = [h16 for _, h16 in _keep]
         store = {k: v for k, v in store.items() if v["hashes"]}
         st["offers"] = len(store)
         st["hashes"] = sum(len(v["hashes"]) for v in store.values())
@@ -30379,10 +30392,11 @@ def _fingerprint_match(local_images, url_images, threshold=5):
         store = {}
     if not store:
         return {}
-    ch = ""
+    ch, ch16 = "", ""
     for p in (local_images or []):
         ch = _image_dhash(p)
         if ch:
+            ch16 = _image_dhash(p, size=16)
             break
     if not ch:
         for u in (url_images or []):
@@ -30390,19 +30404,69 @@ def _fingerprint_match(local_images, url_images, threshold=5):
             if b:
                 ch = _image_dhash(b)
                 if ch:
+                    ch16 = _image_dhash(b, size=16)
                     break
     if not ch:
         return {}
-    best_name, best_d = None, 999
+    best_name, best_d, best_oid, best_i = None, 999, None, -1
     for _oid, rec in store.items():
-        for h in rec.get("hashes", []):
+        for _i, h in enumerate(rec.get("hashes", [])):
             d = _hash_distance(ch, h)
             if d < best_d:
-                best_d, best_name = d, rec.get("name")
+                best_d, best_name, best_oid, best_i = d, rec.get("name"), _oid, _i
     if best_name is None:
         return {}
-    return {"name": best_name, "distance": best_d,
-            "confident": best_d <= threshold}
+    out = {"name": best_name, "distance": best_d,
+           "confident": best_d <= threshold}
+    if out["confident"] and ch16:
+        # SECOND, SHARPER CHECK (Hasan Felhi 2026-12-14): the 9×8 thumbnail of
+        # a tall phone screenshot of a dark tracksuit (another shop's « Diggie »
+        # reel) landed 1 bit from an « Ensemble 3pcs NK » photo -> « 99 DT » for
+        # the wrong product. The same picture re-shared / re-screenshotted stays
+        # within ~55 of 256 bits at 16×16; different pictures sit at ~115–135.
+        d16 = _fp_verify16(store.get(best_oid) or {}, best_i, best_oid, ch, ch16,
+                           threshold)
+        if d16 is not None:
+            out["distance16"] = d16
+            if d16 > FP_VERIFY16_MAX:
+                out["confident"] = False
+                out["rejected_by_16"] = True
+    return out
+
+
+# 16×16 dHash bound (of 256 bits) for « same picture »: re-shares and phone
+# screenshots measured 0–53, different pictures 114–133 (2026-12-14).
+FP_VERIFY16_MAX = 70
+
+
+def _fp_verify16(rec, idx, offer_id, ch8, ch16, threshold):
+    """16×16 distance between the customer image and the matched catalogue
+    photo: from the stored « hashes16 » when present, else computed from the
+    offer's photo files whose 8×8 hash is within `threshold`. None when it
+    cannot be checked (old store + no readable file) -> caller keeps the 8×8
+    verdict."""
+    try:
+        h16s = rec.get("hashes16") or []
+        if 0 <= idx < len(h16s) and h16s[idx]:
+            return _hash_distance(ch16, h16s[idx])
+    except Exception:
+        pass
+    try:
+        from .models import Offer
+        o = Offer.objects.filter(pk=int(offer_id)).first()
+        if o is None:
+            return None
+        best = None
+        for p in _offer_all_photos(o):
+            h8 = _image_dhash(p)
+            if h8 and _hash_distance(ch8, h8) <= threshold:
+                h16 = _image_dhash(p, size=16)
+                if h16:
+                    d = _hash_distance(ch16, h16)
+                    best = d if best is None else min(best, d)
+        return best
+    except Exception:
+        return None
 
 
 @login_required(login_url="/login/")
