@@ -1146,7 +1146,22 @@ def _recent_customer_photos(conv, limit=4):
     photo (the burst boundary), ignoring system notes / out-of-order echoes."""
     out = []
     seen_photo = False
-    for m in reversed(conv.messages or []):
+    # DATE order (old history can be stored after today's messages — Hasan
+    # Felhi 2026-12-14), and never photos from days before his newest message.
+    try:
+        _ordered = _clean_conversation_messages(conv.messages or [])
+    except Exception:
+        _ordered = list(conv.messages or [])
+    _newest = None
+    for _m in _ordered:
+        if _m.get("from") == "user":
+            _t = _parse_msg_ts(_m.get("ts"))
+            if _t is not None and (_newest is None or _t > _newest):
+                _newest = _t
+    for m in reversed(_ordered):
+        _t = _parse_msg_ts(m.get("ts"))
+        if _t is not None and _newest is not None and _t < _newest - 3 * 86400:
+            break  # older than this chat
         frm = m.get("from")
         if frm == "user":
             for u in (m.get("images") or []):
@@ -7335,11 +7350,34 @@ def _capture_images_for_conv(conv):
         lp = getattr(conv, "_test_local_image", "")
         if lp:
             local = [lp]
-        for m in reversed(conv.messages or []):
-            if m.get("from") == "user" and m.get("images"):
-                urls = [u for u in (m.get("images") or []) if u and u != "local"][:3]
-                if urls:
-                    break
+        msgs = conv.messages or []
+        # The NEWEST customer photo by DATE, not the last one in the stored
+        # list: old history can be stored after today's messages (Hasan Felhi
+        # 2026-12-14: a January photo of the Ensemble 3pcs NK was analysed
+        # instead of today's screenshot -> « 99 DT » for the wrong product).
+        # Photos more than 3 days older than his newest message are ignored.
+        _newest = None
+        for m in msgs:
+            if m.get("from") == "user":
+                _t = _parse_msg_ts(m.get("ts"))
+                if _t is not None and (_newest is None or _t > _newest):
+                    _newest = _t
+        best_t, best_i = None, -1
+        for i, m in enumerate(msgs):
+            if m.get("from") != "user":
+                continue
+            _u = [u for u in (m.get("images") or []) if u and u != "local"]
+            if not _u:
+                continue
+            _t = _parse_msg_ts(m.get("ts"))
+            if _t is not None and _newest is not None and _t < _newest - 3 * 86400:
+                continue  # old history
+            _key = _t if _t is not None else float("inf")  # untimed = just stored
+            if best_t is None or _key >= best_t:
+                best_t, best_i = _key, i
+        if best_i >= 0:
+            urls = [u for u in (msgs[best_i].get("images") or [])
+                    if u and u != "local"][:3]
     except Exception:
         pass
     return local, urls
@@ -36958,6 +36996,7 @@ def _messenger_poll_page(page_id, limit=25):
                         status__in=[MessengerConversation.NEW,
                                     MessengerConversation.EXTRACTED])
                 .order_by("-id").first())
+        _changed = False
         if conv is None:
             conv = MessengerConversation.objects.create(
                 sender_id=sender_id, page_id=page_id, platform="messenger",
@@ -36965,12 +37004,22 @@ def _messenger_poll_page(page_id, limit=25):
             )
         elif sender_name and not conv.sender_name:
             conv.sender_name = sender_name
+            _changed = True
 
         # Messages come newest-first from the API; insert oldest-first.
         msg_nodes = list(reversed((thread.get("messages", {}) or {}).get("data", [])))
         existing_mids = {m.get("mid") for m in (conv.messages or [])}
         msgs = conv.messages or []
         added_this_conv = 0
+        # OLD HISTORY (Hasan Felhi 2026-12-14): the thread's messages from last
+        # year were appended AFTER today's, so « the customer's latest photo »
+        # became a January photo (Ensemble 3pcs NK) and luna quoted 99 DT for
+        # it. A chat row is about NOW: skip polled messages more than 7 days
+        # older than the row, and insert the rest at their DATE position.
+        try:
+            _floor = conv.created_at.timestamp() - 7 * 86400 if conv.created_at else None
+        except Exception:
+            _floor = None
         for mn in msg_nodes:
             mid = mn.get("id") or ""
             text = mn.get("message") or ""
@@ -36985,19 +37034,37 @@ def _messenger_poll_page(page_id, limit=25):
             # Skip only if there's NOTHING (no text and no image) or already seen.
             if (not text and not img_urls) or (mid and mid in existing_mids):
                 continue
+            _mts = _parse_msg_ts(mn.get("created_time", ""))
+            if _floor is not None and _mts is not None and _mts < _floor:
+                existing_mids.add(mid)
+                continue  # last year's history: not part of this chat
             is_page = (str(frm) == str(page_id))
-            msgs.append({
+            _new = {
                 "from": "page" if is_page else "user",
                 "text": text,
                 "images": img_urls,
                 "ts": mn.get("created_time", ""), "mid": mid,
-            })
+            }
+            _pos = len(msgs)
+            if _mts is not None:
+                # before the first stored message that is clearly LATER
+                for _k, _om in enumerate(msgs):
+                    _ot = _parse_msg_ts(_om.get("ts"))
+                    if _ot is not None and _ot > _mts:
+                        _pos = _k
+                        break
+            msgs.insert(_pos, _new)
             existing_mids.add(mid)
             msgs_added += 1
+            _changed = True
             if not is_page:
                 added_this_conv += 1
-        conv.messages = msgs
-        conv.save()
+        # Save ONLY when something changed: saving every polled chat on every
+        # cycle bumped updated_at on hundreds of rows, which pushed customers
+        # still waiting off the wall's « 150 most recent » (Bien Sur).
+        if _changed:
+            conv.messages = msgs
+            conv.save()
 
         # Only run the (slow) extraction pipeline if we actually added a new
         # customer message this poll — avoids re-processing old conversations
