@@ -4005,6 +4005,33 @@ def _delayed_brain_autoreply(conv_id, page_id, sender_id, platform="", free=Fals
                         _br = _br2
                 except Exception:
                     pass
+            # BEFORE HANDING TO THE TEAM (owner 2026-12-14): luna re-reads the
+            # WHOLE conversation (not only the last 16 messages) and decides
+            # AGAIN — she may answer herself after all; if not, the team note
+            # comes from that full reading.
+            if (_br or {}).get("needs_human"):
+                try:
+                    _brf = _ai_fallback_brain(_c, page=_pg, free=free,
+                                              full=True)
+                except Exception:
+                    _brf = None
+                if _brf and not _brf.get("error"):
+                    if (not _brf.get("needs_human")
+                            and (_brf.get("reply") or "").strip()
+                            and not _brf.get("wants_order")):
+                        _brain_outcome(conv_id, "relu toute la conversation → "
+                                       "luna répond elle-même")
+                        _br = _brf
+                    else:
+                        # still for the team: keep the full-reading summary +
+                        # suggestion (better than the short-window one)
+                        _br = dict(_br)
+                        _br["needs_human"] = True
+                        if (_brf.get("summary") or "").strip():
+                            _br["summary"] = ("📖 (conversation entière) "
+                                              + _brf["summary"].strip())
+                        if (_brf.get("reply") or "").strip():
+                            _br["reply"] = _brf["reply"].strip()
             # « luna libre »: no answer from luna (error / timeout / empty) means
             # she's not sure -> leave it on the wall. Don't fall back to a canned
             # FAQ line for a message that wasn't an FAQ.
@@ -16685,7 +16712,7 @@ _BRAIN_FREE_RULES = (
 )
 
 
-def _ai_fallback_brain(conv, page=None, model=None, free=False):
+def _ai_fallback_brain(conv, page=None, model=None, free=False, full=False):
     """SMART FALLBACK — the one genuinely 'AI' responder. Meant to run ONLY on
     messages the free keyword decider could not classify (other / exchange /
     product). It reads the recent conversation and returns:
@@ -16707,8 +16734,13 @@ def _ai_fallback_brain(conv, page=None, model=None, free=False):
     except Exception:
         _ordered = list(conv.messages or [])
     lines = []
-    for m in _ordered[-16:]:
+    # full=True: the WHOLE conversation (re-read before handing to the team,
+    # owner 2026-12-14), capped at the last 120 messages for very long chats.
+    _win = 120 if full else 16
+    for m in _ordered[-_win:]:
         frm = m.get("from", "")
+        if full and (frm == "system" or _thread_msg_flag(m) == "system"):
+            continue  # Meta's own notes only waste the long window
         txt = (m.get("text") or "").strip()
         if not txt:
             if [u for u in (m.get("images") or []) if u and u != "local"]:
@@ -16716,8 +16748,14 @@ def _ai_fallback_brain(conv, page=None, model=None, free=False):
             else:
                 continue
         who = "CLIENT" if frm == "user" else "NOUS"
-        lines.append("%s: %s" % (who, txt[:400]))
-    transcript = "\n".join(lines[-16:])
+        lines.append("%s: %s" % (who, txt[:(300 if full else 400)]))
+    transcript = "\n".join(lines[-_win:])
+    if full and transcript:
+        transcript = ("(CONVERSATION ENTIÈRE, du début à la fin — relis-la en "
+                      "entier avant de décider ; tu avais d'abord pensé la passer "
+                      "à l'équipe : réponds toi-même si, avec tout le contexte, "
+                      "tu es sûr de ta réponse, sinon needs_human=true avec un "
+                      "résumé complet pour l'équipe.)\n" + transcript)
     if not transcript:
         return {}
     system = (
@@ -17113,8 +17151,11 @@ def api_ai_fallback_on_conv(request, pk):
         model = request.GET.get("model")  # explicit model id
     # ?free=1 -> test the « luna libre » mode (what an uncategorised message gets).
     _free = (request.GET.get("free") or "").strip().lower() in ("1", "true", "oui")
+    # ?full=1 -> the « re-read the WHOLE conversation » pass luna runs before
+    # handing a chat to the team (owner 2026-12-14).
+    _full = (request.GET.get("full") or "").strip().lower() in ("1", "true", "oui")
     try:
-        res = _ai_fallback_brain(conv, page, model=model, free=_free)
+        res = _ai_fallback_brain(conv, page, model=model, free=_free, full=_full)
         return JsonResponse({"status": "ok", "ai": res or {}})
     except Exception as e:
         return JsonResponse({"status": "error", "message": str(e)[:200]}, status=500)
