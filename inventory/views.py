@@ -3963,7 +3963,7 @@ _PHONE_ASK_WORDS = ("numero", "numéro", "noumrou", "nomro", "num tel", "telepho
 
 
 def _delayed_brain_autoreply(conv_id, page_id, sender_id, platform="", free=False,
-                             delay=None):
+                             delay=None, full_first=False):
     """Compute the LUNA brain reply AFTER the delay and auto-send it — used for
     AVAILABILITY / size questions, which the owner wants luna to answer naturally
     (it knows our sizes S..XXL / 40..44), not a canned line. Runs in the
@@ -3998,7 +3998,9 @@ def _delayed_brain_autoreply(conv_id, page_id, sender_id, platform="", free=Fals
                 return
             _pg = _SP.objects.filter(pk=sp_id).first()
             try:
-                _br = _ai_fallback_brain(_c, page=_pg, free=free)
+                # full_first: the no-reply safety net — read the WHOLE chat
+                # straight away (owner 2026-12-14)
+                _br = _ai_fallback_brain(_c, page=_pg, free=free, full=full_first)
             except Exception as _be:
                 _br = {"error": str(_be)[:150]}
             # luna came back with NOTHING (timeout / OpenAI hiccup / empty) and
@@ -4019,7 +4021,7 @@ def _delayed_brain_autoreply(conv_id, page_id, sender_id, platform="", free=Fals
             # WHOLE conversation (not only the last 16 messages) and decides
             # AGAIN — she may answer herself after all; if not, the team note
             # comes from that full reading.
-            if (_br or {}).get("needs_human"):
+            if (_br or {}).get("needs_human") and not full_first:
                 try:
                     _brf = _ai_fallback_brain(_c, page=_pg, free=free,
                                               full=True)
@@ -4689,6 +4691,30 @@ def _reply_watchdog(max_convs=15, boot=False):
             _own_note = "chien de garde" in _bout  # stored as « dd/mm hh:mm:ss — 🐕 … »
             if (_bts and _bts >= mts and "l'équipe parle avec ce client" not in _bout
                     and not (boot and _own_note)):
+                # NO-REPLY FALLBACK (owner 2026-12-14): a part of the system
+                # held it for the team and nobody answered -> luna reads the
+                # WHOLE conversation once and answers if she can (same safety
+                # rules: no price for an unidentified photo, no re-ask…).
+                # Never for a job offer / spam, never twice for one message.
+                try:
+                    _skip_full = any(k in _bout for k in (
+                        "offre d'emploi", "spam", "relu toute la conversation",
+                        "relit toute la conversation", "📖"))
+                    if (not _skip_full and (now - mts) <= 3600
+                            and _cc.add("wd_full:%s:%s" % (c.pk, m.get("mid") or li),
+                                        1, 6 * 3600)):
+                        _plat0 = ("instagram" if c.platform == "instagram"
+                                  else "messenger")
+                        _brain_outcome(c.pk, "🐕 chien de garde : pas de réponse "
+                                       "depuis %d min — luna relit toute la "
+                                       "conversation" % int((now - mts) // 60))
+                        _delayed_brain_autoreply(c.pk, c.page_id, c.sender_id,
+                                                 _plat0, free=True, delay=0,
+                                                 full_first=True)
+                        n += 1
+                        continue
+                except Exception:
+                    pass
                 try:
                     from .models import TeamTask as _TT
                     if not _TT.objects.filter(conversation_id=c.pk,
