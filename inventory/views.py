@@ -4360,6 +4360,10 @@ import time as _time_boot
 # When THIS server process started: replies that were waiting (20–60 s delay)
 # in the previous process died with the redeploy.
 _PROCESS_START = _time_boot.time()
+# ONE id for all server processes of the same deploy (Railway sets it); the
+# 3 workers boot a few seconds apart, so their start times differ.
+_DEPLOY_ID = (os.environ.get("RAILWAY_DEPLOYMENT_ID", "").strip()
+              or str(int(_PROCESS_START // 300)))
 
 
 def _reply_watchdog(max_convs=15, boot=False):
@@ -4379,7 +4383,7 @@ def _reply_watchdog(max_convs=15, boot=False):
         # One « just restarted » pass for ALL processes of this deploy: the
         # messages that arrived BEFORE the restart lost their reply thread
         # (14/12 15:56 deploy: 6 chats waited 4+ min for the normal pass).
-        if not _cc.add("reply_watchdog_boot:%d" % int(_PROCESS_START // 300), 1, 600):
+        if not _cc.add("reply_watchdog_boot:%s" % _DEPLOY_ID, 1, 6 * 3600):
             return 0
         max_convs = max(max_convs, 40)
     elif not _cc.add("reply_watchdog_tick", 1, 50):
@@ -4430,7 +4434,11 @@ def _reply_watchdog(max_convs=15, boot=False):
             # (a « team is talking » pause is NOT luna handling it — it falls
             # through to the grace check below)
             _bout = str(_cc.get("brain_out:%s" % c.pk) or "")
-            if _bts and _bts >= mts and "l'équipe parle avec ce client" not in _bout:
+            # (the watchdog's OWN « relancée » note is not luna handling it —
+            # after a restart that relaunch may have died too)
+            _own_note = "chien de garde" in _bout  # stored as « dd/mm hh:mm:ss — 🐕 … »
+            if (_bts and _bts >= mts and "l'équipe parle avec ce client" not in _bout
+                    and not (boot and _own_note)):
                 try:
                     from .models import TeamTask as _TT
                     if not _TT.objects.filter(conversation_id=c.pk,
@@ -4461,6 +4469,11 @@ def _reply_watchdog(max_convs=15, boot=False):
                     pass
                 continue
             _key = "watchdog:%s:%s" % (c.pk, (m.get("mid") or li))
+            if boot:
+                # one relaunch PER RESTART: two deploys in a row killed the
+                # first relaunch too and the message was never retried
+                # (kazdawibassem 2026-12-14, deploys at ~17:37 and ~17:40)
+                _key += ":boot%s" % _DEPLOY_ID
             if not _cc.add(_key, 1, 6 * 3600):
                 continue  # already relaunched once for this message
             _plat = "instagram" if c.platform == "instagram" else "messenger"
