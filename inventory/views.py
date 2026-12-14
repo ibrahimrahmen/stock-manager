@@ -1575,7 +1575,8 @@ def _price_agent_trace_raw(conv, page, allow_vision=True, allow_photo_tiers=True
                     if _vscore is not None:
                         s3["why"] = "correspondance %s%%" % _vscore
                     if (_res.get("confident") and _vscore is not None
-                            and _vscore >= VISION_ESCALATE_SCORE):
+                            and _vscore >= VISION_ESCALATE_SCORE
+                            and not str(_vmodel or "").lower().startswith("claude")):
                         try:
                             from .models import ProductTest as _PTv
                             _ptv = _PTv.objects.filter(
@@ -3492,6 +3493,13 @@ def _delayed_price_autoreply(conv_id, page_id, sender_id, platform=""):
                 _vscore = _tr.get("vision_score")
                 _vision_ok = (_by == "vision" and _vscore is not None
                               and _vscore >= VISION_ESCALATE_SCORE)
+                # A photo judged by the BACKUP (Claude Haiku, when OpenAI is out
+                # of credit) is never auto-sent: it is weak on photos (Ala
+                # Malleg 2026-12-14: « 92% Ensemble Prime Impermeable » for an
+                # ensemble polaire). The team confirms it on the wall.
+                if _vision_ok and str(_tr.get("vision_model") or "").lower(
+                        ).startswith("claude"):
+                    _vision_ok = False
                 # LOOK-ALIKE HOLD: the photo matched several different-priced
                 # products AND the top match is below the auto-send bar (Vision
                 # score < VISION_ESCALATE_SCORE = 90) — genuinely ambiguous, so
@@ -4112,9 +4120,25 @@ def _delayed_brain_autoreply(conv_id, page_id, sender_id, platform="", free=Fals
                     "numéro", "numero", "couleur")) or any(
                     k in _ans for k in ("العنوان", "القياس", "رقم"))
                 if _ask_verb and _ask_field:
-                    _brain_outcome(conv_id, "bloqué : la réponse redemandait "
-                                   "taille/adresse/numéro")
-                    return
+                    # Only a RE-ask is wrong. Before he gave his number, asking
+                    # for the details he has NOT given yet is the right next
+                    # step (Ala Malleg 2026-12-14: « Ee tail L » -> « Behi 🤍
+                    # L noir : 89 DT… ab3athelna el adresse w noumrou » was
+                    # dropped and he got nothing).
+                    _has_ph = any(_extract_tn_phone(m.get("text") or "")
+                                  for m in (_c.messages or [])
+                                  if m.get("from") == "user")
+                    _asks_size = (any(k in _la for k in ("taille", "tali", "9yes"))
+                                  or "القياس" in _ans)
+                    try:
+                        _size_known = _order_has_size(
+                            _c, getattr(_c, "pending_order", None))
+                    except Exception:
+                        _size_known = False
+                    if _has_ph or (_asks_size and _size_known):
+                        _brain_outcome(conv_id, "bloqué : la réponse redemandait "
+                                       "taille/adresse/numéro")
+                        return
             except Exception:
                 pass
             # Re-check right before sending: someone may have answered while
