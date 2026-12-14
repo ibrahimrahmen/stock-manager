@@ -4875,6 +4875,34 @@ def _conv_test_product(conv, order=None):
     tests = [pt for pt in tests if not _test_name_in_stock(pt.name)]
     if not tests:
         return None
+    # The customer came from the AD of a REAL product that is IN STOCK -> that
+    # product wins: never « modèle jdid 9a3dine n7adhrou fih » (Roua Elleuch
+    # 2026-12-14, Coucou: ad « Robe Bella » in stock, her photo matched the old
+    # test « robe évasé » = the same dress under its test name, still in
+    # Testing -> told 4× it was a new model being made).
+    try:
+        if (str(getattr(conv, "source_ad_id", "") or "").strip()
+                or (getattr(conv, "source_campaign_name", "") or "").strip()):
+            _ad_real = None
+            for _fn in (_linked_offer_for_conv, _ad_offer_for_conv):
+                try:
+                    _ad_real = _fn(conv)
+                except Exception:
+                    _ad_real = None
+                if _ad_real is not None:
+                    break
+            if _ad_real is None:
+                _camp0 = (getattr(conv, "source_campaign_name", "") or "").strip()
+                _pn0 = _campaign_offer_name(_camp0) if _camp0 else ""
+                if _pn0:
+                    _best0, _s0, _conf0 = _fuzzy_offer_match(
+                        _pn0, list(Offer.objects.filter(is_active=True)))
+                    if _best0 is not None and _conf0:
+                        _ad_real = _best0
+            if _ad_real is not None and _offer_stock_facts(_ad_real):
+                return None
+    except Exception:
+        pass
     # 2) photo identified as a test product
     _idf = (getattr(conv, "identified_offer", "") or "").strip().lower()
     if _idf:
