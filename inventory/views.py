@@ -1488,12 +1488,32 @@ def _price_agent_trace_raw(conv, page, allow_vision=True, allow_photo_tiers=True
         photo-first for a RAW photo, and as a FALLBACK for a shared image post
         whose caption gave no price (a shared POST is often a still photo)."""
         nonlocal offer, by
+        if trace.get("_fp_test_id"):
+            return  # already recognised as a test product
         # TIER 2 — PHOTO FINGERPRINT (free, local dHash)
         s2 = {"tier": 2, "name": "Empreinte photo", "cost": "0", "tried": True}
         try:
             _fp = _fingerprint_match(local_imgs, img_urls)
         except Exception:
             _fp = {}
+        if _fp and _fp.get("confident") and _fp.get("test_id"):
+            # a TEST product's photo (assigned on « Photos non reconnues » or
+            # its colour photos) -> that test, never a look-alike (owner
+            # 2026-12-14). Vision is skipped.
+            try:
+                from .models import ProductTest as _PTf
+                _ptf = _PTf.objects.filter(
+                    pk=_fp["test_id"],
+                    status__in=(_PTf.TESTING, _PTf.PRODUCTION)).first()
+            except Exception:
+                _ptf = None
+            if _ptf is not None:
+                s2["found"] = True
+                s2["offer"] = "🧪 %s (test)" % _ptf.name
+                trace["steps"].append(s2)
+                trace["test_product"] = _ptf.name
+                trace["_fp_test_id"] = _ptf.id
+                return
         if _fp and _fp.get("confident") and _fp.get("name"):
             _fo = (Offer.objects.filter(name__iexact=_fp["name"],
                                         is_active=True).first()
@@ -1762,6 +1782,24 @@ def _price_agent_trace_raw(conv, page, allow_vision=True, allow_photo_tiers=True
         trace["steps"].append(s_txt)
 
     # RESOLVE
+    # The photo is a TEST product's (fingerprint) -> the test sheet's price.
+    if not offer and trace.get("_fp_test_id"):
+        try:
+            from .models import ProductTest as _PTr
+            _ptr = _PTr.objects.filter(pk=trace["_fp_test_id"]).first()
+        except Exception:
+            _ptr = None
+        if _ptr is not None:
+            _tl = _test_selling_line(_ptr)
+            trace["identified_product"] = _ptr.name
+            if _tl:
+                trace["reply"] = _tl
+                trace["resolved_by"] = "test"
+            else:
+                trace["reply"] = ("🧪 Produit en test « %s » — pas de prix sur sa "
+                                  "fiche : à répondre par l'équipe." % _ptr.name)
+                trace["resolved_by"] = "need_human"
+            return trace
     if offer:
         _price = None
         try:
@@ -7104,6 +7142,64 @@ def _add_offer_hashes(offer, paths):
     return added
 
 
+def _test_photo_paths(pt):
+    """Recognition photos of a TEST product: its colour photos + the customer
+    photos the team assigned to it on « Photos non reconnues »."""
+    paths = []
+    try:
+        for v in pt.variants.all():
+            if v.image:
+                try:
+                    paths.append(v.image.path)
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    try:
+        for r in pt.unrecognized_photos.all():
+            if r.image:
+                try:
+                    paths.append(r.image.path)
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    return list(dict.fromkeys(paths))
+
+
+def _add_test_hashes(pt, paths):
+    """Add a TEST product's photo fingerprints to the shared store, under the key
+    « test:<pk> » (so a customer sending the same picture is recognised as that
+    test — owner 2026-12-14). A hash already used by another entry is skipped."""
+    import json as _json
+    try:
+        store = _json.loads(_cfg("offer_photo_hashes", "") or "{}")
+    except Exception:
+        store = {}
+    key = "test:%d" % pt.id
+    used = {h for k, rec in store.items() if k != key for h in (rec.get("hashes") or [])}
+    rec = store.get(key) or {"name": pt.name, "hashes": [], "hashes16": [],
+                             "test": pt.id}
+    rec["name"], rec["test"] = pt.name, pt.id
+    _h16 = list(rec.get("hashes16") or [])
+    _h16 += [""] * (len(rec["hashes"]) - len(_h16))
+    rec["hashes16"] = _h16[:len(rec["hashes"])]
+    added = 0
+    for p in paths:
+        h = _image_dhash(p)
+        if h and h not in used and h not in rec["hashes"]:
+            rec["hashes"].append(h)
+            rec["hashes16"].append(_image_dhash(p, size=16))
+            added += 1
+    if added:
+        store[key] = rec
+        try:
+            _set_cfg("offer_photo_hashes", _json.dumps(store))
+        except Exception:
+            pass
+    return added
+
+
 def _generate_offer_views(offer, replace_main=False):
     """terra looks at ALL the offer's photos in ONE call: tags each photo's
     version (worn / back / flat lay / detail) and writes one distinctive
@@ -8672,8 +8768,10 @@ def _purge_old_unrecognized(days=60):
     from django.utils import timezone as _tz
     from datetime import timedelta as _td
     from .models import UnrecognizedPhoto
+    # photos assigned to a TEST product are its recognition photos: kept
     for r in UnrecognizedPhoto.objects.filter(
-            created_at__lt=_tz.now() - _td(days=days))[:500]:
+            created_at__lt=_tz.now() - _td(days=days),
+            product_test__isnull=True)[:500]:
         try:
             r.image.delete(save=False)
         except Exception:
@@ -18347,7 +18445,10 @@ def _unrec_payload(r, sp_names):
         "name": r.sender_name or "client", "platform": r.platform,
         "page": sp_names.get(r.sales_page_id, ""),
         "view": r.customer_view, "seen": r.seen, "attempts": r.attempts or [],
-        "status": r.status, "offer": r.offer.name if r.offer_id else "",
+        "status": r.status,
+        "offer": (r.offer.name if r.offer_id
+                  else ("🧪 %s (test)" % r.product_test.name)
+                  if getattr(r, "product_test_id", None) else ""),
         "offer_id": r.offer_id, "by": r.resolved_by,
         "at": _tz.localtime(r.created_at).strftime("%d/%m %H:%M"),
     }
@@ -18387,9 +18488,22 @@ def api_unrecognized(request):
         "per_day": per_day,
         "top": [{"offer": t["offer__name"] or "?", "n": t["n"]} for t in top],
         "offers": [{"id": o.id, "name": o.name} for o in
-                   Offer.objects.filter(is_active=True).order_by("name")],
+                   Offer.objects.filter(is_active=True).order_by("name")]
+                  # TEST products too (owner 2026-12-14) — id « t<pk> »
+                  + [{"id": "t%d" % t.id, "name": "🧪 %s (test)" % t.name}
+                     for t in _active_tests_for_photos()],
         "views": [{"key": k, "label": l} for k, l in OFFER_VIEWS],
     })
+
+
+def _active_tests_for_photos():
+    from .models import ProductTest
+    try:
+        return list(ProductTest.objects.filter(
+            status__in=(ProductTest.TESTING, ProductTest.PRODUCTION))
+            .order_by("name"))
+    except Exception:
+        return []
 
 
 @csrf_exempt
@@ -18420,7 +18534,25 @@ def api_unrecognized_action(request, pk):
             pass
         r.delete()
         return JsonResponse({"status": "ok", "deleted": True})
-    if act == "assign":
+    if act == "assign" and str(d.get("offer_id") or "").startswith("t"):
+        # a TEST product: the photo stays here (kept, not purged) and its
+        # fingerprint is added under the test -> the same picture is
+        # recognised next time and luna answers with the test sheet's price.
+        from .models import ProductTest
+        try:
+            pt = ProductTest.objects.filter(pk=int(str(d["offer_id"])[1:])).first()
+        except Exception:
+            pt = None
+        if pt is None:
+            return JsonResponse({"status": "error", "message": "Produit en test introuvable."},
+                                status=400)
+        try:
+            _add_test_hashes(pt, [r.image.path])
+        except Exception:
+            pass
+        r.product_test, r.offer, r.status = pt, None, UnrecognizedPhoto.ASSIGNED
+        r.view = str(d.get("view") or r.customer_view or "")[:10]
+    elif act == "assign":
         o = Offer.objects.filter(pk=d.get("offer_id")).first()
         if o is None:
             return JsonResponse({"status": "error", "message": "Choisissez le produit."},
@@ -18445,6 +18577,7 @@ def api_unrecognized_action(request, pk):
         r.status = act
     elif act == "reopen":
         r.status, r.offer = UnrecognizedPhoto.PENDING, None
+        r.product_test = None
     else:
         return JsonResponse({"status": "error", "message": "Action inconnue."},
                             status=400)
@@ -31053,6 +31186,22 @@ def _rebuild_offer_hashes(sales_page_id=None):
             if st["done"] % 5 == 0:
                 _set_cfg("offer_photo_hashes", _json.dumps(store))
                 _stat(st)
+        # TEST products' photos too (owner 2026-12-14), under « test:<pk> »
+        try:
+            from .models import ProductTest as _PTh
+            for _pt in _PTh.objects.filter(
+                    status__in=(_PTh.TESTING, _PTh.PRODUCTION)):
+                hs, hs16 = [], []
+                for p in _test_photo_paths(_pt):
+                    h = _image_dhash(p)
+                    if h and h not in hs:
+                        hs.append(h)
+                        hs16.append(_image_dhash(p, size=16))
+                if hs:
+                    store["test:%d" % _pt.id] = {"name": _pt.name, "hashes": hs,
+                                                 "hashes16": hs16, "test": _pt.id}
+        except Exception:
+            pass
         # Drop AMBIGUOUS hashes — an image shared by 2+ offers (a generic/
         # cross-attached photo, e.g. the same White/Black variant on Blueline,
         # ICY MAZE and WaveLine) can't identify anything, so it must never
@@ -31123,6 +31272,11 @@ def _fingerprint_match(local_images, url_images, threshold=5):
         return {}
     out = {"name": best_name, "distance": best_d,
            "confident": best_d <= threshold}
+    if str(best_oid or "").startswith("test:"):
+        try:
+            out["test_id"] = int(str(best_oid)[5:])
+        except Exception:
+            pass
     if out["confident"] and ch16:
         # SECOND, SHARPER CHECK (Hasan Felhi 2026-12-14): the 9×8 thumbnail of
         # a tall phone screenshot of a dark tracksuit (another shop's « Diggie »

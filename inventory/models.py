@@ -1342,6 +1342,11 @@ class UnrecognizedPhoto(models.Model):
                               default=PENDING, db_index=True)
     offer = models.ForeignKey(Offer, on_delete=models.SET_NULL, null=True,
                               blank=True, related_name="unrecognized_photos")
+    # …or a TEST product (owner 2026-12-14): the photo then teaches luna to
+    # recognise that test (fingerprint) and is kept (not purged after 60 days).
+    product_test = models.ForeignKey("ProductTest", on_delete=models.SET_NULL,
+                                     null=True, blank=True,
+                                     related_name="unrecognized_photos")
     view = models.CharField(max_length=10, blank=True, default="")
     resolved_by = models.CharField(max_length=120, blank=True, default="")
     resolved_at = models.DateTimeField(null=True, blank=True)
