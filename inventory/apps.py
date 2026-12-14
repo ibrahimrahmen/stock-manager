@@ -33,7 +33,17 @@ class InventoryConfig(AppConfig):
             return
 
         def _loop():
-            time.sleep(90)  # let the app boot and normal replies go first
+            # « Just restarted » pass: messages that arrived BEFORE this deploy
+            # lost their reply thread — relaunch them now instead of after the
+            # normal 4-minute wait (owner 2026-12-14: « tooo much no reply »
+            # right after a deploy).
+            time.sleep(45)
+            try:
+                from .views import _reply_watchdog
+                _reply_watchdog(boot=True)
+            except Exception:
+                pass
+            time.sleep(45)  # then the normal once-a-minute pass
             while True:
                 try:
                     from .views import _reply_watchdog

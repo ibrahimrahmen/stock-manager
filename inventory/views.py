@@ -4282,7 +4282,15 @@ _PHOTO_REQ_WORDS = (
     "warihli", "tewarihouli", "tewarihali", "warrihouli", "ورّيهولي", "وريهولي",
     "ورّيهالي", "وريهالي", "توريهولي", "توريهالي",
     "ابعثلي صورة", "ابعثلي تصويرة", "ابعثلي فيديو", "نحب نشوف", "حبيت نشوف",
-    "نشوفها", "نشوفو", "صورة حقيقية", "تصويرة حقيقية")
+    "نشوفها", "نشوفو", "صورة حقيقية", "تصويرة حقيقية",
+    # « tab3athli image mt3 ll moudel » (_ayoub_jouini_ 2026-12-14) and
+    # « أبعثلي تصاور » (Chaima Chaima) — « (t)ab3athli + picture »
+    "tab3athli image", "tab3athli taswira", "tab3athli photo", "tab3athli tsawer",
+    "tab3thli image", "tab3thli taswira", "tab3thli photo", "ab3athli image",
+    "ab3thli image", "ab3thli taswira", "ab3thli photo", "ab3athli des photos",
+    "envoyez-moi des photos", "envoie-moi des photos", "photo du modèle",
+    "image du modèle", "أبعثلي تصاور", "ابعثلي تصاور", "أبعثلي تصويرة",
+    "أبعثلي صورة", "ابعثلي صور", "أبعثلي صور", "تبعثلي تصويرة", "تبعثلي تصاور")
 
 
 def _asks_for_photo(text):
@@ -4348,7 +4356,13 @@ def _log_decision(conv_id, text, intent, has_phone=False):
     _cc.set(_k, log[-15:], 7 * 86400)
 
 
-def _reply_watchdog(max_convs=15):
+import time as _time_boot
+# When THIS server process started: replies that were waiting (20–60 s delay)
+# in the previous process died with the redeploy.
+_PROCESS_START = _time_boot.time()
+
+
+def _reply_watchdog(max_convs=15, boot=False):
     """SAFETY NET (owner 2026-12-08, Bou Zayen: « N7el mahou lcolier 9bal ? » got
     NO reply and luna left no trace — her waiting background thread was most
     likely killed by a redeploy/restart). Runs about once a minute: a Barats
@@ -4361,7 +4375,14 @@ def _reply_watchdog(max_convs=15):
     from django.utils import timezone as _tz
     from datetime import timedelta as _td
     from .models import MessengerConversation as _MC
-    if not _cc.add("reply_watchdog_tick", 1, 50):
+    if boot:
+        # One « just restarted » pass for ALL processes of this deploy: the
+        # messages that arrived BEFORE the restart lost their reply thread
+        # (14/12 15:56 deploy: 6 chats waited 4+ min for the normal pass).
+        if not _cc.add("reply_watchdog_boot:%d" % int(_PROCESS_START // 300), 1, 600):
+            return 0
+        max_convs = max(max_convs, 40)
+    elif not _cc.add("reply_watchdog_tick", 1, 50):
         return 0
     pids = _barats_page_ids()
     if not pids:
@@ -4384,7 +4405,14 @@ def _reply_watchdog(max_convs=15):
                 continue
             m = msgs[li]
             mts = _parse_msg_ts(m.get("ts"))
-            if mts is None or not (240 <= now - mts <= 3600):
+            if mts is None:
+                continue
+            if boot:
+                # only messages from BEFORE this restart (their worker died);
+                # newer ones have a live worker of their own
+                if not (mts < _PROCESS_START - 3 and 20 <= now - mts <= 3600):
+                    continue
+            elif not (240 <= now - mts <= 3600):
                 continue
             _prior = set(" ".join((x.get("text") or "").split())
                          for x in msgs[:li + 1]
