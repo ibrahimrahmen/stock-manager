@@ -3707,6 +3707,20 @@ def _delayed_price_autoreply(conv_id, page_id, sender_id, platform=""):
                     # Leave it for a human instead (it's on the wall as waiting).
                     if 0 <= _lu < len(msgs) and msgs[_lu].get("sticker"):
                         return
+                    # NEVER the same photo ask twice (Ghaith Saidi 2026-12-14:
+                    # « Prix ? » -> photo ask; « Hedhya b 9deh fi noir » -> the
+                    # SAME line again). He thinks we see what he's looking at:
+                    # say plainly nothing came through, once; after that the
+                    # team takes it.
+                    if _already_sent_reply(_c.messages or [], _ans):
+                        _ans = _photo_reask_line(_customer_lang(_c))
+                        if _already_sent_reply(_c.messages or [], _ans):
+                            _brain_outcome(conv_id, "photo déjà demandée 2× — "
+                                           "laissé à l'équipe")
+                            _open_team_task(conv_id, "repeat",
+                                            summary="Le client parle d'un article "
+                                                    "sans photo (déjà demandée 2×).")
+                            return
                     if not _price_claim(conv_id, msgs, _lu):
                         return
                     if _messenger_send_text(page_id, sender_id, _ans, platform):
@@ -3720,6 +3734,20 @@ def _delayed_price_autoreply(conv_id, page_id, sender_id, platform=""):
             pass
 
     threading.Thread(target=_worker, daemon=True).start()
+
+
+def _photo_reask_line(lang):
+    """Second photo ask, different words: the customer wrote « hedhya / this
+    one » as if we could see what he's looking at — nothing reached us."""
+    if lang == "fr":
+        return ("Nous n'avons reçu aucune photo 🤍 envoyez-nous une capture "
+                "d'écran de l'article (de la pub ou de la page) et on vous donne "
+                "le prix tout de suite.")
+    if lang == "ar":
+        return ("ما وصلتنا حتى تصويرة 🤍 ابعثلنا capture متاع السلعة (من الپوب "
+                "ولا من الصفحة) ونعطيوك السوم طول.")
+    return ("Ma waslatna 7atta taswira 🤍 ab3athelna capture mta3 el article "
+            "(mel pub wala mel page) w na3tiwek el prix tawa.")
 
 
 def _greeting_line(lang, brand="Barats"):
@@ -27250,6 +27278,7 @@ def _clean_conversation_messages(messages):
     page_text = {}    # normalized text -> [indices in kept] (page messages only)
     kept_t = {}       # index -> its time (own ts, else the last time before it)
     anchor = None     # last parsed timestamp seen, in stored order
+    user_t = []       # times of the customer's messages kept so far
     for m in (messages or []):
         frm = m.get("from") or "user"
         mid = (m.get("mid") or "").strip()
@@ -27270,6 +27299,13 @@ def _clean_conversation_messages(messages):
             _me = p_ts if p_ts is not None else anchor
             for _k in reversed(page_text[norm]):
                 _kt = kept_t.get(_k)
+                # A CUSTOMER message between the two = two different sends,
+                # even 3 min apart (Ghaith Saidi 2026-12-14: the photo ask sent
+                # again after « Hedhya b 9deh fi noir » was merged into the
+                # first one -> the wall showed him as never answered).
+                if (_me is not None and _kt is not None
+                        and any(_kt < _ut <= _me for _ut in user_t)):
+                    continue
                 if _me is None or _kt is None or abs(_me - _kt) <= 600:
                     j = _k
                     break
@@ -27294,6 +27330,8 @@ def _clean_conversation_messages(messages):
             seen_mids[mid] = k
         if frm == "page" and norm:
             page_text.setdefault(norm, []).append(k)
+        if frm == "user" and p_ts is not None:
+            user_t.append(p_ts)
     # An echo that did not merge (sent again later) but whose text IS one of
     # luna's own lines in this chat is luna's — not « équipe » on the wall
     # (Ahmed Hichri 2026-12-11: luna's « c'est noté… » shown as the team).
