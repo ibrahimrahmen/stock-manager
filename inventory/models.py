@@ -2049,6 +2049,18 @@ class ProductTest(models.Model):
     description = models.TextField(blank=True, default="",
         help_text="Description visuelle (auto-générée des photos) pour la "
                   "reconnaissance IA par photo.")
+    # What luna needs to SELL a test product like a normal one (owner
+    # 2026-12-14): price, price options, what's included, and the ads that
+    # promote it (so a customer from those ads is recognised for sure).
+    price = models.DecimalField(max_digits=10, decimal_places=3, null=True,
+        blank=True, help_text="Prix de vente (DT), ex: 79.")
+    price_options = models.CharField(max_length=300, blank=True, default="",
+        help_text="Autres prix / options, ex: « 129 DT avec sneakers ».")
+    included = models.CharField(max_length=300, blank=True, default="",
+        help_text="Ce qui est inclus, ex: « veste + pantalon ».")
+    ad_refs = models.TextField(blank=True, default="",
+        help_text="Pubs liées, une par ligne : nom de la campagne, ID de la pub "
+                  "ou lien de la publication.")
     created_by = models.ForeignKey(
         "auth.User", on_delete=models.SET_NULL, null=True, blank=True,
         related_name="product_tests")

@@ -71,6 +71,25 @@ input[type=file]{display:none;}
       </select>
     </div>
 
+    <div class="vhead">🤖 POUR LUNA (vente du produit en test)</div>
+    <div class="field">
+      <label>Prix de vente (DT)</label>
+      <input type="text" name="price" inputmode="decimal" value="{% if pt.price is not None %}{{ pt.price|floatformat:'-3' }}{% endif %}" placeholder="ex: 79">
+    </div>
+    <div class="field">
+      <label>Autres prix / options</label>
+      <input type="text" name="price_options" value="{{ pt.price_options }}" placeholder="ex: 129 DT avec sneakers">
+    </div>
+    <div class="field">
+      <label>Ce qui est inclus</label>
+      <input type="text" name="included" value="{{ pt.included }}" placeholder="ex: veste + pantalon">
+    </div>
+    <div class="field">
+      <label>Pubs liées (une par ligne : nom de la campagne, ID de la pub ou lien)</label>
+      <textarea name="ad_refs" rows="3" placeholder="Arrow | test ensemble polaire" style="width:100%;background:var(--surface2);border:0.5px solid var(--border);color:var(--text);border-radius:10px;padding:11px 13px;font-family:inherit;font-size:14px;">{{ pt.ad_refs }}</textarea>
+      <div style="font-size:12px;color:var(--muted);margin-top:6px;line-height:1.5;">luna reconnaît ce produit pour tout client venu de ces pubs, donne le prix, prend la commande, et dit « nouveau produit, ≈ 2 semaines » si on demande la livraison. Une pub dont le nom contient « test » + le nom du produit est aussi reconnue automatiquement.</div>
+    </div>
+
     <div class="vhead">COULEURS / TAILLES</div>
     <div id="variants">
       {% for v in pt.variants.all %}

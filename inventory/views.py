@@ -1453,6 +1453,35 @@ def _price_agent_trace_raw(conv, page, allow_vision=True, allow_photo_tiers=True
             pass
     _customer_raw_photo = has_photo and not _shared_frame
 
+    # TEST PRODUCT (owner 2026-12-14): he came from a test product's ad / post
+    # -> its price from the test sheet, sold like a normal product (the order
+    # is taken normally; « new product, ≈ 2 weeks » only if he asks when it
+    # arrives). Not when he sent his OWN new photo (often another shop's).
+    if not _customer_raw_photo:
+        try:
+            _tpt = _test_from_ad(conv)
+        except Exception:
+            _tpt = None
+        if _tpt is not None:
+            _tline = _test_selling_line(_tpt)
+            trace["steps"].append({
+                "tier": "0b", "name": "Produit en test (pub liée)", "tried": True,
+                "found": bool(_tline), "cost": "0",
+                "why": ("« %s » — prix de la fiche test" % _tpt.name) if _tline
+                       else ("« %s » — pas de prix sur la fiche test" % _tpt.name)})
+            trace["test_product"] = _tpt.name
+            if _tline:
+                trace["reply"] = _tline
+                trace["resolved_by"] = "test"
+                return trace
+            # no price on the sheet: NEVER fall through to another product's
+            # price (the Ferrari / NK mix-ups) — the team answers
+            trace["reply"] = ("🧪 Produit en test « %s » — pas de prix sur sa fiche "
+                              "(Testing / Production → Modifier) : à répondre par "
+                              "l'équipe." % _tpt.name)
+            trace["resolved_by"] = "need_human"
+            return trace
+
     def _run_photo_tiers():
         """Fingerprint (free dHash) then Vision (AI) on the customer image; sets
         the outer offer/by when confident and appends the trace steps. Used
@@ -3489,7 +3518,8 @@ def _delayed_price_autoreply(conv_id, page_id, sender_id, platform=""):
                             return
                     except Exception:
                         pass
-                _is_price_ans = (_by in ("ad", "ad_text", "fingerprint", "text")
+                _is_price_ans = (_by in ("ad", "ad_text", "fingerprint", "text",
+                                         "test")
                                  or _vision_ok)
                 if _by == "vision" and not _vision_ok:
                     _brain_outcome(conv_id, "prix : photo reconnue « %s » mais "
@@ -3564,6 +3594,17 @@ def _delayed_price_autoreply(conv_id, page_id, sender_id, platform=""):
                         _brain_outcome(conv_id, "prix envoyé (%s%s) : %s" % (
                             _by, (" %s%%" % _vscore) if _vscore is not None else "",
                             _ans[:120]))
+                    return
+                if (_by == "need_human" and _tr.get("test_product")
+                        and _attempt == len(_waits) - 1):
+                    # test product with no price on its sheet -> the team
+                    _brain_outcome(conv_id, "prix : produit en test « %s » sans "
+                                   "prix sur sa fiche — à l'équipe"
+                                   % _tr["test_product"][:60])
+                    _open_team_task(conv_id, "needs_human",
+                                    summary="Produit en test « %s » : pas de prix "
+                                            "sur la fiche (Testing → Modifier)."
+                                            % _tr["test_product"][:60])
                     return
                 if _by == "need_human" and _attempt == len(_waits) - 1:
                     # Not identified: is it SPAM, or a PERSONAL photo / his own
@@ -3701,7 +3742,7 @@ def _delayed_greeting_autoreply(conv_id, page_id, sender_id, platform=""):
                     _tr = _price_agent_trace(_c, _pg, allow_vision=False,
                                              allow_photo_tiers=False,
                                              force_price=True)
-                    if (_tr.get("resolved_by") in ("ad", "ad_text")
+                    if (_tr.get("resolved_by") in ("ad", "ad_text", "test")
                             and (_tr.get("reply") or "").strip()):
                         _ans = _tr["reply"].strip()
                         _is_price = True
@@ -4954,6 +4995,113 @@ def _test_name_in_stock(name):
         return False
 
 
+def _test_from_ad(conv, tests=None):
+    """The ACTIVE test product this chat's AD / shared post promotes, or None.
+    Sure signals only (owner 2026-12-14 — the bot mixed test ads with other
+    products: Hasan Felhi, Radwen, Anis on « Arrow | test ensemble polaire »,
+    Basem on « Next Generation | TEST VESTE FORRURE » got the Ferrari):
+      1) a line of the test's « Pubs liées » (ad_refs) = the campaign name, the
+         ad id, or a post / reel id or link the customer came from;
+      2) an ad NAMED « … test … <all the words of the test's name> ».
+    Never raises."""
+    import re as _re
+    try:
+        from .models import ProductTest
+        if tests is None:
+            tests = [t for t in ProductTest.objects.filter(
+                status__in=(ProductTest.TESTING, ProductTest.PRODUCTION))
+                if not _test_name_in_stock(t.name)]
+        if not tests:
+            return None
+        camp = ((getattr(conv, "source_campaign_name", "") or "")
+                or (getattr(conv, "source_campaign", "") or "")).strip().lower()
+        ad_id = str(getattr(conv, "source_ad_id", "") or "").strip()
+        blob = [str(getattr(conv, "source_ad_ref", "") or "").lower()]
+        for m in (getattr(conv, "messages", None) or [])[:12]:
+            if not isinstance(m, dict):
+                continue
+            if m.get("kind") in ("ad_referral", "shared_reel", "shared_post_caption",
+                                 "shared_attachment_raw"):
+                try:
+                    blob.append(str(m.get("raw") or "").lower())
+                except Exception:
+                    pass
+                blob.append(str(m.get("link") or "").lower())
+                blob.append(str(m.get("media_id") or "").lower())
+        blob = " ".join(blob)
+        ids_here = set(_re.findall(r"\d{8,}", blob))
+        if ad_id:
+            ids_here.add(ad_id)
+        # 1) explicit links
+        for t in tests:
+            for ref in (getattr(t, "ad_refs", "") or "").splitlines():
+                r = ref.strip().lower()
+                if not r:
+                    continue
+                r_ids = set(_re.findall(r"\d{8,}", r))
+                r_codes = set(_re.findall(r"instagram\.com/(?:reel|reels|p|tv)/([a-z0-9_\-]+)", r))
+                if (r_ids and r_ids & ids_here) or any(c in blob for c in r_codes):
+                    return t
+                if not r_ids and not r_codes and len(r) >= 5 and camp and (
+                        r == camp or r in camp):
+                    return t
+        # 2) « test » + every word of the test's name in the ad's name
+        if camp:
+            ctoks = set(_norm_match_tokens(camp))
+            if "test" in ctoks:
+                best, best_n = None, 0
+                for t in tests:
+                    ttoks = [x for x in _norm_match_tokens(t.name) if len(x) >= 3
+                             and x != "test"]
+                    if ttoks and all(
+                            x in ctoks or any(c.startswith(x[:5]) for c in ctoks
+                                              if len(x) >= 5)
+                            for x in ttoks) and len(ttoks) > best_n:
+                        best, best_n = t, len(ttoks)
+                if best is not None:
+                    return best
+    except Exception:
+        return None
+    return None
+
+
+def _test_selling_line(pt, lang="tn"):
+    """« <name> 79 Dt + 7 dt livraison (· options) » for a test product with a
+    price on its sheet; '' when no price."""
+    try:
+        if getattr(pt, "price", None) is None:
+            return ""
+        line = "%s %s Dt + %s dt livraison" % (pt.name, _fmt_price_dt(pt.price),
+                                              _LIVRAISON_FEE_DT)
+        if (getattr(pt, "price_options", "") or "").strip():
+            line += " · " + pt.price_options.strip()
+        return line
+    except Exception:
+        return ""
+
+
+def _test_facts_line(pt):
+    """Real facts of a test product for luna's prompt (like _offer_facts_line)."""
+    try:
+        cols = []
+        for v in pt.variants.all():
+            cols.append("%s (%s)" % (v.color_label, v.sizes or "tailles ?"))
+        bits = ["« %s »" % pt.name]
+        if getattr(pt, "price", None) is not None:
+            bits.append("prix %s DT + livraison %s DT" % (_fmt_price_dt(pt.price),
+                                                          _LIVRAISON_FEE_DT))
+        if (pt.price_options or "").strip():
+            bits.append("autres prix : %s" % pt.price_options.strip())
+        if (pt.included or "").strip():
+            bits.append("inclus : %s" % pt.included.strip())
+        bits.append("couleurs (tailles) : %s" % ("; ".join(cols) or "à confirmer"))
+        if (pt.description or "").strip():
+            bits.append("description : %s" % " ".join(pt.description.split())[:600])
+        return " — ".join(bits)
+    except Exception:
+        return getattr(pt, "name", "")
+
+
 def _conv_test_product(conv, order=None):
     """Return the ProductTest (status TESTING or PRODUCTION) this conversation /
     order is about, or None. Checked in order:
@@ -4990,6 +5138,11 @@ def _conv_test_product(conv, order=None):
     tests = [pt for pt in tests if not _test_name_in_stock(pt.name)]
     if not tests:
         return None
+    # 1b) the AD / post he came from promotes this test (sure link) — wins
+    #     over every name / photo guess below (owner 2026-12-14).
+    _adt = _test_from_ad(conv, tests)
+    if _adt is not None:
+        return _adt
     # The customer came from the AD of a REAL product that is IN STOCK -> that
     # product wins: never « modèle jdid 9a3dine n7adhrou fih » (Roua Elleuch
     # 2026-12-14, Coucou: ad « Robe Bella » in stock, her photo matched the old
@@ -5086,17 +5239,17 @@ def _preorder_reply(lang, pt, insist=False, received=False):
     the product is in TESTING, ~1 week once it's in PRODUCTION. received=True
     opens with « we received your order » (the order-capture confirmation)."""
     from .models import ProductTest
-    in_prod = getattr(pt, "status", "") == ProductTest.PRODUCTION
+    # Owner's rule 2026-12-14: always « ≈ 2 weeks » (fixed), test or production,
+    # first time or not.
+    in_prod = False
+    insist = True
     if insist:
+        # « new product, ≈ 2 weeks » — true whether he already ordered or not
         if lang == "fr":
-            return ("Environ %s 🤍 c'est un nouveau modèle en cours de préparation, "
-                    "ta commande est bien enregistrée et on t'appelle dès qu'il est "
-                    "prêt." % ("une semaine" if in_prod else "2 semaines"))
+            return ("C'est un nouveau modèle 🤍 il arrive dans environ 2 semaines.")
         if lang == "ar":
-            return ("تقريبا %s 🤍 هذا موديل جديد قاعدين نحضّرو فيه، الكوموند متاعك "
-                    "مسجّلة ونكلّموك أول ما يكون جاهز." % ("جمعة" if in_prod else "جمعتين"))
-        return ("Ta9riban %s 🤍 hedha modèle jdid 9a3dine n7adhrou fih, commandtek "
-                "msajla w nkalmouk awel ma ykoun jehez." % ("jem3a" if in_prod else "jem3tin"))
+            return ("هذا موديل جديد 🤍 يوصل تقريبا في جمعتين.")
+        return ("Hedha modèle jdid 🤍 yousel ta9riban fi jem3tin.")
     if lang == "fr":
         out = ("%sc'est un nouveau modèle en cours de préparation 🤍 ta commande "
                "est bien enregistrée, on t'appelle dès qu'il est prêt."
@@ -8098,6 +8251,9 @@ def _ad_offer_for_conv(conv):
     campaign name). Used for cascade step 1 (came-from-ad). None if unknown."""
     try:
         from .models import Offer
+        # a TEST product's ad is about that test, never another offer
+        if _test_from_ad(conv) is not None:
+            return None
         ad = getattr(conv, "matched_ad", None)
         if ad:
             if getattr(ad, "offer_id", None):
@@ -10960,6 +11116,14 @@ def _conv_context_offer(conv):
     link, the ad / shared post (name or caption), else the campaign's product
     name. None if unknown. Never raises."""
     from .models import Offer
+    # A chat from a TEST product's ad is about THAT test: never borrow another
+    # product's data (Basem Kachbouri 2026-12-14 got the Ferrari's description
+    # for « TEST VESTE FORRURE »).
+    try:
+        if _test_from_ad(conv) is not None:
+            return None
+    except Exception:
+        pass
     try:
         _idf = (getattr(conv, "identified_offer", "") or "").strip()
         if _idf:
@@ -11425,8 +11589,8 @@ def _carousel_pick_reply(conv, offer):
             name__iexact=(offer.name or "").strip()).first()
     except Exception:
         pt = None
-    if pt is not None and not _test_name_in_stock(pt.name):
-        return _localize_canned_reply(line, lang) + " 🤍\n" + _preorder_reply(lang, pt)
+    # (a product still in test is sold like a normal one — owner 2026-12-14:
+    # price + order details; « ≈ 2 weeks » only if he asks the delay)
     tail = ""
     try:
         tail = _order_agent_line(conv) or ""
@@ -14036,6 +14200,20 @@ def product_test_edit(request, pk):
             pt.sales_page = SalesPage.objects.filter(pk=_spid).first() if _spid else None
         except (ValueError, TypeError):
             pass
+        # luna's selling data (owner 2026-12-14)
+        if "price" in request.POST:
+            _pr = (request.POST.get("price") or "").strip().replace(",", ".")
+            try:
+                from decimal import Decimal as _Dpt
+                pt.price = _Dpt(_pr) if _pr else None
+            except Exception:
+                pass
+        if "price_options" in request.POST:
+            pt.price_options = (request.POST.get("price_options") or "").strip()[:300]
+        if "included" in request.POST:
+            pt.included = (request.POST.get("included") or "").strip()[:300]
+        if "ad_refs" in request.POST:
+            pt.ad_refs = (request.POST.get("ad_refs") or "").strip()[:4000]
         pt.save()
 
         # ---- colours / sizes ----
@@ -16415,16 +16593,22 @@ def _ai_fallback_brain(conv, page=None, model=None, free=False):
     if _ptb is not None:
         from .models import ProductTest as _PTb
         _lgb = _customer_lang(conv)
+        # Owner's rule 2026-12-14: SELL a test product like a normal one — its
+        # price / options / what's included / colours from the test sheet, take
+        # the order normally; « new product, ≈ 2 weeks » ONLY when he asks when
+        # it arrives (or why nobody called).
         _pre = (
-            "PRÉCOMMANDE (TRÈS IMPORTANT) : ce client a commandé / demande « %s », "
-            "un NOUVEAU modèle encore en %s — il n'existe PAS encore en stock. Ne "
-            "promets JAMAIS un appel demain, une confirmation bientôt ni une date "
-            "de livraison. S'il demande quand ça arrive, ou pourquoi on ne l'a pas "
-            "appelé, réponds EXACTEMENT : « %s ». S'il INSISTE pour savoir à peu "
-            "près quand, réponds EXACTEMENT : « %s ».\n\n" % (
-                _ptb.name,
-                "PRODUCTION" if _ptb.status == _PTb.PRODUCTION else "TEST",
-                _preorder_reply(_lgb, _ptb),
+            "PRODUIT EN TEST (TRÈS IMPORTANT) : ce client parle de « %s », un "
+            "NOUVEAU modèle (pas encore en stock). Données RÉELLES de sa fiche : "
+            "%s.\nVends-le COMME UN PRODUIT NORMAL : donne son prix (et les autres "
+            "prix / options) s'il le demande, réponds sur les couleurs, les tailles "
+            "et ce qui est inclus avec CES données seulement (ce qui n'y est pas : "
+            "needs_human=true), et prends sa commande normalement (taille, adresse, "
+            "numéro). Ne parle d'AUCUN autre produit. Ne dis PAS de toi-même que "
+            "c'est une précommande. SEULEMENT s'il demande QUAND ça arrive / la "
+            "livraison, ou pourquoi on ne l'a pas appelé, réponds EXACTEMENT : "
+            "« %s ».\n\n" % (
+                _ptb.name, _test_facts_line(_ptb),
                 _preorder_reply(_lgb, _ptb, insist=True)))
         _deliv_line = ""
     # The product the customer is talking about, with REAL colours / sizes in
@@ -35905,17 +36089,8 @@ def api_messenger_webhook(request):
                                                 and _cc3.add("reassure_sent:%s" % cid, 1, 86400)):
                                             _lgr = _customer_lang(_c)
                                             _rea = _order_reassure_tn(lang=_lgr)
-                                            # TEST / PRODUCTION -> pre-order line
-                                            # (with the rough delay if he insists).
-                                            try:
-                                                _ptr = _conv_test_product(
-                                                    _c, order=_c.pending_order)
-                                            except Exception:
-                                                _ptr = None
-                                            if _ptr is not None:
-                                                _rea = _preorder_reply(
-                                                    _lgr, _ptr,
-                                                    insist=_preorder_insists(_c))
+                                            # (test product: same normal reassurance
+                                            # — owner 2026-12-14)
                                             if _messenger_send_text(pg, sn, _rea, plat):
                                                 _mm = _c.messages or []
                                                 _mm.append({"from": "page", "text": _rea,
@@ -35953,9 +36128,10 @@ def api_messenger_webhook(request):
                                             _c, order=_c.pending_order)
                                     except Exception:
                                         _ptc = None
-                                    if _ptc is not None:
-                                        _conf = _preorder_reply(_lgc, _ptc,
-                                                                received=True)
+                                    # Owner 2026-12-14: a test product's order is
+                                    # confirmed like a normal one (the « ≈ 2
+                                    # weeks » line only if he asks the delay);
+                                    # the team still gets the 🧪 note below.
                                     if _messenger_send_text(pg, sn, _conf, plat):
                                         _c.auto_replied = True
                                         _mm = _c.messages or []
@@ -36104,8 +36280,8 @@ def api_messenger_webhook(request):
                                     _pt2 = _conv_test_product(conv, order=_po2)
                                 except Exception:
                                     _pt2 = None
-                                if _pt2 is not None:
-                                    _conf2 = _preorder_reply(_lg2, _pt2, received=True)
+                                # (test product: normal confirmation too —
+                                # owner 2026-12-14)
                                 if _messenger_send_text(page_id, sender_id, _conf2, platform):
                                     conv.auto_replied = True
                                     _mm2 = conv.messages or []
