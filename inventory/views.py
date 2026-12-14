@@ -16298,6 +16298,29 @@ def _ai_intent_from_cache(conv):
     return None
 
 
+def _is_order_go(text):
+    """« Okkk 3adili comand », « c bon n3adi », « عديلي الكوموند » — the customer
+    tells us to GO AHEAD with the order (no question)."""
+    import re as _re
+    t = " ".join((text or "").lower().split())
+    if not t or len(t) > 70 or "?" in t or "؟" in t:
+        return False
+    # where / when / cancel / change / not = another question, never a « go »
+    if _re.search(r"(?<![a-z])(win|wini|wa9tech|wa9teh|waktech|imta|wsolt|wselt|"
+                  r"wsel|yousel|youssel|livr\w*|annul\w*|badel|nbadel|beddel|"
+                  r"ma3adech|ma3adach|mouch|manich|bla|chabeb|ltaw|mazel|lé|la)"
+                  r"(?![a-z])", t) or any(k in t for k in (
+                      "وين", "وقتاش", "إمتى", "امتى", "الغي", "ألغي", "نبدل",
+                      "مش", "ماعادش", "لا ")):
+        return False
+    if _re.search(r"(?<![a-z])(3a?d+ili|3a?d+ilna|n3a?d+i|na3di|a3mel(?:li)?\s+(?:el\s+)?"
+                  r"co(?:m+|n)+an?de?|co(?:m+|n)+an?de?|commende|kommande|confirm\w*)"
+                  r"(?![a-z])", t):
+        return True
+    return any(k in t for k in ("عديلي", "عدّيلي", "نعدي", "نعدّي", "الكوموند",
+                                "كومند", "اعملي كومند"))
+
+
 _DISCOUNT_RE = None
 
 
@@ -18254,6 +18277,21 @@ def api_conversations_live(request):
                 # « show me your products » — no catalogue carousel.
                 try:
                     if _asks_for_photo(_ctc) and not _browse_request(c):
+                        _ctc = ""
+                except Exception:
+                    pass
+                # A chat about a KNOWN product (ad / test ad) + a garment word
+                # with no browse wording (« Wlmaryoul » = the t-shirt worn in
+                # the ad) asks about THAT ad, not « show me your pulls »
+                # (Tarek Ben Jedou 2026-12-14: test veste fourrure ad got a
+                # 7-product carousel). No catalogue cards then.
+                try:
+                    _lc = (_ctc or "").lower()
+                    if _ctc and not any(k in _lc for k in
+                                        _BROWSE_ASK_WORDS + _BROWSE_OTHER_KWS) and (
+                            _test_from_ad(c) is not None
+                            or _conv_test_product(c) is not None
+                            or _conv_context_offer(c) is not None):
                         _ctc = ""
                 except Exception:
                     pass
@@ -35392,6 +35430,7 @@ def api_messenger_webhook(request):
                             and not _team_on and not _photo_req and not _spam_now
                             and ((text or "").strip() or images)):
                         _dint = _classify_intent(conv)[0]
+                        _order_go_now = False
                         try:
                             _log_decision(conv.pk, text, _dint, has_phone_now)
                         except Exception:
@@ -35423,6 +35462,20 @@ def api_messenger_webhook(request):
                             if (_price_only_on and _extract_tn_phone(text or "")
                                     and _awaiting_exchange_phone(conv)):
                                 _dint = "exchange"
+                        except Exception:
+                            pass
+                        # « Okkk 3adili comand » when his order is ALREADY
+                        # registered (complete, « Wselna talabek » sent) = he
+                        # confirms: say « commandtek msajla (…) » — never
+                        # silence (ayari_oussema_08 2026-12-14: routed to luna
+                        # libre, paused because the team had written -> left on
+                        # read). The order branch sends that reassurance.
+                        try:
+                            if (_price_only_on and conv.auto_replied
+                                    and _is_order_go(text or "")
+                                    and _order_is_complete(conv)):
+                                _dint = "order"
+                                _order_go_now = True
                         except Exception:
                             pass
                         # « 3adit comonde » = he ALREADY ordered (maybe on the
@@ -35821,7 +35874,11 @@ def api_messenger_webhook(request):
                                     if (_price_only_on and conv.auto_replied
                                             and not _extract_tn_phone(text or "")
                                             and _order_is_complete(conv)
-                                            and _ack_allowed(conv.pk, page_id, sender_id)
+                                            # his explicit « 3adili » must not be
+                                            # dropped by the 45 s anti-flood window
+                                            and _ack_allowed(conv.pk, page_id, sender_id,
+                                                             quiet_s=(10 if _order_go_now
+                                                                      else 45))
                                             and _ccr.add("reassure_sent:%s" % conv.pk,
                                                          1, 86400)):
                                         _ans = _order_reassure_line(conv, _lang)
