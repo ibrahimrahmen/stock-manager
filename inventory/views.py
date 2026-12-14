@@ -3545,6 +3545,43 @@ def _delayed_price_autoreply(conv_id, page_id, sender_id, platform=""):
                             _ans[:120]))
                     return
                 if _by == "need_human" and _attempt == len(_waits) - 1:
+                    # Not identified: is it SPAM, or a PERSONAL photo / his own
+                    # reel rather than a product? (owner 2026-12-14)
+                    _kind = ""
+                    try:
+                        _kind = _unknown_media_kind(_c)
+                    except Exception:
+                        _kind = ""
+                    if _kind == "spam":
+                        _mark_spam(_c, "photo / partage de spam")
+                        return
+                    if _kind == "perso" and not _burst_has_words(_c):
+                        # one short « how can we help ? », then off the wall
+                        _hl = _greeting_line(_customer_lang(_c), _brand_for_conv(_c))
+                        _sent_before = any(
+                            _pm.get("from") == "page"
+                            and _norm_reply(_pm.get("text") or "") == _norm_reply(_hl)
+                            for _pm in msgs[-40:])
+                        if not _sent_before and _price_claim(conv_id, msgs, _lu):
+                            if _messenger_send_text(page_id, sender_id, _hl, platform):
+                                _c.refresh_from_db(fields=["messages"])
+                                mm = _c.messages or []
+                                mm.append({"from": "page", "text": _hl, "ts": "",
+                                           "mid": "", "greeting": True})
+                                _c.messages = mm
+                                _c.wall_done_uc = _customer_msg_count(mm)
+                                _c.save(update_fields=["messages", "wall_done_uc",
+                                                       "updated_at"])
+                        else:
+                            try:
+                                _c.wall_done_uc = _customer_msg_count(msgs)
+                                _c.save(update_fields=["wall_done_uc", "updated_at"])
+                            except Exception:
+                                pass
+                        _brain_outcome(conv_id, "photo / reel personnel (pas un "
+                                       "produit) — « kifech najmou n3awnouk ? », "
+                                       "retiré du mur")
+                        return
                     _brain_outcome(conv_id, "prix : produit pas identifié avec "
                                    "certitude — au mur")
                     _open_team_task(conv_id, "photo_unknown",
@@ -4004,6 +4041,157 @@ def _waiting_for_our_call(conv, text):
         return po is not None and po.status == po.NON_CONFIRMEE
     except Exception:
         return False
+
+
+# --- SPAM / PERSONAL CONTENT (owner 2026-12-14) ------------------------------
+# Spam (MrBeast-style giveaway profiles, crypto, « you have won », money
+# schemes) -> never answered, chat hidden for good (status IGNORED) and the
+# sender remembered so his next messages are ignored too. A SELFIE / the
+# customer's OWN reel with no question -> one short « how can we help ? »,
+# then off the wall (ahmedyoussef410 shared his own reel).
+_SPAM_WORDS = (
+    # NOT « giveaway » alone (our pages run contests a real customer may ask
+    # about) nor « ربحت » alone (« I won ») — a false alarm silences a
+    # customer for good.
+    "mrbeast", "mr beast", "mr. beast", "crypto",
+    "bitcoin", "btc wallet", "usdt", "binance", "forex", "airdrop", "nft drop",
+    "you have won", "you've won", "you won", "vous avez gagné", "vous avez gagne",
+    "tu as gagné", "congratulations you", "félicitations vous avez",
+    "claim your", "claim now", "claim the prize", "investment plan",
+    "earn $", "earn money", "make money online", "double your money",
+    "cash app", "paypal gift", "gift card", "dm me to claim", "lottery",
+    "loterie", "jackpot", "مبروك ربحت", "استثمار", "عملات رقمية",
+    "بيتكوين", "اربح المال",
+)
+
+
+def _is_spam_text(text):
+    """A message that reads like spam / a scam (conservative word list)."""
+    import re as _re
+    t = " ".join((text or "").lower().split())
+    if not t:
+        return False
+    for w in _SPAM_WORDS:
+        if _re.match(r"[a-z]", w):
+            # whole words only (« you won » must not fire inside « you wonder »)
+            if _re.search(r"(?<![a-z])" + _re.escape(w) + r"(?![a-z])", t):
+                return True
+        elif w in t:
+            return True
+    return False
+
+
+def _spam_senders():
+    import json as _js
+    try:
+        return set(_js.loads(_cfg("spam_senders", "") or "[]"))
+    except Exception:
+        return set()
+
+
+def _is_spam_sender(sender_id):
+    return bool(sender_id) and str(sender_id) in _spam_senders()
+
+
+def _mark_spam(conv, reason=""):
+    """Hide a spam chat for good: status IGNORED (off the wall), its open team
+    tasks closed, the sender remembered. Never raises."""
+    import json as _js
+    from django.utils import timezone as _tzs
+    try:
+        from .models import MessengerConversation as _MCs, TeamTask as _TTs
+        if conv.status != _MCs.IGNORED:
+            conv.status = _MCs.IGNORED
+            conv.save(update_fields=["status", "updated_at"])
+        for t in _TTs.objects.filter(conversation_id=conv.pk, status=_TTs.OPEN):
+            t.status, t.done_action, t.done_at = _TTs.DONE, "spam", _tzs.now()
+            t.save(update_fields=["status", "done_action", "done_at", "updated_at"])
+    except Exception:
+        pass
+    try:
+        ids = sorted(_spam_senders() | {str(conv.sender_id)})[-3000:]
+        _set_cfg("spam_senders", _js.dumps(ids))
+    except Exception:
+        pass
+    try:
+        _brain_outcome(conv.pk, "🚫 spam — ignoré%s" % ((" : " + reason[:100]) if reason else ""))
+    except Exception:
+        pass
+
+
+def _ig_post_owner(caption):
+    """Instagram's public preview caption « 6 likes, 0 comments - <username>
+    le December 14, 2026: … » -> '<username>' (lowercase) or ''."""
+    import re as _re
+    m = _re.search(r"comments?\s*[-–]\s*([A-Za-z0-9._]{2,30})\s", caption or "")
+    return (m.group(1).lower() if m else "")
+
+
+def _burst_has_words(conv):
+    """Did the customer WRITE something (not only a photo / reel / emoji) in his
+    latest messages? Markers we add ourselves are ignored."""
+    import re as _re
+    try:
+        bt, _ = _customer_burst_text(conv)
+    except Exception:
+        bt = ""
+    for mk in ("🎬 Reel partagé", "Reel partagé", "Post partagé", "📎", "📷", "🎥",
+               "[photo]", "photo"):
+        bt = (bt or "").replace(mk, " ")
+    bt = _re.sub(r"https?://\S+", " ", bt or "")
+    return bool(_re.search(r"[A-Za-zÀ-ÿ؀-ۿ]{2,}", bt))
+
+
+def _unknown_media_kind(conv):
+    """For a photo / shared post luna could NOT identify: 'perso' (a selfie,
+    a personal photo, the customer's OWN reel), 'spam' (celebrity giveaway,
+    money, crypto), 'produit' (a garment for sale — the team checks it) or ''
+    (unknown). One small luna call on the picture; the customer's own reel is
+    recognised for free from Instagram's preview."""
+    img = ""
+    try:
+        ref = str(getattr(conv, "source_ad_ref", "") or "")
+        if ref.startswith("share:"):
+            og = _fetch_instagram_og(ref[len("share:"):], allow_fetch=True) or {}
+            owner = _ig_post_owner(og.get("caption") or "")
+            me = (getattr(conv, "sender_name", "") or "").strip().lower()
+            if owner and me and owner == me:
+                return "perso"
+            img = og.get("image") or ""
+    except Exception:
+        pass
+    if not img:
+        try:
+            _l, urls = _capture_images_for_conv(conv)
+            img = (urls or [""])[0]
+        except Exception:
+            img = ""
+    if not img:
+        return ""
+    prompt = (
+        "Classe cette image en UN SEUL mot :\n"
+        "PRODUIT = un vêtement / des chaussures présentés À LA VENTE (photo de "
+        "boutique, publicité, catalogue, capture d'une page qui vend, mannequin, "
+        "vêtement posé à plat).\n"
+        "PERSO = une photo PERSONNELLE : selfie, la personne elle-même qui pose "
+        "chez elle / dans la rue / entre amis, photo de famille, vidéo perso — "
+        "même si elle porte des vêtements.\n"
+        "SPAM = célébrité ou influenceur qui fait un concours (MrBeast…), "
+        "giveaway, argent, crypto, gains, investissement, profil promotionnel.\n"
+        "AUTRE = tout le reste (meme, paysage, document…).\n"
+        "Réponds UNIQUEMENT le mot.")
+    try:
+        ans = _claude_generate(prompt, max_tokens=1500, temperature=0.0,
+                               image_urls=[img], max_images=1,
+                               model=_vision_model(), timeout=40) or ""
+    except Exception:
+        ans = ""
+    a = ans.strip().upper()
+    for k, v in (("SPAM", "spam"), ("PERSO", "perso"), ("PRODUIT", "produit"),
+                 ("AUTRE", "autre")):
+        if a.startswith(k):
+            return v
+    return ""
 
 # « tewrini / warini / ab3athli taswira / ورّيني / نحب نشوف … » = show me.
 _PHOTO_REQ_WORDS = (
@@ -34359,12 +34547,30 @@ def api_messenger_webhook(request):
                                                         platform, ack=False)
                     except Exception:
                         pass
+                # SPAM (owner 2026-12-14: MrBeast-style profiles, crypto, « you
+                # have won »): never answered, the chat leaves the wall and
+                # Messages luna for good, and the sender stays ignored.
+                _spam_now = False
+                try:
+                    if not is_echo and not _external_agent:
+                        if _is_spam_sender(sender_id):
+                            _spam_now = True
+                            if conv.status != MessengerConversation.IGNORED:
+                                _mark_spam(conv, "expéditeur déjà marqué spam")
+                        elif _is_spam_text(text):
+                            _spam_now = True
+                            _mark_spam(conv, "message : « %s »" % (text or "")[:80])
+                    if _spam_now:
+                        _bot_on = False
+                        _log_decision(conv.pk, text, "spam", has_phone_now)
+                except Exception:
+                    pass
                 try:
                     # Fire on text OR on a PHOTO (a photo with no caption is still
                     # a price/product inquiry — e.g. Wassim sent a product photo
                     # and only got a greeting because this required text).
                     if (not _external_agent and not is_echo and not _reply_dup
-                            and not _team_on and not _photo_req
+                            and not _team_on and not _photo_req and not _spam_now
                             and ((text or "").strip() or images)):
                         _dint = _classify_intent(conv)[0]
                         try:
