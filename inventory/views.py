@@ -15129,6 +15129,43 @@ def _is_unhappy_text(text):
     return any(k in t for k in _UNHAPPY_WORDS)
 
 
+# « Wsltni l'immonde » (imed8311 2026-12-14 — autocorrect of « wsltni la
+# commande ») = « I received my order », nothing more: it got the EXCHANGE line
+# straight away. A bare « received » note gets a warm reply; the exchange
+# agent only answers a real problem / exchange request.
+_RECEIVED_WORDS = ("wsltni", "wseltni", "wsletni", "wslatni", "woslatni",
+                   "wosletni", "wsaltni", "weslatni", "wsolt", "wselt", "jatni",
+                   "jetni", "ja5tni", "w9a3tli", "وصلتني", "وصلتلي", "جاتني",
+                   "وصلت", "j'ai reçu", "j ai reçu", "jai recu", "j'ai recu",
+                   "bien reçu", "bien recu", "reçu", "recu ")
+_PROBLEM_WORDS = ("mouch", "moch", "mch ", "msh ", "mahich", "mahouch", "tbadel",
+                  "nbadel", "badel", "badl", "échange", "echange", "change",
+                  "sghir", "sghira", "kbir", "kbira", "dhay9", "ghalt", "ghalta",
+                  "na9es", "na9sa", "ma3jb", "ma 3jb", "mta3jb", "retour",
+                  "rajja3", "nraja3", "problem", "problème", "mochkla", "mouchkla",
+                  "cassé", "casse", "ma7rou9", "mkata3", "موش", "مش ", "نبدل",
+                  "تبدل", "صغير", "كبير", "غالط", "مشكلة", "ما عجب", "ماعجب",
+                  "pas ", "ne ", "mauvais", "faux", "erreur", "?", "؟")
+
+
+def _is_received_notice(text):
+    """« I received my order » with NO complaint / exchange / question in it."""
+    t = " %s " % " ".join((text or "").lower().split())
+    if not any(w in t for w in _RECEIVED_WORDS):
+        return False
+    if _is_unhappy_text(text) or any(w in t for w in _PROBLEM_WORDS):
+        return False
+    return True
+
+
+def _received_reply(lang):
+    if lang == "fr":
+        return "Super 🤍 merci, on espère qu'elle vous plaît !"
+    if lang == "ar":
+        return "بالصحة 🤍 إن شاء الله عجبتك!"
+    return "Bsa7tek 🤍 nchallah 3ajbetek!"
+
+
 def _customer_unhappy_recent(conv, hours=48, last=4):
     """True when one of the customer's last few messages (last 48 h) is a
     complaint / « goodbye, never again »."""
@@ -15163,9 +15200,36 @@ def _order_still_open(conv):
     twice — only because his old phone number is still in the chat)."""
     try:
         po = getattr(conv, "pending_order", None)
-        return po is None or po.status == po.NON_CONFIRMEE
+        if po is not None:
+            return po.status == po.NON_CONFIRMEE
     except Exception:
         return True
+    # No order on THIS chat — his order may live in another chat (imed8311
+    # 2026-12-14: Ferrari already with the courier, he wrote « winkm / ltaw »
+    # and got « send us the address, size and colour »). A RECENT order of his
+    # that is already confirmed / shipped / delivered + a message with no new
+    # order data (no phone, no size) = he is following up, not ordering.
+    try:
+        import re as _re_os
+        from datetime import timedelta as _td_os
+        from django.utils import timezone as _tz_os
+        o = _find_order_for_conv(conv)
+        if (o is not None and o.status != o.NON_CONFIRMEE
+                and getattr(o, "created_at", None)
+                and o.created_at >= _tz_os.now() - _td_os(days=14)):
+            try:
+                bt, _ = _customer_burst_text(conv)
+            except Exception:
+                bt = ""
+            low = (bt or "").lower()
+            _new_data = bool(_extract_tn_phone(bt or "")) or bool(_re_os.search(
+                r"(?<![a-z])(taille|size|s|m|l|xl|xxl|xxxl|2xl|3xl)(?![a-z])|مقاس|قياس",
+                low))
+            if not _new_data:
+                return False
+    except Exception:
+        pass
+    return True
 
 
 def _has_received_order(conv):
@@ -35119,6 +35183,19 @@ def api_messenger_webhook(request):
                             except Exception:
                                 pass
                             _ans = ""
+                        elif (_dint == "exchange" and _price_only_on
+                              and _is_received_notice(text)):
+                            # « Wsltni (la commande) » with no problem in it:
+                            # a warm « bsa7tek », never the exchange line
+                            # (imed8311 2026-12-14). If he then complains, the
+                            # next message goes to the exchange agent as usual.
+                            _ans = _received_reply(_lang)
+                            try:
+                                if _already_sent_reply(conv.messages or [], _ans):
+                                    _ans = ""
+                                    _faq_fired = True
+                            except Exception:
+                                pass
                         elif (_dint == "exchange" and _price_only_on
                               and _mentions_other_shop(
                                   " ".join(_recent_client_texts(conv)) or text)):
