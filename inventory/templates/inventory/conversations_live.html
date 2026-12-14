@@ -505,6 +505,7 @@ function card(r){
 // of the unfinished one piled requests up and slowed the whole app (2026-12-14).
 let _loading=false;
 let _lastWallHtml='';
+const aiSig={};  // conv id -> signature of its latest customer message
 async function load(){
   if(_loading) return;
   _loading=true;
@@ -532,6 +533,20 @@ async function load(){
     const pos={};
     document.querySelectorAll('.cvm').forEach(el=>{
       pos[el.dataset.id]={top:el.scrollTop, bottom:(el.scrollHeight-el.scrollTop-el.clientHeight<40)};
+    });
+    // A NEW customer message makes the old AI suggestion / photo analysis
+    // stale (Mou Ldi 2026-12-14: « Avec espadrilles non » still showed the
+    // answer to his first question about delivery abroad) -> forget it so it
+    // is recomputed for the new message.
+    j.rows.forEach(r=>{
+      const um=(r.msgs||[]).filter(m=>m.from==='user');
+      const last=um.length?um[um.length-1]:null;
+      const sig=um.length+'|'+(last?((last.text||'')+'|'+((last.images||[]).length)):'');
+      if(aiSig[r.id]!==undefined && aiSig[r.id]!==sig){
+        delete aiAnswers[r.id]; delete aiFired[r.id];
+        if(typeof analyzed!=='undefined') delete analyzed[r.id];
+      }
+      aiSig[r.id]=sig;
     });
     // Redraw ONLY when something really changed (2026-12-14: rebuilding every
     // card every 10 s made the wall flicker / jump under the team's eyes).
