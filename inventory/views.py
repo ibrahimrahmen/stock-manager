@@ -3369,6 +3369,11 @@ def _already_sent_reply(msgs, text, window=40):
         p = _norm_reply(m.get("text") or "")
         if p and (p == n or (len(head) >= 30 and p[:45] == head)):
             return True
+        # Same line already sent INSIDE a longer message (« Ensemble Adidas
+        # 89 … \n باش نكمّلو الكوموند … ») — Ghazi Baklouti 2026-12-14 got the
+        # order ask a 2nd time to « بصبدري بي 89 ».
+        if p and len(n) >= 30 and n in p:
+            return True
     return False
 
 
@@ -10659,6 +10664,24 @@ def _whatsapp_send_template(to, template_name, lang="fr", body_params=None):
         return False
 
 
+def _fix_call_wording(text):
+    """« 3ayetelna / 3aytelna / 3ayatli / عيطلنا » -> « kallamna / kallamni /
+    كلّمنا » (owner: « dont ever say 3aytelna its kallamna »)."""
+    import re as _re
+    if not text:
+        return text
+
+    def _lat(m):
+        w = m.group(0)
+        out = "kallamni" if _re.search(r"l+i$", w, _re.I) else "kallamna"
+        return out.capitalize() if w[:1].isupper() else out
+    text = _re.sub(r"(?<![A-Za-z])3a+y+[ae]?t+[ae]?l+(?:na|i)(?![A-Za-z])", _lat,
+                   text, flags=_re.I)
+    text = _re.sub(r"عيّ?طلنا", "كلّمنا", text)
+    text = _re.sub(r"عيّ?طلي", "كلّمني", text)
+    return text
+
+
 def _messenger_send_text(page_id, recipient_id, text, platform="messenger"):
     """Send a text message back to a user via the Meta Send API. Best-effort:
     returns True on success, False otherwise (never raises).
@@ -10669,6 +10692,12 @@ def _messenger_send_text(page_id, recipient_id, text, platform="messenger"):
     stored in MESSENGER_PAGE_TOKENS keyed by the IG account id (same as pages).
     For WhatsApp, delegate to the Cloud API sender (24h-window free text).
     """
+    # Owner's wording (2026-12-14): « call us » is « kallamna », never
+    # « 3ayetelna » — fixed on EVERY outgoing message, whoever wrote it.
+    try:
+        text = _fix_call_wording(text)
+    except Exception:
+        pass
     if platform == "whatsapp":
         return _whatsapp_send_text(recipient_id, text)
     # Women's shop (Coucou femme): canned lines say « khouya » -> « okhti ».
@@ -16818,12 +16847,15 @@ def _ai_fallback_brain(conv, page=None, model=None, free=False):
         "COMBIEN de pièces, demande-les (ex. « Aywa 🤍 ach men article w 9adech "
         "men pièce t7eb ? ») ; dès qu'il les a donnés (ou s'il les donne "
         "d'emblée), donne-lui NOTRE numéro pour s'arranger sur le prix de gros : "
-        "« 3ayetelna 3al 26200219 🤍 ». N'invente JAMAIS un prix de gros, une "
+        "« kallamna 3al 26200219 🤍 ». N'invente JAMAIS un prix de gros, une "
         "remise ni un minimum de quantité. "
         "NOTRE NUMÉRO : si un client demande notre numéro de téléphone (« 3tini "
         "noumrokom », « numéro de la boutique », « رقمكم », « nkalmkom 3la "
         "chnowa ? »), donne-le TOI-MÊME : 26200219 (needs_human=false). C'est "
         "le SEUL numéro que tu as le droit d'écrire. "
+        "VOCABULAIRE (règle du patron 2026-12-14) : pour « appelle-nous » écris "
+        "TOUJOURS « kallamna » (« kallamni » = appelle-moi), JAMAIS « 3ayetelna », "
+        "« 3ayetli » ni « عيطلنا ». "
         "RÈGLE ABSOLUE : n'invente JAMAIS un prix, une date de livraison précise, "
         "ni une promotion — aucun chiffre de ta part. DÉLAI DE LIVRAISON : si le "
         "contexte te donne une ligne « DÉLAI LIVRAISON », tu PEUX répondre à "
