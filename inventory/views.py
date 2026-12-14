@@ -17074,10 +17074,20 @@ def api_conversations_live(request):
         _wd = getattr(c, "wall_done_uc", 0) or 0
         if _wd and _customer_msg_count(msgs) <= _wd:
             continue
+        # Read the CHRONOLOGICAL thread (deduped + sorted), not the raw stored
+        # order — see the scan below.
+        try:
+            _scan = _clean_conversation_messages(msgs)
+        except Exception:
+            _scan = msgs
         # Which page texts appear MORE THAN ONCE = Meta echoes of our own sends.
         # (A human team reply has unique text, so it is NOT treated as an echo.)
+        # Counted on the CLEANED thread: the cleanup already merged our send
+        # with its echo into ONE line — counting the raw copies made that
+        # merged line look like an echo and skipped luna's reply entirely
+        # (Mohamed Nbili 2026-12-14: answered in 24 s, wall said « waiting »).
         _pcount = {}
-        for _m in msgs:
+        for _m in _scan:
             if _m.get("from") == "page":
                 _tt = " ".join((_m.get("text") or "").split())
                 if _tt:
@@ -17100,10 +17110,6 @@ def api_conversations_live(request):
         # today's messages, so the raw « last » was a months-old customer
         # « prix » and an answered chat showed as waiting (Mô Hamed HM
         # 2026-12-11: answered in 28 s, card still « à répondre »).
-        try:
-            _scan = _clean_conversation_messages(msgs)
-        except Exception:
-            _scan = msgs
         for m in reversed(_scan):
             # SYSTEM notes (ad referral, shared-post caption, raw attachment) are
             # NOT a reply — skip them, or an appended caption note makes the wall
@@ -26396,7 +26402,7 @@ def _clean_conversation_messages(messages):
         ts = m.get("ts") or ""
         p_ts = _parse_msg_ts(ts)
         if p_ts is not None:
-            anchor = p_ts
+            anchor = p_ts if anchor is None else max(anchor, p_ts)
         j = None
         if mid and mid in seen_mids:
             j = seen_mids[mid]
@@ -26447,14 +26453,18 @@ def _clean_conversation_messages(messages):
                 or _e.get("addr_followup") or _e.get("phonefix") or _e.get("manual"))
                 and " ".join((_e.get("text") or "").split()) in _ours):
             _e["faq"] = _e.get("text")
-    # Stable chronological sort: carry the last known timestamp forward so an
-    # untimed line stays next to the timed line it followed.
+    # Stable chronological sort: carry the LATEST known timestamp forward so an
+    # untimed line (our own real-time send) never sorts before a message that
+    # was already stored when it was sent. Carrying only the PREVIOUS line's
+    # time put « Ensemble Tactique 129 Dt » BEFORE the customer's « Prix »
+    # (selmifourat 2026-12-14: an Instagram attachment note 1 s older than
+    # « Prix » was stored after it) -> the wall showed her as unanswered.
     indexed = []
     last = None
     for i, m in enumerate(kept):
         p = _parse_msg_ts(m.get("ts"))
         if p is not None:
-            last = p
+            last = p if last is None else max(last, p)
         key = (p if p is not None else (last if last is not None else float("-inf")), i)
         indexed.append((key, m))
     indexed.sort(key=lambda t: t[0])
