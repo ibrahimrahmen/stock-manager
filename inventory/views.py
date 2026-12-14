@@ -28727,6 +28727,47 @@ def _luna_fill_proposal(order, conv):
     return out
 
 
+def _size_as_stocked(product, variant_id, size):
+    """The size written EXACTLY as this product's stock writes it — some
+    products store « 4 », others « XL » (owner 2026-12-15: 🤖 Remplir left the
+    size empty because « 4 » isn't in a list of « XL »). Looks at the units of
+    that colour across the product family (same as the articles window)."""
+    s = (size or "").strip()
+    if not s:
+        return ""
+    code = _undisp_size(s)            # XL -> 4
+    letter = _disp_size(code)         # 4 -> XL
+    sizes = _colour_sizes(product, variant_id)
+    for cand in (code, letter, s, s.upper()):
+        if cand in sizes:
+            return cand
+    return code
+
+
+def _colour_sizes(product, variant_id):
+    """Every size this product's COLOUR has (or had) in stock, written as the
+    stock writes it (« 3 » or « L »). Same family / colour grouping as the
+    articles window. Empty set when unknown."""
+    sizes = set()
+    try:
+        from .models import Product, ProductVariant
+        from django.db.models import Q
+        v = ProductVariant.objects.filter(pk=variant_id).first() if variant_id else None
+        root = product.parent_product or product
+        fam = Product.objects.filter(Q(id=root.id) | Q(parent_product=root))
+        ckey = ((v.color_label or v.color_name or "").strip().lower() if v else "")
+        for fp in fam.prefetch_related("variants__units"):
+            for fv in fp.variants.all():
+                if ckey and (fv.color_label or fv.color_name or "").strip().lower() != ckey:
+                    continue
+                for u in fv.units.all():
+                    if u.size:
+                        sizes.add(u.size.strip())
+    except Exception:
+        pass
+    return sizes
+
+
 @login_required(login_url="/login/")
 def api_order_luna_fill(request, pk):
     """« 🤖 Remplir » (owner 2026-12-15): luna's proposal for a Facebook /
@@ -28777,6 +28818,25 @@ def api_order_luna_fill(request, pk):
             check.append("%s : couleur lue sur la photo, PAS SÛRE — vérifiez" % offer.name)
         elif (it.get("colour_said") or "—") == "—":
             check.append("%s : couleur lue sur la photo du client — vérifiez" % offer.name)
+        # size that this COLOUR never had (38874: BLUE only S/M/L, he asked XL)
+        if size:
+            for op in ops:
+                _vid = vmap.get(op.product_id)
+                if not _vid:
+                    continue
+                _have = _colour_sizes(op.product, _vid)
+                if _have and _size_as_stocked(op.product, _vid, size) not in _have:
+                    try:
+                        from .models import ProductVariant as _PVc
+                        _cl = _PVc.objects.filter(pk=_vid).first()
+                        _cln = (_cl.color_label or _cl.color_name) if _cl else "?"
+                    except Exception:
+                        _cln = "?"
+                    check.append("%s : taille %s N'EXISTE PAS en %s (tailles : %s) — "
+                                 "demandez une autre couleur ou taille au client"
+                                 % (op.product.name, size, _cln,
+                                    ", ".join(sorted({_disp_size(x) for x in _have},
+                                                     key=lambda z: _SIZE_ORDER.get(z, 99)))))
         qty = int(it.get("qty") or 1)
         if qty > 1:
             check.append("%s : quantité %d — vérifiez" % (offer.name, qty))
@@ -28786,7 +28846,8 @@ def api_order_luna_fill(request, pk):
                 "products": [{
                     "offer_product_id": op.id, "product_id": op.product_id,
                     "variant_id": vmap.get(op.product_id),
-                    "size": (_undisp_size(size) if size and vmap.get(op.product_id) else ""),
+                    "size": (_size_as_stocked(op.product, vmap.get(op.product_id), size)
+                             if size and vmap.get(op.product_id) else ""),
                     "quantity": op.quantity,
                 } for op in ops],
             })
