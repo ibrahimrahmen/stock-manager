@@ -16554,6 +16554,31 @@ def _ai_intent_from_cache(conv):
     return None
 
 
+def _is_job_or_service_offer(text):
+    """Someone offering to WORK for us / sell us a service (remote order
+    confirmation, community manager, ads, UGC…) — not a customer."""
+    import re as _re
+    t = " ".join((text or "").lower().split())
+    if not t:
+        return False
+    strong = ("نخدم معاكم", "نخدم معاك", "نحب نخدم", "نخدملكم", "نخدملك",
+              "خدمة من الدار", "نخدم من الدار", "تأكيد الطلبيات", "تاكيد الطلبيات",
+              "confirmation à distance", "confirmation a distance",
+              "télétravail", "teletravail", "travailler avec vous",
+              "travailler chez vous", "je cherche un travail", "je cherche du travail",
+              "offre d'emploi", "vous recrutez", "recrutez", "recrutement",
+              "community manager", "nkhdem m3akom", "nekhdem m3akom",
+              "nheb nekhdem", "nheb nkhdem", "n7eb nekhdem", "n7eb nkhdem",
+              "nekhdem m3ak", "nkhdem m3ak", "nekhdmelkom", "nkhdmelkom",
+              "freelance", "mon cv", "my cv", "سي في", "نبعثلك cv", "partenariat",
+              "collaboration", "ugc", "مؤثر", "influenceu")
+    if any(k in t for k in strong):
+        return True
+    return bool(_re.search(r"(?<![a-z])(cv|job|emploi|poste|stage)(?![a-z])", t)
+                and _re.search(r"(?<![a-z])(cherche|nlawej|nlawwej|nlawi|"
+                               r"travail|5edma|khedma|خدمة|نلوج)", t))
+
+
 def _is_order_go(text):
     """« Okkk 3adili comand », « c bon n3adi », « عديلي الكوموند » — the customer
     tells us to GO AHEAD with the order (no question)."""
@@ -35701,6 +35726,26 @@ def api_messenger_webhook(request):
                     if _spam_now:
                         _bot_on = False
                         _log_decision(conv.pk, text, "spam", has_phone_now)
+                except Exception:
+                    pass
+                # JOB / SERVICE OFFER (Amen Gayessi 2026-12-14: « نحب نخدم معاكم
+                # من الدار في تأكيد الطلبيات… ») — not a customer: his words about
+                # « orders, names, numbers, addresses » got « send us your size
+                # and number ». No automatic reply at all; the team decides.
+                try:
+                    if (not is_echo and not _external_agent and not _spam_now
+                            and _price_only_on and not has_phone_now
+                            and _is_job_or_service_offer(text)):
+                        _spam_now = True   # reuse: skips every auto-reply below
+                        _bot_on = False
+                        _faq_fired = True
+                        _log_decision(conv.pk, text, "job_offer", has_phone_now)
+                        _brain_outcome(conv.pk, "offre d'emploi / de service — "
+                                       "pas un client, laissé à l'équipe")
+                        _open_team_task(conv.pk, "job_offer",
+                                        summary="💼 Pas un client : propose de "
+                                                "travailler avec nous / un service "
+                                                "— « %s »" % (text or "")[:160])
                 except Exception:
                     pass
                 try:
