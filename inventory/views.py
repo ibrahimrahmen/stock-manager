@@ -28754,6 +28754,40 @@ def _size_as_stocked(product, variant_id, size):
     return code
 
 
+def _same_colour_with_size(product, variant_id, size):
+    """When `variant_id`'s colour lacks `size`, another variant of the SAME
+    colour under another name (BROWN = Marron, BLACK = Noir…) in the product
+    family that has it. Returns that variant id, or None."""
+    import re as _re
+    from .models import Product, ProductVariant
+    from django.db.models import Q
+    v = ProductVariant.objects.filter(pk=variant_id).first()
+    if v is None:
+        return None
+    have = _colour_sizes(product, variant_id)
+    if _size_as_stocked(product, variant_id, size) in have:
+        return None   # already fine
+
+    def _norm(x):
+        return _re.sub(r"[^a-z]", "", (x or "").lower())
+    keys = {_norm(v.color_label), _norm(v.color_name)} - {""}
+    for k in list(keys):
+        if _COLOUR_SYNONYMS.get(k):
+            keys.add(_COLOUR_SYNONYMS[k])
+    root = product.parent_product or product
+    for fp in Product.objects.filter(Q(id=root.id) | Q(parent_product=root)):
+        for fv in fp.variants.all():
+            if fv.id == v.id:
+                continue
+            fk = {_norm(fv.color_label), _norm(fv.color_name)} - {""}
+            fk |= {_COLOUR_SYNONYMS[x] for x in list(fk) if _COLOUR_SYNONYMS.get(x)}
+            if not (fk & keys):
+                continue
+            if _size_as_stocked(product, fv.id, size) in _colour_sizes(product, fv.id):
+                return fv.id
+    return None
+
+
 def _colour_sizes(product, variant_id):
     """Every size this product's COLOUR has (or had) in stock, written as the
     stock writes it (« 3 » or « L »). Same family / colour grouping as the
@@ -28828,6 +28862,20 @@ def api_order_luna_fill(request, pk):
             check.append("%s : couleur lue sur la photo, PAS SÛRE — vérifiez" % offer.name)
         elif (it.get("colour_said") or "—") == "—":
             check.append("%s : couleur lue sur la photo du client — vérifiez" % offer.name)
+        # The same colour stored under TWO names (38856 Gillet capuche nk:
+        # « BROWN » S/M/L and « Marron » S..XXL) -> take the one that HAS the
+        # size the customer asked for.
+        if size:
+            for op in ops:
+                _vid = vmap.get(op.product_id)
+                if not _vid:
+                    continue
+                try:
+                    _alt = _same_colour_with_size(op.product, _vid, size)
+                    if _alt:
+                        vmap[op.product_id] = _alt
+                except Exception:
+                    pass
         # size that this COLOUR never had (38874: BLUE only S/M/L, he asked XL)
         if size:
             for op in ops:
