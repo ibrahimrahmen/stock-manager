@@ -1564,14 +1564,27 @@ def _price_agent_trace_raw(conv, page, allow_vision=True, allow_photo_tiers=True
                     trace["vision_candidates"] = _vcands
                     s3["candidates"] = _vcands
                 if _res and _res.get("_is_test") and _res.get("name"):
-                    # Matched a TEST product (no price yet) — identify it for staff
-                    # but never auto-quote; a human confirms.
+                    # Matched a TEST product. Sure (>= 90%, same bar as a normal
+                    # product) -> quote the test sheet's price like a normal
+                    # product (owner 2026-12-14, ayari_oussema_08); unsure -> the
+                    # team confirms, never a guess.
                     trace["test_product"] = _res["name"]
                     s3["found"] = True
-                    s3["offer"] = "%s (produit en test)" % _res["name"]
+                    s3["offer"] = "🧪 %s (produit en test)" % _res["name"]
                     s3["is_test"] = True
                     if _vscore is not None:
                         s3["why"] = "correspondance %s%%" % _vscore
+                    if (_res.get("confident") and _vscore is not None
+                            and _vscore >= VISION_ESCALATE_SCORE):
+                        try:
+                            from .models import ProductTest as _PTv
+                            _ptv = _PTv.objects.filter(
+                                name__iexact=_res["name"],
+                                status__in=(_PTv.TESTING, _PTv.PRODUCTION)).first()
+                        except Exception:
+                            _ptv = None
+                        if _ptv is not None:
+                            trace["_fp_test_id"] = _ptv.id
                 elif _res and _res.get("confident") and _res.get("offer"):
                     offer, by = _res["offer"], "vision"
                     s3["found"] = True
@@ -7307,6 +7320,7 @@ def _bot_vision_enabled():
 
 VISION_ESCALATE_SCORE = 90  # below this correspondence %, re-check on the strong model
 VISION_VISUAL_SHORTLIST = 6  # top-N candidates whose REAL catalogue photo is compared visually
+VISION_TEST_EXTRA = 2  # + up to N test products always compared too (they lose the keyword ranking)
 
 
 def _photo_attempt(res, model, mode):
@@ -7707,6 +7721,15 @@ def _match_product_by_image_once(local_images, url_images, offers_data, model=No
         # text-only pick below when no catalogue photos are available.
         from .models import Offer as _OfferV
         _short = candidates[:VISION_VISUAL_SHORTLIST]
+        # TEST products rarely win the keyword ranking (short or empty
+        # description), so the best-ranked ones always get an extra seat among
+        # the compared photos (ayari_oussema_08 2026-12-14).
+        try:
+            _short = _short + [od for _, od in scored
+                               if od.get("_is_test") and od not in _short
+                               ][:VISION_TEST_EXTRA]
+        except Exception:
+            pass
         _vis = []  # (candidate_dict, photo_path)
         for _c in _short:
             _php = []
@@ -8107,8 +8130,12 @@ def _capture_page_offers_data(sales_page, limit=400):
                         pass
             if not _ph:
                 continue  # no photo -> can't visually verify, skip
-            out.append({"name": pt.name, "price": "0",
-                        "desc": (getattr(pt, "description", "") or "").strip(),
+            _tp = getattr(pt, "price", None)
+            out.append({"name": pt.name,
+                        "price": (_fmt_price(_tp) if _tp else "0"),
+                        "desc": " ; ".join(x for x in (
+                            (getattr(pt, "description", "") or "").strip(),
+                            (getattr(pt, "included", "") or "").strip()) if x),
                         "season": "", "category": "",
                         "photo": _ph, "_is_test": True})
     except Exception:
@@ -8905,16 +8932,22 @@ def _identify_offer_for_conv_inner(conv, page=None, persist=False):
         # summer-tagged 'Trackpants NK' got dropped when the photo read 'winter'.
         # For those categories, skip the season filter (match across seasons).
         _SEASONLESS = {"pantalon", "espadrille", "claquette", "sport"}
+        # TEST products have no season/category tag: they must survive both
+        # filters, or a winter ensemble photo never meets its own test product
+        # (ayari_oussema_08 2026-12-14: only stock ensembles were compared).
+        _tests = [o for o in od_full if o.get("_is_test")]
         od_season = list(od_full)
         if cls.get("season") and cls.get("category") not in _SEASONLESS:
-            s = [o for o in od_full if (o.get("season") or "") == cls["season"]]
+            s = [o for o in od_full if not o.get("_is_test")
+                 and (o.get("season") or "") == cls["season"]]
             if s:
-                od_season = s
+                od_season = s + _tests
         od = list(od_season)
         if cls.get("category"):
-            c = [o for o in od if (o.get("category") or "") == cls["category"]]
+            c = [o for o in od if not o.get("_is_test")
+                 and (o.get("category") or "") == cls["category"]]
             if c:
-                od = c
+                od = c + _tests
         match = _match_product_by_image(match_local, match_urls, od) or {}
         # Retry WITHIN the season (drop only the category narrowing) if the
         # category guess may have hidden the right offer. Stays in-season. BUT if
@@ -8929,7 +8962,8 @@ def _identify_offer_for_conv_inner(conv, page=None, persist=False):
                 # Retry among ALL ensembles across seasons (season is misread on
                 # knit tops), so a 2-piece camo set goes to 'Ensemble Camo ZR',
                 # not the single winter 'Pull Akai' that shares the camo pattern.
-                _retry = [o for o in od_full if (o.get("category") or "") == "ensemble"]
+                _retry = [o for o in od_full if not o.get("_is_test")
+                          and (o.get("category") or "") == "ensemble"] + _tests
             elif _cat:
                 _retry = [o for o in od_season if (o.get("category") or "") != "ensemble"]
             else:
@@ -19826,21 +19860,25 @@ def api_debug_capture(request, pk):
         out["page_offers_count"] = len(od_full)
         cls = _classify_photo(match_local, match_urls)
         _SEASONLESS = {"pantalon", "espadrille", "claquette", "sport"}
+        _tests = [o for o in od_full if o.get("_is_test")]
         od_season = list(od_full)
         if cls.get("season") and cls.get("category") not in _SEASONLESS:
-            s = [o for o in od_full if (o.get("season") or "") == cls["season"]]
+            s = [o for o in od_full if not o.get("_is_test")
+                 and (o.get("season") or "") == cls["season"]]
             if s:
-                od_season = s
+                od_season = s + _tests
         od = list(od_season)
         if cls.get("category"):
-            c = [o for o in od if (o.get("category") or "") == cls["category"]]
+            c = [o for o in od if not o.get("_is_test")
+                 and (o.get("category") or "") == cls["category"]]
             if c:
-                od = c
+                od = c + _tests
         match = _match_product_by_image(match_local, match_urls, od) or {}
         if len(od) < len(od_season) and (not match.get("name") or not match.get("confident")):
             _cat = cls.get("category") or ""
             if _cat == "ensemble":
-                _retry = [o for o in od_full if (o.get("category") or "") == "ensemble"]
+                _retry = [o for o in od_full if not o.get("_is_test")
+                          and (o.get("category") or "") == "ensemble"] + _tests
             elif _cat:
                 _retry = [o for o in od_season if (o.get("category") or "") != "ensemble"]
             else:
