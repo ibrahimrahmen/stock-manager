@@ -17331,35 +17331,67 @@ def _guess_source_label(tr):
     return ""
 
 
-def _wall_waiting_ids(base_qs, key, ttl=60, cap=3000):
+def _wall_waiting_ids(base_qs, key, ttl=60, cap=1500):
     """Ids of chats in `base_qs` whose latest real message (chronological,
     system notes skipped) is the CUSTOMER's — i.e. possibly waiting on us.
     Over-inclusion is fine (the wall's own loop decides precisely); the goal is
-    never to MISS one. Cached `ttl` seconds (shared DatabaseCache)."""
+    never to MISS one.
+
+    NEVER scans inside the page request (2026-12-14: the scan took over a
+    minute on the live server, its 60 s cache expired before it finished, and
+    every open wall (10 s refresh, one scan per page filter) started its own ->
+    the 3 server workers stayed busy scanning and the WHOLE app « kept
+    loading » for 30+ minutes). Now: return the last result (possibly a minute
+    old) and refresh it in ONE background thread at a time."""
+    import threading
+    import time as _tw
     from django.core.cache import cache as _wc
     ck = "wall_waiting_ids:%s" % key
-    hit = _wc.get(ck)
-    if hit is not None:
-        return hit
-    out = []
-    for c in base_qs.only("id", "messages").order_by("-updated_at")[:cap].iterator(chunk_size=200):
+    hit = _wc.get(ck) or {}
+    ids = hit.get("ids") if isinstance(hit, dict) else None
+    fresh = isinstance(hit, dict) and (_tw.time() - float(hit.get("at") or 0)) < ttl
+    if not fresh and _wc.add("wall_waiting_scan_lock", 1, 300):
         try:
-            msgs = _clean_conversation_messages(c.messages or [])
+            id_list = list(base_qs.order_by("-updated_at")
+                           .values_list("id", flat=True)[:cap])
         except Exception:
-            msgs = c.messages or []
-        for m in reversed(msgs):
-            if m.get("from") == "system" or _thread_msg_flag(m) == "system":
-                continue
-            if (m.get("text") or "").strip() or [u for u in (m.get("images") or [])
-                                                 if u and u != "local"]:
-                if m.get("from") == "user":
-                    out.append(c.id)
-                break
-    try:
-        _wc.set(ck, out, ttl)
-    except Exception:
-        pass
-    return out
+            id_list = []
+
+        def _scan():
+            from django.db import connection as _wconn
+            from .models import MessengerConversation as _MCw
+            out = []
+            try:
+                for c in (_MCw.objects.filter(id__in=id_list)
+                          .only("id", "messages").iterator(chunk_size=100)):
+                    try:
+                        msgs = _clean_conversation_messages(c.messages or [])
+                    except Exception:
+                        msgs = c.messages or []
+                    for m in reversed(msgs):
+                        if m.get("from") == "system" or _thread_msg_flag(m) == "system":
+                            continue
+                        if (m.get("text") or "").strip() or [
+                                u for u in (m.get("images") or [])
+                                if u and u != "local"]:
+                            if m.get("from") == "user":
+                                out.append(c.id)
+                            break
+                _wc.set(ck, {"ids": out, "at": _tw.time()}, 3600)
+            except Exception:
+                pass
+            finally:
+                try:
+                    _wc.delete("wall_waiting_scan_lock")
+                except Exception:
+                    pass
+                try:
+                    _wconn.close()
+                except Exception:
+                    pass
+
+        threading.Thread(target=_scan, daemon=True).start()
+    return ids or []
 
 
 @login_required(login_url="/login/")
@@ -28088,12 +28120,48 @@ def _create_order_from_shopify_shaped_payload(payload, source="shopify", externa
                     + "\n".join(options_lines)
                     + "\n\nRéponse :"
                 )
-                ai_response = _gemini_transliterate(prompt)
+                # 2026-12-14: this used to go through _gemini_transliterate,
+                # which WRAPS the text in « translitère ce texte arabe… » —
+                # the AI then echoed the whole prompt back (logs: response =
+                # the prompt), every order spent up to 40 s of a server lane
+                # on it, even with an EMPTY address, and Shopify's retries
+                # repeated it. Now: skip when there is nothing to match, ask
+                # the real question directly, cache the answer per address.
+                ai_response = None
+                _addr_blob = " | ".join(str(x or "").strip() for x in
+                                        (province, city, address1, address2))
+                if _addr_blob.replace("|", "").strip():
+                    import hashlib as _hl_rm
+                    from django.core.cache import cache as _cc_rm
+                    _rk = "region_match:%s" % _hl_rm.md5(
+                        _addr_blob.lower().encode("utf-8")).hexdigest()
+                    ai_response = _cc_rm.get(_rk)
+                    if ai_response is None:
+                        try:
+                            if _agent_on():
+                                ai_response = _agent_generate(
+                                    prompt, max_tokens=800, temperature=0.0,
+                                    timeout=20)
+                            elif _cfg("ANTHROPIC_API_KEY", "").strip():
+                                ai_response = _claude_generate(
+                                    prompt, max_tokens=60, temperature=0.0,
+                                    timeout=20)
+                        except Exception:
+                            ai_response = None
+                        ai_response = (ai_response or "").strip()
+                        # only a real answer is kept (never the echoed prompt)
+                        if not (ai_response.upper().startswith("REGION:")
+                                or ai_response.upper() == "NONE"):
+                            ai_response = ""
+                        try:
+                            _cc_rm.set(_rk, ai_response, 86400)
+                        except Exception:
+                            pass
                 try:
                     import logging
                     logging.getLogger(__name__).warning(
-                        "Gemini region-match for province=%r city=%r address1=%r: response=%r",
-                        province, city, address1, ai_response
+                        "AI region-match for province=%r city=%r address1=%r: %r",
+                        province, city, address1, (ai_response or "")[:80]
                     )
                 except Exception:
                     pass
