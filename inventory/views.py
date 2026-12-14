@@ -3443,9 +3443,19 @@ def _delayed_price_autoreply(conv_id, page_id, sender_id, platform=""):
                         # FB/IG pages -> quote that page's price. Website-only
                         # (no FB/IG page) or different prices on several pages
                         # -> still held for the team (the Medamine look-alike).
+                        # An offer filed under NO page at all (« Tenue NK GN »,
+                        # Radwen Mbarki 2026-12-14: matched at exactly 90% for
+                        # the « ensemble polaire » test ad) is NOT published
+                        # anywhere -> never auto-quoted from a photo either.
+                        _not_here = False
+                        if _vo is not None:
+                            try:
+                                _not_here = (not _offer_sold_on_page(_vo, _pg)
+                                             or not _vo.sales_pages.exists())
+                            except Exception:
+                                _not_here = False
                         _op = (_other_social_page_price(_vo, _pg)
-                               if _vo is not None and not _offer_sold_on_page(_vo, _pg)
-                               else None)
+                               if _not_here else None)
                         if _op is not None:
                             _ans = "%s %s Dt + %s dt livraison" % (
                                 _vo.name, _fmt_price_dt(_op), _LIVRAISON_FEE_DT)
@@ -3456,7 +3466,7 @@ def _delayed_price_autoreply(conv_id, page_id, sender_id, platform=""):
                             _brain_outcome(conv_id, "prix : « %s » pas sur cette page "
                                            "mais vendu sur une autre de nos pages — "
                                            "prix de cette page envoyé" % _vo.name[:60])
-                        elif _vo is not None and not _offer_sold_on_page(_vo, _pg):
+                        elif _not_here:
                             _here = ", ".join(
                                 "%s (%s DT)" % (o.get("name"), o.get("price"))
                                 for o in (_tr.get("price_options") or [])[:4])
@@ -3531,6 +3541,17 @@ def _delayed_price_autoreply(conv_id, page_id, sender_id, platform=""):
                                 and _thread_msg_flag(_pm) != "system"):
                             _delayed_brain_autoreply(conv_id, page_id, sender_id,
                                                      platform, free=True, delay=0)
+                            return
+                    except Exception:
+                        pass
+                    # The team may have answered while the photo was analysed —
+                    # Meta delivers its copy late, so ask Meta directly.
+                    try:
+                        _cts = (_parse_msg_ts(msgs[_lu].get("ts"))
+                                if 0 <= _lu < len(msgs) else None)
+                        if _human_replied_live(_c, _cts):
+                            _brain_outcome(conv_id, "prix pas envoyé : l'équipe a "
+                                           "déjà répondu (vu chez Meta)")
                             return
                     except Exception:
                         pass
@@ -4117,6 +4138,59 @@ def _mark_spam(conv, reason=""):
         _brain_outcome(conv.pk, "🚫 spam — ignoré%s" % ((" : " + reason[:100]) if reason else ""))
     except Exception:
         pass
+
+
+def _human_replied_live(conv, after_epoch):
+    """Ask Meta for the chat's latest messages: did a PERSON of the page answer
+    after `after_epoch` (the customer's latest message)? Meta delivers the copy
+    of a team reply up to a minute late, so luna sent « Tenue NK GN 79 DT » 45 s
+    after the team had already answered (Radwen Mbarki, Arrow, 2026-12-14).
+    Our own sends (stored with their text) don't count. False on any error
+    (never blocks a reply because Meta is slow)."""
+    import json as _js
+    import urllib.request as _ur
+    if after_epoch is None:
+        return False
+    try:
+        tok = _messenger_page_token(conv.page_id)
+        if not tok:
+            return False
+        ig = (getattr(conv, "platform", "") == "instagram")
+        host = "graph.instagram.com" if ig else "graph.facebook.com"
+        base = "me" if ig else conv.page_id
+        plat = "" if ig else "&platform=messenger"
+        url = ("https://%s/v21.0/%s/conversations?user_id=%s%s&fields="
+               "messages.limit(6){message,created_time,from}&access_token=%s"
+               % (host, base, conv.sender_id, plat, _ur.quote(tok, safe="")))
+        with _ur.urlopen(url, timeout=6) as r:
+            d = _js.load(r)
+        ours = {" ".join((m.get("text") or "").split())
+                for m in (conv.messages or [])
+                if m.get("from") == "page" and (m.get("faq") or m.get("bot")
+                                                or m.get("greeting")
+                                                or m.get("autoreply")
+                                                or m.get("addr_followup"))}
+        for th in d.get("data", []):
+            for m in ((th.get("messages") or {}).get("data") or []):
+                frm = str((m.get("from") or {}).get("id") or "")
+                if not frm or frm == str(conv.sender_id):
+                    continue  # the customer
+                t = _parse_msg_ts(m.get("created_time"))
+                txt = " ".join((m.get("message") or "").split())
+                if not (t is not None and t > after_epoch and txt and txt not in ours):
+                    continue
+                try:
+                    # Meta's own automatic notes (« Bonjour X ! Dites-nous… »,
+                    # « X a répondu à une publicité ») are not the team
+                    if _thread_msg_flag({"from": "page", "text": txt,
+                                         "mid": "x"}) != "human":
+                        continue  # Meta's notes / our own canned lines
+                except Exception:
+                    pass
+                return True
+    except Exception:
+        return False
+    return False
 
 
 def _ig_post_owner(caption):
