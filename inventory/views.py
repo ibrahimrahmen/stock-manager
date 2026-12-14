@@ -7526,6 +7526,24 @@ def _match_product_by_image(local_images, url_images, offers_data):
     correspondence (< VISION_ESCALATE_SCORE %, the owner's rule). So you pay for
     the strong model ONLY on uncertain photos, and a low-confidence match always
     gets a second, stronger opinion before it's shown."""
+    # PHOTO MEMORY (owner 2026-12-14, cost): the SAME picture (many customers
+    # send the same ad screenshot) reuses the earlier verdict — no AI call.
+    _memo_h = _photo_memo_hashes(local_images, url_images)
+    if _memo_h:
+        # + WHICH products it was compared with (the narrowed list and the
+        # wider retry are two different questions)
+        try:
+            import hashlib as _hl
+            _sig = _hl.md5("|".join(sorted(
+                str(o.get("name") or "") for o in (offers_data or []))
+            ).encode("utf-8")).hexdigest()[:10]
+        except Exception:
+            _sig = "x"
+        _memo_h = ("%s:%s" % (_memo_h[0], _sig), _memo_h[1])
+    _memo = _photo_memo_get(_memo_h)
+    if _memo is not None:
+        _photo_stat("memo_hit")
+        return _memo
     base = _match_product_by_image_once(local_images, url_images, offers_data)
     _photo_attempt(base, _vision_model(), "décrit + compare")
     _photo_stat("photos")
@@ -7555,6 +7573,20 @@ def _match_product_by_image(local_images, url_images, offers_data):
         # would be refused the same way and the SAME backup would just repeat
         # its answer (ranimmhirthi 2026-12-13: 3 identical Haiku rows).
         chain = []
+    # NO RESEMBLANCE AT ALL (owner 2026-12-14, cost): luna compared the photo
+    # with our catalogue photos and NOTHING looked alike (score < 40, or « none
+    # of them ») -> usually not our product (selfie, another shop). terra and
+    # gpt-4o-mini are skipped; the team sees it on the wall as before.
+    try:
+        _b0 = base if isinstance(base, dict) else {}
+        _s0 = _b0.get("score")
+        if chain and not _b0.get("_not_product") and (
+                (_b0.get("_no_candidate") and _b0.get("visual"))
+                or (_s0 is not None and _s0 < VISION_NO_RESEMBLANCE)):
+            chain = []
+            _photo_stat("skip_no_resemblance")
+    except Exception:
+        pass
     best = base
     for strong in chain:
         try:
@@ -7617,7 +7649,87 @@ def _match_product_by_image(local_images, url_images, offers_data):
             _photo_stat("unsure_to_team")
     except Exception:
         pass
+    try:
+        _photo_memo_put(_memo_h, best)
+    except Exception:
+        pass
     return best
+
+
+VISION_NO_RESEMBLANCE = 40  # luna score under this = nothing alike -> no terra / 4o-mini
+
+
+def _photo_memo_hashes(local_images, url_images):
+    """(8×8, 16×16) dHash of the customer's first image, or None."""
+    if (getattr(_VISION_TEST_OVERRIDE, "model", "")
+            or getattr(_VISION_TEST_OVERRIDE, "v2", None) is not None):
+        return None
+    try:
+        for p in (local_images or []):
+            h = _image_dhash(p)
+            if h:
+                return (h, _image_dhash(p, size=16))
+        for u in (url_images or []):
+            b = _download_image_bytes(u)
+            if b:
+                h = _image_dhash(b)
+                if h:
+                    return (h, _image_dhash(b, size=16))
+    except Exception:
+        pass
+    return None
+
+
+def _photo_memo_get(hh):
+    """Earlier verdict for the SAME picture (8×8 hash equal + 16×16 within the
+    « same picture » bound), else None."""
+    if not hh:
+        return None
+    try:
+        from django.core.cache import cache as _cc
+        rec = _cc.get("photo_memo:%s" % hh[0])
+        if not rec or not isinstance(rec, dict):
+            return None
+        if hh[1] and rec.get("h16") and _hash_distance(hh[1], rec["h16"]) > FP_VERIFY16_MAX:
+            return None
+        res = dict(rec.get("res") or {})
+        if not res:
+            return None
+        res["memo"] = True
+        if res.get("model"):
+            res["model"] = "%s (mémoire)" % str(res["model"]).replace(" (mémoire)", "")
+        return res
+    except Exception:
+        return None
+
+
+def _photo_memo_put(hh, res):
+    """Remember a verdict for this picture: a SURE match (>= 90%, by OpenAI —
+    never the Claude backup) for 30 days; « not clothing » / « nothing alike »
+    for 1 day (the catalogue can change). Unsure middle scores are not kept."""
+    if not hh or not isinstance(res, dict):
+        return
+    mdl = str(res.get("model") or "")
+    if mdl.lower().startswith("claude") or res.get("memo"):
+        return
+    sc = res.get("score")
+    keep = None
+    if res.get("name") and res.get("confident") and sc is not None and sc >= VISION_ESCALATE_SCORE:
+        keep = 30 * 86400
+    elif res.get("_not_product") or (sc is not None and sc < VISION_NO_RESEMBLANCE) \
+            or (res.get("_no_candidate") and res.get("visual")):
+        keep = 86400
+    if not keep:
+        return
+    safe = {k: v for k, v in res.items()
+            if k in ("name", "price", "confident", "score", "model", "visual",
+                     "visual_candidates", "_is_test", "_not_product",
+                     "_no_candidate", "_seen", "note")}
+    try:
+        from django.core.cache import cache as _cc
+        _cc.set("photo_memo:%s" % hh[0], {"h16": hh[1] or "", "res": safe}, keep)
+    except Exception:
+        pass
 
 
 def _photo_stat(key):
