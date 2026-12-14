@@ -767,6 +767,8 @@ function openCreateRow(opts) {
     </td>
     <td style="text-align:center;">
       <button class="add-articles-btn" id="cr-articles" disabled onclick="openArticlesModal()" title="Ajouter des articles">+</button>
+      <button class="add-articles-btn" id="cr-luna-fill" style="display:none;margin-top:6px;background:linear-gradient(135deg,#7c3aed,#0084ff);color:#fff;font-size:11px;width:auto;padding:0 8px;" onclick="lunaFill()" title="luna remplit les articles d'après la conversation (produit, couleur, taille) — vous vérifiez avant d'enregistrer">🤖 Remplir</button>
+      <div id="cr-luna-fill-msg" style="font-size:10px;margin-top:3px;max-width:180px;line-height:1.3;"></div>
       <div id="cr-articles-summary" class="muted" style="font-size:11px;margin-top:4px;"></div>
       <button class="add-articles-btn" id="cr-returns" style="display:none;background:#f87171;color:#fff;margin-top:6px;" onclick="openReturnsModal()" title="Articles que le client retourne">🔄 Retour</button>
       <div id="cr-returns-summary" class="muted" style="font-size:11px;margin-top:4px;"></div>
@@ -1485,6 +1487,41 @@ function updateArticlesSummary() {
   saveBtn.disabled = false;
 }
 
+// 🤖 luna fills the articles from the chat (product, colour, size, qty).
+// Nothing is saved by itself: the proposal goes into the articles window so the
+// employee checks it, then saves as usual (owner 2026-12-15).
+async function lunaFill() {
+  const btn = document.getElementById('cr-luna-fill');
+  const msg = document.getElementById('cr-luna-fill-msg');
+  if (!currentDraftId) return;
+  if (modalOffers.length && !confirm("Cette commande a déjà des articles.\nAjouter quand même ceux proposés par luna ?")) return;
+  btn.disabled = true; const orig = btn.textContent; btn.textContent = '⏳ luna…';
+  msg.textContent = '';
+  try {
+    const d = await fetchJson(`/api/sales-orders/${currentDraftId}/luna-fill/`);
+    if (d.status !== 'ok') { msg.style.color = '#f87171'; msg.textContent = d.message || 'Erreur'; return; }
+    for (const mo of (d.offers || [])) {
+      if (mo.offer_id && !offerCache[mo.offer_id]) {
+        try {
+          const _pageQ = pickedPageId ? `?page=${encodeURIComponent(pickedPageId)}` : '';
+          const od = await fetchJson(`/api/offers/${mo.offer_id}/${_pageQ}`);
+          if (od.status === 'ok') offerCache[mo.offer_id] = od.offer;
+        } catch(_) {}
+      }
+      modalOffers.push(mo);
+    }
+    updateArticlesSummary();
+    const warn = (d.check || []);
+    msg.style.color = warn.length ? '#f59e0b' : '#34d399';
+    msg.innerHTML = (d.offers || []).length
+      ? ('✓ ' + (d.offers.length) + ' article(s) ajouté(s)' + (warn.length ? '<br>⚠️ ' + warn.map(w => String(w).replace(/</g,'&lt;')).join('<br>⚠️ ') : ''))
+      : ('Rien à ajouter' + (warn.length ? ' — ' + warn.map(w => String(w).replace(/</g,'&lt;')).join(' · ') : ''));
+    if ((d.offers || []).length) openArticlesModal();
+  } catch (e) {
+    msg.style.color = '#f87171'; msg.textContent = 'Erreur réseau';
+  } finally { btn.disabled = false; btn.textContent = orig; }
+}
+
 function openArticlesModal() {
   document.getElementById('modal-error').style.display = 'none';
   document.getElementById('articles-modal').classList.add('show');
@@ -2138,6 +2175,12 @@ async function editOrder(orderId) {
     }
     updateArticlesSummary();
     setSaveStatus('saved', 'Brouillon chargé');
+    // 🤖 Remplir (luna) — only on orders that come from a Facebook / Instagram
+    // chat (owner 2026-12-15)
+    try {
+      const lb = document.getElementById('cr-luna-fill');
+      if (lb) lb.style.display = o.has_chat ? '' : 'none';
+    } catch(_) {}
     // If this is an exchange, show the return button and the exchange context
     if (o.exchange_of_id) {
       const cr = document.getElementById('create-row');

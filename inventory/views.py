@@ -25998,6 +25998,8 @@ def api_order_draft_get(request, pk):
             "created_at": order.created_at.strftime("%d/%m %H:%M") if order.created_at else "",
             "exchange_of_id": order.exchange_of_id,
             "return_items_count": order.return_items.count() if order.exchange_of_id else 0,
+            # from a Facebook / Instagram chat -> « 🤖 Remplir » button
+            "has_chat": order.messenger_conversations.exists(),
         },
     })
 
@@ -28616,7 +28618,8 @@ def _photo_colour_guess(conv, offer):
         best_d, best_v = scored[0]
         second = scored[1][0] if len(scored) > 1 else 9
         sure = best_d <= 0.35 and (second - best_d) >= 0.15
-        out.append((op.product.name, best_v.color_label or best_v.color_name, sure))
+        out.append((op.product.name, best_v.color_label or best_v.color_name, sure,
+                    op.product_id, best_v.id))
     return out
 
 
@@ -28679,10 +28682,14 @@ def _luna_fill_proposal(order, conv):
         colour_in = (it.get("color") or "").strip()
         size_in = (it.get("size") or "").strip()
         colours = []
+        _vmap = {}        # product_id -> variant_id (for the 🤖 Remplir button)
+        _photo_unsure = False
         if offer is not None and colour_in:
             try:
                 for op in offer.products.all():
                     v = _resolve_variant_colour(op.product, colour_in)
+                    if v is not None:
+                        _vmap[op.product_id] = v.id
                     colours.append("%s → %s" % (op.product.name,
                                                 (v.color_label or v.color_name) if v
                                                 else "couleur « %s » introuvable" % colour_in))
@@ -28692,11 +28699,18 @@ def _luna_fill_proposal(order, conv):
         colour_photo = []
         if offer is not None and not colour_in:
             try:
-                colour_photo = ["%s → %s%s" % (pn, lbl, "" if sure else " (pas sûr)")
-                                for pn, lbl, sure in _photo_colour_guess(conv, offer)]
+                for pn, lbl, sure, _pid, _vid in _photo_colour_guess(conv, offer):
+                    colour_photo.append("%s → %s%s" % (pn, lbl, "" if sure else " (pas sûr)"))
+                    _vmap[_pid] = _vid
+                    if not sure:
+                        _photo_unsure = True
             except Exception:
                 colour_photo = []
         out.append({
+            "_offer_id": offer.id if offer is not None else None,
+            "_variants": _vmap,
+            "_photo_unsure": _photo_unsure,
+            "_is_test": bool(_test_price),
             "colour_from_photo": colour_photo,
             "luna_read": pname or "—",
             "offer": (offer.name if offer is not None
@@ -28711,6 +28725,77 @@ def _luna_fill_proposal(order, conv):
             "source": src,
         })
     return out
+
+
+@login_required(login_url="/login/")
+def api_order_luna_fill(request, pk):
+    """« 🤖 Remplir » (owner 2026-12-15): luna's proposal for a Facebook /
+    Instagram order, in the SAME shape as the edit form's articles
+    (modalOffers). Writes NOTHING — the employee checks it in the articles
+    window and saves as usual. `check` = what to verify."""
+    if not _orders_role_check(request):
+        return JsonResponse({"status": "error", "message": "Accès refusé."}, status=403)
+    from .models import Order, MessengerConversation as _MC
+    order = Order.objects.filter(pk=pk).select_related("sales_page").first()
+    if order is None:
+        return JsonResponse({"status": "error", "message": "Commande introuvable."}, status=404)
+    conv = _MC.objects.filter(pending_order=order).order_by("-id").first()
+    if conv is None:
+        return JsonResponse({"status": "error",
+                             "message": "Pas de conversation Facebook / Instagram liée."})
+    try:
+        items = _luna_fill_proposal(order, conv)
+    except Exception as e:
+        return JsonResponse({"status": "error", "message": "luna : %s" % str(e)[:120]})
+    from .models import Offer
+    offers, check = [], []
+    names = []
+    for it in items:
+        oid = it.get("_offer_id")
+        nm = it.get("offer") or it.get("luna_read") or "?"
+        if it.get("_is_test"):
+            check.append("%s : produit en TEST — à ajouter à la main" % nm)
+            continue
+        if not oid:
+            check.append("« %s » : produit pas trouvé dans le catalogue" % nm)
+            continue
+        offer = Offer.objects.filter(pk=oid).first()
+        if offer is None:
+            continue
+        size = (it.get("size_said") or "").strip()
+        if size in ("", "—"):
+            size = ""
+            check.append("%s : taille pas donnée" % offer.name)
+        elif it.get("size_ok") is False:
+            check.append("%s : « %s » n'est pas une vraie taille" % (offer.name, size))
+            size = ""
+        vmap = {int(k): v for k, v in (it.get("_variants") or {}).items()}
+        ops = list(offer.products.all())
+        if not vmap:
+            check.append("%s : couleur pas donnée" % offer.name)
+        elif it.get("_photo_unsure"):
+            check.append("%s : couleur lue sur la photo, PAS SÛRE — vérifiez" % offer.name)
+        elif (it.get("colour_said") or "—") == "—":
+            check.append("%s : couleur lue sur la photo du client — vérifiez" % offer.name)
+        qty = int(it.get("qty") or 1)
+        if qty > 1:
+            check.append("%s : quantité %d — vérifiez" % (offer.name, qty))
+        for _ in range(max(1, min(qty, 5))):
+            offers.append({
+                "offer_id": offer.id, "quantity": 1, "use_all": False,
+                "products": [{
+                    "offer_product_id": op.id, "product_id": op.product_id,
+                    "variant_id": vmap.get(op.product_id),
+                    "size": (_undisp_size(size) if size and vmap.get(op.product_id) else ""),
+                    "quantity": op.quantity,
+                } for op in ops],
+            })
+        names.append(offer.name)
+    if len(items) >= 2 and any(i.get("_is_test") for i in items):
+        check.append("plusieurs articles dont un produit en test (pack avec sneakers ?) "
+                     "— vérifiez le prix")
+    return JsonResponse({"status": "ok", "offers": offers, "check": check,
+                         "names": names})
 
 
 @login_required(login_url="/login/")
