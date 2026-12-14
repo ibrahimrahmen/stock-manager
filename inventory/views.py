@@ -26000,6 +26000,16 @@ def api_order_draft_get(request, pk):
             "return_items_count": order.return_items.count() if order.exchange_of_id else 0,
             # from a Facebook / Instagram chat -> « 🤖 Remplir » button
             "has_chat": order.messenger_conversations.exists(),
+            # the row redrawn after « Modifier » keeps its Messenger / IG icon
+            # (owner 2026-12-15: the icon disappeared after editing)
+            "dm_platform": ((order.messenger_conversations.order_by("id")
+                             .values_list("platform", flat=True).first() or "messenger")
+                            if order.messenger_conversations.exists() else ""),
+            # ...and its yellow notes
+            "status_note": order.status_note or "",
+            "status_note_at": (order.status_note_at.strftime("%d/%m %H:%M")
+                               if order.status_note_at else ""),
+            "note_entries": order.note_entries(),
         },
     })
 
