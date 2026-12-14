@@ -3547,7 +3547,9 @@ def _delayed_price_autoreply(conv_id, page_id, sender_id, platform=""):
                                              or not _vo.sales_pages.exists())
                             except Exception:
                                 _not_here = False
-                        _op = (_other_social_page_price(_vo, _pg)
+                        # (owner 2026-12-14: any OTHER page's price, the
+                        # website included — not only our FB/IG pages)
+                        _op = (_other_page_price_any(_vo, _pg)
                                if _not_here else None)
                         if _op is not None:
                             _ans = "%s %s Dt + %s dt livraison" % (
@@ -8328,6 +8330,37 @@ def _other_social_page_price(offer, sales_page):
         if len(prices) != 1:
             return None
         return prices.pop()
+    except Exception:
+        return None
+
+
+def _other_page_price_any(offer, sales_page):
+    """Owner's rule (2026-12-14, Abir Ibrahim / « Nk aloucha »): a product the
+    photo surely recognised but that is NOT on this page -> quote the price of
+    the OTHER page that sells it. Our FB/IG pages first; otherwise ANY active
+    page (website / shop). Several different prices -> the most common one (tie:
+    the highest). None only when it is filed under no page at all."""
+    p = _other_social_page_price(offer, sales_page)
+    if p is not None:
+        return p
+    try:
+        here = getattr(sales_page, "id", None)
+        prices = []
+        for pg in offer.sales_pages.all():
+            if pg.id == here or not getattr(pg, "is_active", True):
+                continue
+            try:
+                v = offer.price_for_page(pg)
+            except Exception:
+                v = None
+            if v is not None and v > 0:
+                prices.append(v)
+        if not prices:
+            return None
+        from collections import Counter
+        cnt = Counter(prices)
+        top = max(cnt.values())
+        return max(v for v, n in cnt.items() if n == top)
     except Exception:
         return None
 
