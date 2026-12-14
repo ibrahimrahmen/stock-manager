@@ -3615,7 +3615,18 @@ def _delayed_price_autoreply(conv_id, page_id, sender_id, platform=""):
                         _core = _norm_reply(_tr.get("reply") or "")[:60]
                         # Not when he just sent a PHOTO/VIDEO: luna can't see it
                         # and would just confirm the old price for another item.
-                        if _core and not any(_burst_new_media(_c)) and any(
+                        # EXCEPT when the photo itself was recognised (sure) as
+                        # the very product we already quoted — same line = same
+                        # item: his words (« 9sira ? ») are the real question
+                        # (nasnouss7 2026-12-14: screenshot + « 9sira ? » got
+                        # the robe's price a 2nd time).
+                        _same_item_photo = (
+                            _by in ("fingerprint", "test")
+                            or (_by == "vision" and _vision_ok)) and bool(
+                            _tr.get("identified_product") or _by == "test") and (
+                            _burst_has_words(_c)) and not _burst_is_price_ask(_c)
+                        if _core and (not any(_burst_new_media(_c))
+                                      or _same_item_photo) and any(
                                 _core in _norm_reply(_pm.get("text") or "")
                                 for _pm in msgs[-40:]
                                 if _pm.get("from") == "page"
@@ -4319,6 +4330,26 @@ def _ig_post_owner(caption):
     import re as _re
     m = _re.search(r"comments?\s*[-–]\s*([A-Za-z0-9._]{2,30})\s", caption or "")
     return (m.group(1).lower() if m else "")
+
+
+def _burst_is_price_ask(conv):
+    """His latest words ask the PRICE (« 9adeh ? », « prix », « بقداش »)."""
+    import re as _re
+    try:
+        bt, _ = _customer_burst_text(conv)
+    except Exception:
+        return False
+    low = " ".join((bt or "").lower().split())
+    for k in _PRICE_QUESTION_KWS:
+        k = (k or "").strip().lower()
+        if not k:
+            continue
+        if _re.match(r"[a-z0-9]", k):
+            if _re.search(r"(?<![a-z0-9])" + _re.escape(k) + r"(?![a-z])", low):
+                return True
+        elif k in low:
+            return True
+    return False
 
 
 def _burst_has_words(conv):
