@@ -16298,6 +16298,31 @@ def _ai_intent_from_cache(conv):
     return None
 
 
+_DISCOUNT_RE = None
+
+
+def _is_discount_ask(text):
+    """The customer asks for a DISCOUNT / lower price (owner 2026-12-14: we
+    answer that the price is already a sale / promotion price). Whole words
+    only; « na9es » alone is NOT used (« fama 7aja na9sa » = something missing)."""
+    global _DISCOUNT_RE
+    import re as _re
+    if _DISCOUNT_RE is None:
+        _DISCOUNT_RE = _re.compile(
+            r"(?<![a-z؀-ۿ])(?:"
+            r"remise|réduction|reduction|rabais|discount|solde|soldes|"
+            r"ta5fi?dh|takhfi?dh|"
+            r"na9e?s(?:li|ilna|lna)|n9e?s(?:li|lna)|na9as(?:li|lna)|"
+            r"na9es\s+(?:chwaya|chouaya|ch?wey|chwy)|n9es\s+(?:chwaya|chouaya)|"
+            r"a5er\s+(?:soum|prix|sem)|e5er\s+(?:soum|prix)|akher\s+(?:soum|prix)|"
+            r"dernier\s+prix|prix\s+final|last\s+price|"
+            r"تخفيض|تخفيضات|رميز|ريميز|صولد|سولد|"
+            r"نقصلي|نقصلنا|نقص\s*شوية|آخر\s*سوم|اخر\s*سوم"
+            r")(?![a-z؀-ۿ])")
+    t = " ".join((text or "").lower().split())
+    return bool(t and _DISCOUNT_RE.search(t))
+
+
 def _classify_intent(conv):
     """Decider. luna (the AI router) is the brain: her cached call wins whenever
     she ran (`if _ai: return _ai`). AROUND her are a few DETERMINISTIC safety nets
@@ -16357,6 +16382,15 @@ def _classify_intent(conv):
         if (not _ai_ph) or _ai_ph[0] not in ("delivery", "exchange",
                                              "feedback", "modify"):
             return ("price", "🏷️ prix")
+    # DISCOUNT ask (« famma remise ? », « na9esli chwaya », « تخفيض ») -> luna
+    # libre, whose rule REMISE says the price is already a promotion price
+    # (owner 2026-12-14). Before the price nets, or « remise 9adeh ? » would
+    # just get the price again.
+    try:
+        if _is_discount_ask(text):
+            return ("other", "💸 remise")
+    except Exception:
+        pass
     # OPEN-BEFORE-PAYING ("n7l l colis 9bl ma n5alles ?") -> the FAQ reassurance,
     # NEVER the delivery date. Odd spellings used to miss the keyword list and get
     # misrouted, so catch it deterministically here (free, before the AI).
@@ -16692,6 +16726,17 @@ def _ai_fallback_brain(conv, page=None, model=None, free=False):
         "produit s'il est dans tes données), pas de gratuit ni de remise, et "
         "s'il le veut il envoie sa taille, son adresse et son numéro. Ne promets "
         "rien, ne t'excuse pas, ne le passe pas à l'équipe (needs_human=false). "
+        "REMISE (règle du patron 2026-12-14) : si le client demande une REMISE / "
+        "réduction / « a5er soum » / un prix plus bas SANS proposer un montant "
+        "précis (« famma remise ? », « na9esli chwaya », « تخفيض ؟ »), réponds "
+        "TOI-MÊME (needs_human=false), gentil et court : le prix est DÉJÀ un prix "
+        "de promotion / soldes, on ne peut pas descendre plus bas (cite le prix "
+        "du produit s'il est dans tes données), puis invite-le à commander "
+        "(taille, adresse, numéro — seulement ce qui manque). Ex. « Hedha deja "
+        "prix promo 🤍 ma najmouch n9esou akther. Ken t7eb ab3athelna taille, "
+        "adresse w noumrou ». N'invente jamais une autre promo, un code ou un "
+        "pourcentage. S'il propose un MONTANT précis, c'est le MARCHANDAGE "
+        "(règle plus haut : l'équipe). "
         "APPEL PROMIS PAS REÇU : si le client dit qu'on ne l'a TOUJOURS PAS "
         "appelé (« ltaw ma kalmtounich », « ma kalmni 7ad », « mazeltou ma "
         "kalmtounich », « حتى حد ما كلمني », « ما كلمتونيش ») — ou même sans "
