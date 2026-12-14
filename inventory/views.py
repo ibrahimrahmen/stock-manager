@@ -28541,6 +28541,85 @@ def api_debug_converty_raw(request):
                         json_dumps_params={"ensure_ascii": False})
 
 
+def _dominant_colour(img_source):
+    """Main colour (r, g, b) of the CENTRE of an image (the garment, not the
+    background): centre crop -> 6-colour palette -> the most frequent one.
+    img_source: path or bytes. None on failure."""
+    try:
+        from PIL import Image as _I
+        import io as _io
+        im = (_I.open(_io.BytesIO(img_source)) if isinstance(img_source, (bytes, bytearray))
+              else _I.open(img_source)).convert("RGB")
+        w, h = im.size
+        im = im.crop((int(w * 0.3), int(h * 0.25), int(w * 0.7), int(h * 0.75)))
+        im.thumbnail((80, 80))
+        q = im.quantize(colors=6)
+        pal = q.getpalette()
+        counts = sorted(q.getcolors() or [], reverse=True)
+        if not counts:
+            return None
+        idx = counts[0][1]
+        return tuple(pal[idx * 3: idx * 3 + 3])
+    except Exception:
+        return None
+
+
+def _colour_dist(a, b):
+    import colorsys
+    ha, sa, va = colorsys.rgb_to_hsv(*[x / 255.0 for x in a])
+    hb, sb, vb = colorsys.rgb_to_hsv(*[x / 255.0 for x in b])
+    dh = min(abs(ha - hb), 1 - abs(ha - hb))
+    # hue only matters when both are coloured (not black/white/grey)
+    w = min(sa, sb) * min(va, vb)
+    return (dh * 2.0 * w) + abs(sa - sb) * 0.6 + abs(va - vb) * 1.0
+
+
+def _photo_colour_guess(conv, offer):
+    """The COLOUR of the customer's photo among the offer's real colours
+    (38874 2026-12-15: blue picture, « bleu » never typed -> no colour).
+    Compares the garment's main colour with each colour variant's photo.
+    Returns [(product name, colour label, sure: bool)]."""
+    out = []
+    if offer is None:
+        return out
+    urls = []
+    for m in reversed(conv.messages or []):
+        if m.get("from") == "user":
+            for u in (m.get("images") or []):
+                if u and u != "local" and u not in urls:
+                    urls.append(u)
+        if len(urls) >= 2:
+            break
+    cust = None
+    for u in urls:
+        b = _download_image_bytes(u)
+        if b:
+            cust = _dominant_colour(b)
+            if cust:
+                break
+    if not cust:
+        return out
+    for op in offer.products.all():
+        scored = []
+        for v in op.product.variants.all():
+            if not v.image:
+                continue
+            try:
+                vc = _dominant_colour(v.image.path)
+            except Exception:
+                vc = None
+            if vc:
+                scored.append((_colour_dist(cust, vc), v))
+        if not scored:
+            continue
+        scored.sort(key=lambda t: t[0])
+        best_d, best_v = scored[0]
+        second = scored[1][0] if len(scored) > 1 else 9
+        sure = best_d <= 0.35 and (second - best_d) >= 0.15
+        out.append((op.product.name, best_v.color_label or best_v.color_name, sure))
+    return out
+
+
 def _luna_fill_proposal(order, conv):
     """What luna WOULD put in a DM order's articles (owner 2026-12-15 preview,
     nothing written): her chat extraction (conv.extracted items: product /
@@ -28584,6 +28663,19 @@ def _luna_fill_proposal(order, conv):
             if _co2 is not None and (not pname or pname.lower() in ctx_name.lower()
                                      or len(pname) <= 12):
                 offer, src = _co2, src + " → " + ctx_from
+        _test_price = None
+        if offer is None and pname:
+            # a TEST product (not an offer yet): name + its sheet price
+            try:
+                from .models import ProductTest as _PTp
+                _ptp = _PTp.objects.filter(
+                    name__iexact=pname.replace("🧪 ", "").strip(),
+                    status__in=(_PTp.TESTING, _PTp.PRODUCTION)).first()
+                if _ptp is not None:
+                    pname = "🧪 " + _ptp.name
+                    _test_price = str(_ptp.price) if _ptp.price else "pas de prix sur la fiche"
+            except Exception:
+                pass
         colour_in = (it.get("color") or "").strip()
         size_in = (it.get("size") or "").strip()
         colours = []
@@ -28596,11 +28688,21 @@ def _luna_fill_proposal(order, conv):
                                                 else "couleur « %s » introuvable" % colour_in))
             except Exception:
                 pass
+        # colour NOT written -> read it from the customer's photo
+        colour_photo = []
+        if offer is not None and not colour_in:
+            try:
+                colour_photo = ["%s → %s%s" % (pn, lbl, "" if sure else " (pas sûr)")
+                                for pn, lbl, sure in _photo_colour_guess(conv, offer)]
+            except Exception:
+                colour_photo = []
         out.append({
+            "colour_from_photo": colour_photo,
             "luna_read": pname or "—",
-            "offer": offer.name if offer is not None else None,
+            "offer": (offer.name if offer is not None
+                      else (pname if _test_price else None)),
             "price_on_order_page": (str(offer.price_for_page(order.sales_page))
-                                    if offer is not None else None),
+                                    if offer is not None else _test_price),
             "colour_said": colour_in or "—",
             "colour_in_stock": colours or (["—"] if not colour_in else []),
             "size_said": size_in or "—",
