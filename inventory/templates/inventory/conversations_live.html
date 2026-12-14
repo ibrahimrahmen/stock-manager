@@ -504,6 +504,7 @@ function card(r){
 // Never stack refreshes: when the server is slow, a new load every 10 s on top
 // of the unfinished one piled requests up and slowed the whole app (2026-12-14).
 let _loading=false;
+let _lastWallHtml='';
 async function load(){
   if(_loading) return;
   _loading=true;
@@ -532,7 +533,12 @@ async function load(){
     document.querySelectorAll('.cvm').forEach(el=>{
       pos[el.dataset.id]={top:el.scrollTop, bottom:(el.scrollHeight-el.scrollTop-el.clientHeight<40)};
     });
-    wall.innerHTML = j.rows.length ? j.rows.map(card).join('') : '<div class="empty">Aucune conversation en cours 👋</div>';
+    // Redraw ONLY when something really changed (2026-12-14: rebuilding every
+    // card every 10 s made the wall flicker / jump under the team's eyes).
+    const _html = j.rows.length ? j.rows.map(card).join('') : '<div class="empty">Aucune conversation en cours 👋</div>';
+    if(_html===_lastWallHtml && wall.innerHTML) return;
+    _lastWallHtml=_html;
+    wall.innerHTML = _html;
     // restore / stick to bottom so new messages appear in place
     document.querySelectorAll('.cvm').forEach(el=>{
       const p=pos[el.dataset.id];

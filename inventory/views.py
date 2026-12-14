@@ -17870,6 +17870,7 @@ def api_conversations_live(request):
         except Exception:
             pass
     now = _tz.now()
+    _sortk = {}
     # Pass 1 (cheap): keep chats either WAITING on us, or answered in the last
     # 10 min. Waiting customers are ALWAYS kept, so a busy page (lots of newer
     # chats) can't push them off the wall. Then order waiting-first + recent.
@@ -17997,7 +17998,13 @@ def api_conversations_live(request):
         if (not waiting) and (_waiting_mode or (mins >= 10 and not _show_all)):
             continue
         kept.append((c, last, last_from, waiting, mins))
-    kept.sort(key=lambda x: (0 if x[3] else 1, x[4]))
+        _sortk[c.id] = -(_le or (c.updated_at.timestamp() if c.updated_at else 0))
+    # STABLE order (owner 2026-12-14: « the wall keeps changing places every 3-4
+    # sec »): sorting on whole MINUTES left many ties, settled by updated_at —
+    # which background saves (echoes, polls, reads) bump constantly, so cards
+    # kept swapping. Now: waiting first, then newest real message (exact
+    # second), then the chat id — a card only moves when a real message comes.
+    kept.sort(key=lambda x: (0 if x[3] else 1, _sortk.get(x[0].id, 0), -x[0].id))
     kept = kept[:_keepcap]
     rows = []
     for c, last, last_from, waiting, mins in kept:
