@@ -68,11 +68,46 @@ def _producer_allowed(path):
     return False
 
 
+SHOP_UTM_COOKIE = "shop_utm"
+_UTM_KEYS = ("utm_source", "utm_medium", "utm_campaign", "utm_id", "utm_term",
+             "utm_content", "fbclid")
+
+
+def _shop_utm_from_request(request):
+    """The ad link's utm_* (Meta campaign / adset / ad ids) when a customer
+    lands on the STOREFRONT from an ad — kept in a cookie so the order made a
+    few pages later still knows its ad (owner 2026-12-14)."""
+    try:
+        host = (request.get_host() or "").split(":")[0].lower()
+        if host not in SHOP_HOSTS and not request.path.startswith("/shop"):
+            return None
+        g = request.GET
+        if not (g.get("utm_campaign") or g.get("utm_id") or g.get("utm_content")):
+            return None
+        return {k: str(g.get(k))[:120] for k in _UTM_KEYS if g.get(k)}
+    except Exception:
+        return None
+
+
 class RoleAccessMiddleware:
     def __init__(self, get_response):
         self.get_response = get_response
 
     def __call__(self, request):
+        _utm = _shop_utm_from_request(request)
+        response = self._handle(request)
+        if _utm:
+            try:
+                import json as _json
+                # last ad clicked wins; 30 days like Meta's click attribution
+                response.set_cookie(SHOP_UTM_COOKIE, _json.dumps(_utm),
+                                    max_age=30 * 86400, samesite="Lax",
+                                    secure=request.is_secure(), httponly=True)
+            except Exception:
+                pass
+        return response
+
+    def _handle(self, request):
         # On a public storefront domain, use the clean store URL map (store at
         # the domain root, no admin login). Set before URL resolution runs.
         host = (request.get_host() or "").split(":")[0].lower()

@@ -24563,6 +24563,54 @@ def _resolve_variant_colour(product, chosen):
     return None
 
 
+def _apply_order_ad_attribution(order, utm, extra=None, save=True):
+    """Store the AD that brought a website order (Converty barats.tn / our
+    storefront): Meta's dynamic link params — utm_campaign (or utm_id) =
+    campaign id, utm_term = ad set id, utm_content = ad id, utm_source = fb/ig.
+    Never overwrites an ad already stored. Returns True when something was set."""
+    import json as _json
+    if order is None or not isinstance(utm, dict):
+        return False
+    u = {str(k).lower(): str(v).strip() for k, v in utm.items()
+         if v not in (None, "") and not isinstance(v, (dict, list))}
+    camp = (u.get("utm_campaign") or u.get("utm_id") or "")[:64]
+    adset = (u.get("utm_term") or "")[:64]
+    adid = (u.get("utm_content") or "")[:64]
+    if not (camp or adid):
+        return False
+    if getattr(order, "ad_campaign_id", "") or getattr(order, "ad_ad_id", ""):
+        return False
+    order.ad_campaign_id = camp
+    order.ad_adset_id = adset
+    order.ad_ad_id = adid
+    order.ad_source = (u.get("utm_source") or "")[:20]
+    try:
+        raw = {"utm": u}
+        if extra:
+            raw["extra"] = extra
+        order.ad_utm_raw = _json.dumps(raw, ensure_ascii=False, default=str)[:4000]
+    except Exception:
+        order.ad_utm_raw = ""
+    if save:
+        order.save(update_fields=["ad_campaign_id", "ad_adset_id", "ad_ad_id",
+                                  "ad_source", "ad_utm_raw"])
+    return True
+
+
+def _converty_ad_params(co):
+    """utm_* of a Converty order (landingParams), or {}."""
+    lp = (co or {}).get("landingParams")
+    if isinstance(lp, dict):
+        return lp
+    if isinstance(lp, str) and "utm_" in lp:
+        try:
+            from urllib.parse import parse_qsl
+            return dict(parse_qsl(lp.lstrip("?")))
+        except Exception:
+            return {}
+    return {}
+
+
 @csrf_exempt
 @require_POST
 def api_shop_order(request):
@@ -24681,6 +24729,18 @@ def api_shop_order(request):
             order.recalc_total()
     except Exception as e:
         return JsonResponse({"status": "error", "message": "Erreur: %s" % e}, status=400)
+    # The AD that brought him (utm_* kept in a cookie by the middleware when he
+    # landed from the ad link) — owner 2026-12-14.
+    try:
+        from .middleware import SHOP_UTM_COOKIE
+        _ck = request.COOKIES.get(SHOP_UTM_COOKIE) or ""
+        _utm = _json.loads(_ck) if _ck else {}
+        if not _utm and isinstance(data.get("utm"), dict):
+            _utm = data.get("utm")
+        if _utm:
+            _apply_order_ad_attribution(order, _utm)
+    except Exception:
+        pass
     # Server-side Purchase to Meta (CAPI), deduplicated with the browser pixel
     # via this shared event_id. Fire-and-forget; never blocks the response.
     event_id = "purchase.%d" % order.id
@@ -26755,6 +26815,16 @@ def ads_offers_dashboard(request):
                 return _cv.matched_ad_id
         return None
 
+    # WEBSITE orders that arrived WITH their ad link (Converty barats.tn / our
+    # storefront utm_*, owner 2026-12-14): exact per-campaign order count, shown
+    # next to the existing numbers as « 🔗 N ».
+    _camp_by_id = {}
+    for a in ads:
+        if (a.campaign_id or "").strip():
+            _camp_by_id[a.campaign_id.strip()] = a.id
+        if (a.campaign_name or "").strip():
+            _camp_by_id.setdefault(a.campaign_name.strip().lower(), a.id)
+    camp_link_orders = defaultdict(int)             # ad_id -> orders via ad link
     camp_orders = defaultdict(int)                  # ad_id -> units
     camp_rev = defaultdict(lambda: Decimal("0"))   # ad_id -> offer revenue
     camp_captured = defaultdict(int)               # ad_id -> units from DM capture (unlinked campaigns)
@@ -26766,6 +26836,14 @@ def ads_offers_dashboard(request):
     for o in st_orders:
         pid = o.sales_page_id
         _cap = "unset"
+        try:
+            _oc = (getattr(o, "ad_campaign_id", "") or "").strip()
+            if _oc:
+                _aid = _camp_by_id.get(_oc) or _camp_by_id.get(_oc.lower())
+                if _aid:
+                    camp_link_orders[_aid] += 1
+        except Exception:
+            pass
         for oo in o.order_offers.all():
             if not oo.offer_id:
                 continue
@@ -27003,7 +27081,8 @@ def ads_offers_dashboard(request):
         n = camp_orders.get(a.id, 0)
         rev = camp_rev.get(a.id, Decimal("0"))
         spend = a.spend or Decimal("0")
-        if not (spend > 0 or n > 0):
+        _nl = camp_link_orders.get(a.id, 0)
+        if not (spend > 0 or n > 0 or _nl > 0):
             continue  # hide campaigns with neither spend nor a captured order
         camp_rows.append({
             "ad": a,
@@ -27017,6 +27096,8 @@ def ads_offers_dashboard(request):
             "status": a.effective_status or "",
             # Units counted from Messenger capture (campaign not linked yet).
             "captured_orders": camp_captured.get(a.id, 0),
+            # Website orders that came WITH this campaign's ad link (utm).
+            "link_orders": _nl,
             # Meta's own purchase count for this campaign (pixel). The 📌 website
             # orders are capped by this, so showing it explains the number.
             "meta_purchases": int(getattr(a, "meta_purchases", 0) or 0),
@@ -28458,6 +28539,52 @@ def api_debug_converty_raw(request):
         })
     return JsonResponse({"http_status": st, "count": len(rows), "orders": out},
                         json_dumps_params={"ensure_ascii": False})
+
+
+@login_required(login_url="/login/")
+def api_converty_backfill_ads(request):
+    """Superuser: fill the AD (campaign / ad set / ad ids) of Converty orders
+    ALREADY imported, from Converty's order list (landingParams utm_*).
+    ?pages=N (default 30) pages of Converty's /orders. Never overwrites."""
+    if not request.user.is_superuser:
+        return JsonResponse({"error": "forbidden"}, status=403)
+    from .converty import get_valid_converty_token, _api_request
+    from .models import Order
+    token = get_valid_converty_token()
+    if not token:
+        return JsonResponse({"error": "no converty token"}, status=400)
+    try:
+        pages = max(1, min(200, int(request.GET.get("pages") or 30)))
+    except Exception:
+        pages = 30
+    seen, scanned, with_ad, filled, not_in_app = set(), 0, 0, 0, 0
+    last_status = None
+    for pg in range(1, pages + 1):
+        st, data = _api_request("GET", "/orders?page=%d" % pg, token)
+        last_status = st
+        rows = (data.get("data") if isinstance(data, dict) else None) or []
+        new_rows = [r for r in rows if isinstance(r, dict)
+                    and str(r.get("_id") or "") not in seen]
+        if not new_rows:
+            break  # end of the list (or pagination not supported)
+        for co in new_rows:
+            cid = str(co.get("_id") or "")
+            seen.add(cid)
+            scanned += 1
+            utm = _converty_ad_params(co)
+            if not utm:
+                continue
+            with_ad += 1
+            o = Order.objects.filter(converty_order_id=cid).first()
+            if o is None:
+                not_in_app += 1
+                continue
+            if _apply_order_ad_attribution(
+                    o, utm, extra={"adAttribution": co.get("adAttribution")}):
+                filled += 1
+    return JsonResponse({"status": "ok", "converty_http": last_status,
+                         "orders_scanned": scanned, "with_ad": with_ad,
+                         "filled_now": filled, "not_in_app": not_in_app})
 
 
 def _maybe_send_status_sms(order):

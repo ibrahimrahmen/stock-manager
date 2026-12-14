@@ -569,6 +569,20 @@ def api_converty_webhook(request):
         resp = _views._create_order_from_shopify_shaped_payload(
             shaped, source="converty", external_id=converty_id, request=request,
         )
+        # The AD that brought it (landingParams utm_* — campaign / ad set / ad
+        # ids) — owner 2026-12-14: « don't ignore it ».
+        try:
+            _utm = (_views._converty_ad_params(full_obj)
+                    or _views._converty_ad_params(order_obj))
+            if _utm:
+                _o = Order.objects.filter(converty_order_id=converty_id).first()
+                if _o is not None:
+                    _views._apply_order_ad_attribution(
+                        _o, _utm,
+                        extra={"adAttribution": full_obj.get("adAttribution")
+                               or order_obj.get("adAttribution")})
+        except Exception:
+            pass
         return JsonResponse({"success": True})
     except Exception as e:
         log_action(

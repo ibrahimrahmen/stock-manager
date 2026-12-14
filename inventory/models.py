@@ -750,6 +750,15 @@ class Order(models.Model):
     # Converty order _id (MongoDB ObjectId), used to push status changes back
     # to Converty (confirmed / rejected / delivered) and to dedupe webhooks.
     converty_order_id = models.CharField(max_length=64, blank=True, default="", db_index=True)
+    # ---- Ad that brought the order (website orders: Converty barats.tn and
+    # our own storefront) — Meta ids from the ad link's utm_* (owner 2026-12-14)
+    ad_campaign_id = models.CharField(max_length=64, blank=True, default="", db_index=True)
+    ad_adset_id = models.CharField(max_length=64, blank=True, default="")
+    ad_ad_id = models.CharField(max_length=64, blank=True, default="", db_index=True)
+    ad_source = models.CharField(max_length=20, blank=True, default="",
+                                 help_text="fb / ig / … (utm_source)")
+    ad_utm_raw = models.TextField(blank=True, default="",
+                                  help_text="utm_* / attribution reçus, pour vérifier")
     # ---- DM conversation (Messenger) -------------------------------------
     # Snapshot of the customer's chat, used by the team to verify a DM order
     # without leaving the app. Bulky text is PURGED after 10 days by a cron
