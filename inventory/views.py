@@ -4486,6 +4486,47 @@ _DEPLOY_ID = (os.environ.get("RAILWAY_DEPLOYMENT_ID", "").strip()
               or str(int(_PROCESS_START // 300)))
 
 
+def _watchdog_confirm_order(c, platform):
+    """Send the order confirmation NOW for a chat whose order is complete
+    (phone + address + size, still « non confirmée ») but never got it.
+    Same once-only guard as the webhook paths. True = sent."""
+    from django.core.cache import cache as _cc
+    from .models import Order
+    if getattr(c, "auto_replied", False) or not getattr(c, "pending_order_id", None):
+        return False
+    po = c.pending_order
+    if po is None or po.status != Order.NON_CONFIRMEE:
+        return False
+    if not ((getattr(po, "address", "") or "").strip()
+            or (getattr(po, "ville", "") or "").strip()
+            or getattr(po, "region_id", None)):
+        return False
+    _utext = " ".join((m.get("text") or "") for m in (c.messages or [])
+                      if m.get("from") == "user")
+    if not _extract_tn_phone(_utext) or not _order_has_size(c, po):
+        return False
+    if not _cc.add("confirm_sent:%s" % c.pk, 1, 3600):
+        return False
+    _conf = _order_confirm_tn(lang=_customer_lang(c))
+    if not _messenger_send_text(c.page_id, c.sender_id, _conf, platform):
+        _cc.delete("confirm_sent:%s" % c.pk)
+        return False
+    c.refresh_from_db()
+    c.auto_replied = True
+    mm = c.messages or []
+    mm.append({"from": "page", "text": _conf, "ts": "", "mid": "", "autoreply": True})
+    c.messages = mm
+    c.save(update_fields=["messages", "auto_replied", "updated_at"])
+    try:
+        _ptc = _conv_test_product(c, order=po)
+        if _ptc is not None:
+            _write_luna_note_on_order(po, _preorder_note(_ptc),
+                                      by="🤖 luna · précommande")
+    except Exception:
+        pass
+    return True
+
+
 def _reply_watchdog(max_convs=15, boot=False):
     """SAFETY NET (owner 2026-12-08, Bou Zayen: « N7el mahou lcolier 9bal ? » got
     NO reply and luna left no trace — her waiting background thread was most
@@ -4597,6 +4638,23 @@ def _reply_watchdog(max_convs=15, boot=False):
             if not _cc.add(_key, 1, 6 * 3600):
                 continue  # already relaunched once for this message
             _plat = "instagram" if c.platform == "instagram" else "messenger"
+            # His ORDER is complete (phone + address + size) but the « وصلنا
+            # طلبك » confirmation never went out — its waiting thread died
+            # (Ahmed Ahmed 2026-12-14: gave his number, nothing for 37 min).
+            # luna libre is the wrong tool here: send the confirmation itself.
+            try:
+                # only when his last message is order DATA (number, address,
+                # size) — a question needs a real answer, not « order received »
+                _is_data = bool(_extract_tn_phone(_lt)) or (
+                    "?" not in _lt and "؟" not in _lt and len(_lt) <= 40)
+                if _is_data and _watchdog_confirm_order(c, _plat):
+                    _brain_outcome(c.pk, "🐕 chien de garde : confirmation de "
+                                   "commande envoyée (message sans réponse depuis "
+                                   "%d min)" % int((now - mts) // 60))
+                    n += 1
+                    continue
+            except Exception:
+                pass
             # A forgotten PHOTO (often after a redeploy killed the photo
             # analysis — Ahmed Jouini 2026-12-10) needs the PRICE worker, which
             # can read images; luna libre can't and would only park it.
@@ -36314,6 +36372,18 @@ def api_messenger_webhook(request):
                                 _c = _MC.objects.filter(pk=cid).first()
                                 if not _c:
                                     return
+                                # The ORDER is created by the extraction that runs
+                                # right after this message (luna, up to ~20-40 s).
+                                # Deciding before it exists sent « send us your
+                                # address, size and colour » to a customer who had
+                                # just given everything (Ahmed Ahmed 2026-12-14).
+                                # Wait for it (max ~45 s) before deciding.
+                                if not _c.pending_order_id and not _c.auto_replied:
+                                    for _w in range(15):
+                                        _t.sleep(3)
+                                        _c.refresh_from_db()
+                                        if _c.pending_order_id or _c.auto_replied:
+                                            break
                                 if _c.auto_replied:
                                     # Order already confirmed, but the customer KEEPS
                                     # re-sending their info (they didn't get a clear
