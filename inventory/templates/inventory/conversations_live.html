@@ -298,16 +298,22 @@ function aiHtml(res){
   h+='</div>';
   return h;
 }
-wall.addEventListener('click', async (e)=>{
-  const btn=e.target.closest('.aibtn'); if(!btn) return;
+async function runAi(btn){
   const id=btn.dataset.aid;
   btn.disabled=true; btn.textContent='⏳ l\'IA réfléchit…';
   try{
     const r=await fetch('/api/ai-fallback-on-conv/'+id+'/',{credentials:'include'});
     const j=await r.json();
-    if(j.status==='ok'){ j.ai._id=id; aiAnswers[id]=j.ai; const _cv=btn.closest('.cv'); btn.outerHTML=aiHtml(j.ai); if(_cv) _cv.classList.add('exp'); }
+    if(j.status==='ok'){ j.ai._id=id; aiAnswers[id]=j.ai;
+      // the wall may have re-rendered meanwhile: update the CURRENT button
+      const cur=wall.querySelector('.aibtn[data-aid="'+id+'"]')||btn;
+      const _cv=cur.closest('.cv'); if(cur.isConnected) cur.outerHTML=aiHtml(j.ai); if(_cv) _cv.classList.add('exp'); }
     else { btn.textContent='❌ '+(j.message||'erreur'); btn.disabled=false; }
   }catch(err){ btn.textContent='❌ erreur réseau'; btn.disabled=false; }
+}
+wall.addEventListener('click', (e)=>{
+  const btn=e.target.closest('.aibtn'); if(!btn || btn.disabled) return;
+  runAi(btn);
 });
 const ACTION={price:'🏷️ agent prix',availability:'📦 agent dispo',
   exchange:'🔁 agent échange',delivery:'🚚 réponse délai',
@@ -495,7 +501,12 @@ function card(r){
     +'<div class="cvf">'+footer(r)+'</div>'+fbBar(r)+'</div>';
 }
 
+// Never stack refreshes: when the server is slow, a new load every 10 s on top
+// of the unfinished one piled requests up and slowed the whole app (2026-12-14).
+let _loading=false;
 async function load(){
+  if(_loading) return;
+  _loading=true;
   try{
     const _wait=document.getElementById('waiting').checked;
     let _all = _wait ? '?waiting=1' : (document.getElementById('showall').checked?'?all=1':'');
@@ -535,11 +546,27 @@ async function load(){
          && !aiAnswers[r.id] && !aiFired[r.id]
          && !(r.carousel && r.carousel.length)){
         aiFired[r.id]=1;
-        const b=wall.querySelector('.aibtn[data-aid="'+r.id+'"]');
-        if(b) b.click();
+        aiQueue.push(r.id);
       }
     });
+    pumpAi();
   }catch(e){}
+  finally{ _loading=false; }
+}
+
+// Automatic AI suggestions run ONE AT A TIME (2026-12-14): opening the wall in
+// the morning fired 20–30 slow AI requests at once and froze the whole app.
+const aiQueue=[]; let aiBusy=false;
+async function pumpAi(){
+  if(aiBusy) return;
+  const id=aiQueue.shift(); if(id===undefined) return;
+  aiBusy=true;
+  try{
+    const b=wall.querySelector('.aibtn[data-aid="'+id+'"]');
+    if(b && !b.disabled) await runAi(b);
+  }catch(e){}
+  aiBusy=false;
+  pumpAi();
 }
 
 // Click a card header -> open the FULL conversation history.
