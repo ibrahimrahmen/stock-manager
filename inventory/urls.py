@@ -20,6 +20,7 @@ urlpatterns = [
     path("statistiques/pages/", views.stats_pages, name="stats_pages"),
     path("api/debug/converty-raw/", views.api_debug_converty_raw, name="api_debug_converty_raw"),
     path("api/converty/backfill-ads/", views.api_converty_backfill_ads, name="api_converty_backfill_ads"),
+    path("api/orders/luna-fill-preview/", views.api_luna_fill_preview, name="api_luna_fill_preview"),
     path("api/debug/db-usage/", views.api_debug_db_usage, name="api_debug_db_usage"),
     path("api/debug/db-cleanup/", views.api_debug_db_cleanup, name="api_debug_db_cleanup"),
     path("statistiques/gouvernorats/", views.stats_gouvernorats, name="stats_gouvernorats"),

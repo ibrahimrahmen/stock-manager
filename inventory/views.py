@@ -28541,6 +28541,113 @@ def api_debug_converty_raw(request):
                         json_dumps_params={"ensure_ascii": False})
 
 
+def _luna_fill_proposal(order, conv):
+    """What luna WOULD put in a DM order's articles (owner 2026-12-15 preview,
+    nothing written): her chat extraction (conv.extracted items: product /
+    colour / size / qty) resolved to a real offer + colour + size; when she
+    named no product, the product the chat is about (photo identification /
+    ad / test product). Returns a list of dicts."""
+    out = []
+    ex = getattr(conv, "extracted", None) or {}
+    items = [it for it in (ex.get("items") or []) if isinstance(it, dict)]
+    ctx_name, ctx_from = "", ""
+    try:
+        if (getattr(conv, "identified_offer", "") or "").strip():
+            ctx_name, ctx_from = conv.identified_offer.strip(), "photo / chat"
+        else:
+            _co = _conv_context_offer(conv)
+            if _co is not None:
+                ctx_name, ctx_from = _co.name, "pub cliquée"
+            else:
+                _pt = _conv_test_product(conv)
+                if _pt is not None:
+                    ctx_name, ctx_from = "🧪 " + _pt.name, "produit en test"
+    except Exception:
+        pass
+    if not items and ctx_name:
+        items = [{"product": ctx_name, "size": "", "color": "", "qty": 1,
+                  "_from": ctx_from}]
+    for it in items:
+        pname = (it.get("product") or "").strip()
+        src = it.get("_from") or "extraction luna"
+        offer = _offer_by_name(pname.replace("🧪 ", ""))
+        if offer is None and pname:
+            try:
+                _nm, _cf = _match_offer_by_text(pname, _offers_data_for_conv(conv) or [])
+                if _nm and _cf:
+                    offer = _offer_by_name(_nm)
+            except Exception:
+                offer = None
+        if offer is None and ctx_name and not pname.startswith("🧪"):
+            # generic words (« ensemble », « hedha ») -> the chat's product
+            _co2 = _offer_by_name(ctx_name)
+            if _co2 is not None and (not pname or pname.lower() in ctx_name.lower()
+                                     or len(pname) <= 12):
+                offer, src = _co2, src + " → " + ctx_from
+        colour_in = (it.get("color") or "").strip()
+        size_in = (it.get("size") or "").strip()
+        colours = []
+        if offer is not None and colour_in:
+            try:
+                for op in offer.products.all():
+                    v = _resolve_variant_colour(op.product, colour_in)
+                    colours.append("%s → %s" % (op.product.name,
+                                                (v.color_label or v.color_name) if v
+                                                else "couleur « %s » introuvable" % colour_in))
+            except Exception:
+                pass
+        out.append({
+            "luna_read": pname or "—",
+            "offer": offer.name if offer is not None else None,
+            "price_on_order_page": (str(offer.price_for_page(order.sales_page))
+                                    if offer is not None else None),
+            "colour_said": colour_in or "—",
+            "colour_in_stock": colours or (["—"] if not colour_in else []),
+            "size_said": size_in or "—",
+            "size_ok": _is_real_size(size_in) if size_in else None,
+            "qty": int(it.get("qty") or 1) if str(it.get("qty") or "1").isdigit() else 1,
+            "source": src,
+        })
+    return out
+
+
+@login_required(login_url="/login/")
+def api_luna_fill_preview(request):
+    """Superuser, READ-ONLY: for the last N orders created from a Facebook /
+    Instagram chat, what luna would store as the order's articles."""
+    if not request.user.is_superuser:
+        return JsonResponse({"error": "forbidden"}, status=403)
+    from .models import Order, MessengerConversation as _MC
+    try:
+        n = max(1, min(50, int(request.GET.get("n") or 10)))
+    except Exception:
+        n = 10
+    rows = []
+    for o in (Order.objects.filter(messenger_conversations__isnull=False)
+              .distinct().order_by("-id")[:n]):
+        conv = _MC.objects.filter(pending_order=o).order_by("-id").first()
+        if conv is None:
+            continue
+        try:
+            now_art = _size_codes_to_letters((o.article_summary or "").strip())
+        except Exception:
+            now_art = ""
+        try:
+            prop = _luna_fill_proposal(o, conv)
+        except Exception as e:
+            prop = [{"error": str(e)[:150]}]
+        rows.append({
+            "order": o.id, "date": timezone.localtime(o.created_at).strftime("%d/%m %H:%M"),
+            "page": o.sales_page.name if o.sales_page_id else "",
+            "status": o.get_status_display(),
+            "articles_now": now_art.strip("—- ") or "(vide)",
+            "luna_would_store": prop,
+            "chat": conv.id,
+        })
+    return JsonResponse({"status": "ok", "orders": rows},
+                        json_dumps_params={"ensure_ascii": False})
+
+
 @login_required(login_url="/login/")
 def api_converty_backfill_ads(request):
     """Superuser: fill the AD (campaign / ad set / ad ids) of Converty orders
