@@ -3618,6 +3618,21 @@ def _delayed_price_autoreply(conv_id, page_id, sender_id, platform=""):
                             _ans = _pfx + _ans
                     except Exception:
                         pass
+                    # PRICE OF ONE PIECE of a SET (Tarek Ayachi 2026-12-14,
+                    # Ensemble Tactique ad: « والسروال وحده قداش ؟ » got the
+                    # set's 129 DT). Not the set price: luna answers from the
+                    # product's data (or hands it to the team with a note).
+                    try:
+                        if (_by in ("ad", "ad_text", "text", "fingerprint")
+                                and _asks_piece_of_set(_c, _tr.get("identified_product"))):
+                            _brain_outcome(conv_id, "prix : il demande le prix d'UNE "
+                                           "pièce de l'ensemble — luna répond "
+                                           "(pas le prix du set)")
+                            _delayed_brain_autoreply(conv_id, page_id, sender_id,
+                                                     platform, free=True, delay=0)
+                            return
+                    except Exception:
+                        pass
                     # ONE price per customer message: a photo + « 9adch » each
                     # spawn a worker, and both used to send (yassin___soui).
                     if not _price_claim(conv_id, msgs, _lu):
@@ -16578,6 +16593,56 @@ def _ai_intent_from_cache(conv):
     except Exception:
         pass
     return None
+
+
+_PIECE_WORDS = {
+    "pantalon": ("pantalon", "serwel", "sarwel", "srewel", "sroual", "sirwel",
+                 "jogging", "pants", "سروال", "سراول", "السروال"),
+    "veste": ("veste", "jacket", "jakit", "blouson", "جاكيت", "فيستة", "فاستة",
+              "الفيستة", "الجاكيت"),
+    "haut": ("pull", "sweat", "hoodie", "maryoul", "mariol", "t-shirt", "tshirt",
+             "مريول", "المريول", "بول", "سويت"),
+    "short": ("short", "شورت"),
+    "chaussures": ("espadrille", "espadrilles", "sbedri", "sbadri", "sabbat",
+                   "sabat", "basket", "sneakers", "صباط", "صبادري", "سبادري",
+                   "الصباط"),
+}
+
+
+def _asks_piece_of_set(conv, offer_name=""):
+    """The customer asks about ONE piece (« the trousers alone? ») of a SET
+    (ensemble / tenue / pack / 3 pièces) — not the set price."""
+    import re as _re
+    name = (offer_name or "").lower()
+    if not name:
+        try:
+            _co = _conv_context_offer(conv)
+            name = (getattr(_co, "name", "") or "").lower()
+            if (getattr(_co, "category", "") or "") == "ensemble":
+                name += " ensemble"
+        except Exception:
+            name = ""
+    if not any(k in name for k in ("ensemble", "tenue", "pack", "pieces", "pièces",
+                                   "3pcs", "2pcs", "set", "complet", "survet")):
+        return False
+    try:
+        bt, _ = _customer_burst_text(conv)
+    except Exception:
+        bt = ""
+    low = " ".join((bt or "").lower().split())
+    if not low:
+        return False
+    # Latin words may carry Tunisian prefixes: l / el / w / wel / bel (« wlserwel »)
+    pieces = set()
+    for kind, words in _PIECE_WORDS.items():
+        for w in words:
+            if _re.match(r"[a-z]", w):
+                if _re.search(r"(?<![a-z])(?:w?e?l|b?e?l|w)?" + _re.escape(w) + r"(?![a-z])", low):
+                    pieces.add(kind)
+            elif w in low:
+                pieces.add(kind)
+    # several pieces named = describing the set (« veste w serwel w pull 99 ? »)
+    return len(pieces) == 1
 
 
 def _is_job_or_service_offer(text):
