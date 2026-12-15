@@ -26844,8 +26844,14 @@ def ads_offers_dashboard(request):
         _tz = _zi.ZoneInfo("Africa/Tunis")
     except Exception:
         _tz = timezone.get_current_timezone()
-    _win_start, _ = _business_day_bounds(start, _tz)
-    _, _win_end = _business_day_bounds(end, _tz)
+    # CALENDAR day, midnight -> midnight (Tunis), like Meta's spend for that
+    # same day (owner 2026-12-15) — not the 17:00 -> 17:00 business day of
+    # the statistics pages, which mixed yesterday evening's orders with
+    # today's spend.
+    import datetime as _dtw
+    _win_start = timezone.make_aware(_dtw.datetime.combine(start, _dtw.time(0, 0)), _tz)
+    _win_end = timezone.make_aware(
+        _dtw.datetime.combine(end + _dtw.timedelta(days=1), _dtw.time(0, 0)), _tz)
     st_orders = (Order.objects
                  .filter(created_at__gte=_win_start, created_at__lt=_win_end,
                          sent_to_test__isnull=True)
