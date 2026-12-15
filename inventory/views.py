@@ -28487,12 +28487,111 @@ def api_shopify_webhook_order_created(request):
         return JsonResponse({"status": "error", "message": "Payload JSON invalide."}, status=400)
 
     shopify_order_id = str(payload.get("id") or "")
-    return _create_order_from_shopify_shaped_payload(
+    resp = _create_order_from_shopify_shaped_payload(
         payload,
         source="shopify",
         external_id=shopify_order_id,
         request=request,
     )
+    # The AD that brought it (barats.tn on Shopify): the ad link's utm_* are in
+    # the order's landing_site (owner 2026-12-15: Barats.tn campaigns showed 0)
+    try:
+        _utm = _shopify_ad_params(payload)
+        if _utm and shopify_order_id:
+            _o = (Order.objects.filter(notes__contains="shopify_order_id=%s" % shopify_order_id)
+                  .order_by("-id").first())
+            if _o is not None:
+                _apply_order_ad_attribution(
+                    _o, _utm, extra={"landing_site": (payload.get("landing_site") or "")[:500]})
+    except Exception:
+        pass
+    return resp
+
+
+def _shopify_ad_params(so):
+    """utm_* of a Shopify order: from its landing_site (the URL the customer
+    first landed on), else landing_site_ref / note_attributes. {} if none."""
+    from urllib.parse import urlsplit, parse_qsl
+    out = {}
+    for key in ("landing_site", "landing_site_ref"):
+        v = (so or {}).get(key) or ""
+        if "utm_" in v or "fbclid" in v:
+            try:
+                q = urlsplit(v if "://" in v else "https://x" + (v if v.startswith("/") else "/" + v)).query
+                for k, val in parse_qsl(q):
+                    if k.lower().startswith("utm_") or k.lower() == "fbclid":
+                        out.setdefault(k.lower(), val)
+            except Exception:
+                pass
+    for na in ((so or {}).get("note_attributes") or []):
+        try:
+            k = str(na.get("name") or "").lower()
+            if k.startswith("utm_"):
+                out.setdefault(k, str(na.get("value") or ""))
+        except Exception:
+            pass
+    return out
+
+
+@login_required(login_url="/login/")
+def api_shopify_backfill_ads(request):
+    """Superuser: fill the AD of recent Shopify (barats.tn) orders from their
+    landing_site utm_*. ?days=N (default 7). Never overwrites. Also tells how
+    many Shopify orders carry an ad link at all."""
+    if not request.user.is_superuser:
+        return JsonResponse({"error": "forbidden"}, status=403)
+    import urllib.request as _ur
+    from datetime import timedelta as _td
+    from .models import Order
+    domain = _cfg("SHOPIFY_SHOP_DOMAIN", "").strip()
+    token, err = _shopify_get_access_token()
+    if not token:
+        token = _cfg("SHOPIFY_ADMIN_API_TOKEN", "").strip()
+    if not (domain and token):
+        return JsonResponse({"error": err or "Shopify non configuré"}, status=400)
+    try:
+        days = max(1, min(60, int(request.GET.get("days") or 7)))
+    except Exception:
+        days = 7
+    since = (timezone.now() - _td(days=days)).strftime("%Y-%m-%dT%H:%M:%S%z")
+    url = ("https://%s/admin/api/2024-10/orders.json?status=any&limit=250"
+           "&fields=id,landing_site,landing_site_ref,referring_site,note_attributes,created_at"
+           "&created_at_min=%s" % (domain, since))
+    scanned = with_ad = with_fbclid_only = filled = not_in_app = 0
+    pages = 0
+    while url and pages < 20:
+        pages += 1
+        req = _ur.Request(url, headers={"X-Shopify-Access-Token": token})
+        try:
+            with _ur.urlopen(req, timeout=20) as r:
+                data = json.loads(r.read().decode("utf-8", "replace"))
+                link = r.headers.get("Link") or ""
+        except Exception as e:
+            return JsonResponse({"error": "Shopify: %s" % str(e)[:150], "scanned": scanned})
+        for so in data.get("orders") or []:
+            scanned += 1
+            utm = _shopify_ad_params(so)
+            if not (utm.get("utm_campaign") or utm.get("utm_id") or utm.get("utm_content")):
+                if utm.get("fbclid"):
+                    with_fbclid_only += 1
+                continue
+            with_ad += 1
+            o = (Order.objects.filter(notes__contains="shopify_order_id=%s" % so.get("id"))
+                 .order_by("-id").first())
+            if o is None:
+                not_in_app += 1
+                continue
+            if _apply_order_ad_attribution(
+                    o, utm, extra={"landing_site": (so.get("landing_site") or "")[:500]}):
+                filled += 1
+        url = ""
+        for part in link.split(","):
+            if 'rel="next"' in part:
+                url = part[part.find("<") + 1:part.find(">")]
+    return JsonResponse({"status": "ok", "days": days, "shopify_orders_scanned": scanned,
+                         "with_ad_link": with_ad,
+                         "from_facebook_but_no_campaign_info": with_fbclid_only,
+                         "filled_now": filled, "not_in_app": not_in_app})
 
 
 @login_required(login_url="/login/")
