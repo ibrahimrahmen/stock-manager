@@ -24659,6 +24659,53 @@ def _apply_order_ad_attribution(order, utm, extra=None, save=True):
     return True
 
 
+def _conv_ad_campaign(conv):
+    """The Meta CAMPAIGN (Ad row) a Messenger / Instagram chat came from: the
+    ad referral Meta sends with the first message (matched_ad, or the campaign
+    name resolved from the ad id). None = organic (no ad click: a story reply,
+    a shared post, a comment, or he just wrote to the page)."""
+    from .models import Ad
+    try:
+        if getattr(conv, "matched_ad_id", None):
+            a = conv.matched_ad
+            if a is not None:
+                return a
+    except Exception:
+        pass
+    for nm in ((getattr(conv, "source_campaign_name", "") or "").strip(),
+               (getattr(conv, "source_campaign", "") or "").strip()):
+        if nm:
+            a = Ad.objects.filter(campaign_name__iexact=nm).first()
+            if a is not None:
+                return a
+    return None
+
+
+def _apply_dm_ad_attribution(order, conv, save=True):
+    """Store on a CHAT order the campaign / ad it came from (or mark it
+    organic). Never overwrites an ad already stored. Returns 'ad', 'organic'
+    or ''."""
+    if order is None or conv is None:
+        return ""
+    if (getattr(order, "ad_campaign_id", "") or "").strip():
+        return ""
+    plat = "instagram" if getattr(conv, "platform", "") == "instagram" else "messenger"
+    a = _conv_ad_campaign(conv)
+    if a is not None and (a.campaign_id or a.campaign_name):
+        _apply_order_ad_attribution(order, {
+            "utm_campaign": (a.campaign_id or a.campaign_name),
+            "utm_content": (getattr(conv, "source_ad_id", "") or ""),
+            "utm_source": plat,
+        }, extra={"from": "chat", "campaign_name": a.campaign_name,
+                  "conv": getattr(conv, "pk", None)}, save=save)
+        return "ad"
+    if not (getattr(order, "ad_source", "") or "").strip():
+        order.ad_source = "%s_organic" % plat
+        if save:
+            order.save(update_fields=["ad_source"])
+    return "organic"
+
+
 def _converty_ad_params(co):
     """utm_* of a Converty order (landingParams), or {}."""
     lp = (co or {}).get("landingParams")
@@ -26982,6 +27029,30 @@ def ads_offers_dashboard(request):
                 web_org_n += 1
                 web_org_rev += _net
             continue
+        # --- CHAT order (Messenger / Instagram): the ad its chat came from
+        # decides (stored on the order, else read from the chat now), 1 order
+        # = 1, real total; no ad -> Organique (owner 2026-12-15, same rules as
+        # the website). Orders typed by the team with no chat keep the old
+        # offer-based estimate below.
+        _chats = list(o.messenger_conversations.all())
+        if _chats:
+            if o.status in _RET_LIKE or getattr(o, "exchange_of_id", None):
+                continue
+            _net = (o.total or Decimal("0")) - (o.delivery_fee or Decimal("0"))
+            _cid = _aid
+            if not _cid:
+                try:
+                    _cid = _captured_ad(o)
+                except Exception:
+                    _cid = None
+            if _cid and _cid in ad_ids_visible:
+                camp_orders[_cid] += 1
+                camp_rev[_cid] += _net
+                camp_captured[_cid] += 1
+            else:
+                organic_orders += 1
+                organic_rev += _net
+            continue
         for oo in o.order_offers.all():
             if not oo.offer_id:
                 continue
@@ -28601,6 +28672,35 @@ def _shopify_ad_params(so):
         except Exception:
             pass
     return out
+
+
+@login_required(login_url="/login/")
+def api_backfill_dm_ads(request):
+    """Superuser: link recent CHAT orders (Messenger / Instagram) to the ad
+    campaign their chat came from, or mark them organic. ?days=30.
+    Never overwrites."""
+    if not request.user.is_superuser:
+        return JsonResponse({"error": "forbidden"}, status=403)
+    from datetime import timedelta as _td
+    from .models import Order, MessengerConversation as _MC
+    try:
+        days = max(1, min(120, int(request.GET.get("days") or 30)))
+    except Exception:
+        days = 30
+    n_ad = n_org = n_skip = 0
+    for o in (Order.objects.filter(created_at__gte=timezone.now() - _td(days=days),
+                                   messenger_conversations__isnull=False)
+              .distinct()):
+        conv = _MC.objects.filter(pending_order=o).order_by("id").first()
+        r = _apply_dm_ad_attribution(o, conv)
+        if r == "ad":
+            n_ad += 1
+        elif r == "organic":
+            n_org += 1
+        else:
+            n_skip += 1
+    return JsonResponse({"status": "ok", "days": days, "linked_to_an_ad": n_ad,
+                         "organic": n_org, "already_had_an_ad": n_skip})
 
 
 @login_required(login_url="/login/")
@@ -40137,6 +40237,11 @@ def _try_extract_and_create_pending(conv, skip_gemini=False, pre_data=None):
                 pass
             conv.pending_order = order
             conv.status = MessengerConversation.EXTRACTED
+            # The AD the customer came from (owner 2026-12-15) — or organic.
+            try:
+                _apply_dm_ad_attribution(order, conv)
+            except Exception:
+                pass
             # Gemini-independent: match offers directly from the chat text so a
             # mention like "pull camo" adds the offer even if Gemini returned {}.
             try:

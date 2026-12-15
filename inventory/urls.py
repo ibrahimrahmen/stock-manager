@@ -22,6 +22,7 @@ urlpatterns = [
     path("api/converty/backfill-ads/", views.api_converty_backfill_ads, name="api_converty_backfill_ads"),
     path("api/shopify/backfill-ads/", views.api_shopify_backfill_ads, name="api_shopify_backfill_ads"),
     path("api/debug/order-ads/", views.api_debug_order_ads, name="api_debug_order_ads"),
+    path("api/orders/backfill-dm-ads/", views.api_backfill_dm_ads, name="api_backfill_dm_ads"),
     path("api/orders/luna-fill-preview/", views.api_luna_fill_preview, name="api_luna_fill_preview"),
     path("api/sales-orders/<int:pk>/luna-fill/", views.api_order_luna_fill, name="api_order_luna_fill"),
     path("api/debug/db-usage/", views.api_debug_db_usage, name="api_debug_db_usage"),
