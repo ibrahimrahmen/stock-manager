@@ -26384,7 +26384,7 @@ def _meta_fetch_campaign_status():
             continue
         acct = account_id if account_id.startswith("act_") else f"act_{account_id}"
         url = (f"https://graph.facebook.com/v18.0/{acct}/campaigns"
-               f"?fields=id,effective_status&limit=500&access_token={acc_token}")
+               f"?fields=id,effective_status,name&limit=500&access_token={acc_token}")
         while url:
             try:
                 with urllib.request.urlopen(url, timeout=20) as resp:
@@ -26395,8 +26395,17 @@ def _meta_fetch_campaign_status():
                 cid = c.get("id")
                 if cid:
                     result[cid] = c.get("effective_status", "")
+                    if c.get("name"):
+                        _META_CAMPAIGN_NAMES[cid] = c["name"]
             url = data.get("paging", {}).get("next")
     return result
+
+
+# campaign_id -> its CURRENT name in Meta (filled by _meta_fetch_campaign_status).
+# The spend report can keep the name a campaign had during the period, so a
+# renamed campaign (owner 2026-12-15: « Arrow Sportwear | Prime » renamed to
+# Converty) stayed in its old box.
+_META_CAMPAIGN_NAMES = {}
 
 
 def _sync_ads_from_meta(start_date, end_date):
@@ -26450,9 +26459,17 @@ def _sync_ads_from_meta(start_date, end_date):
     if status_map:
         for ad in Ad.objects.exclude(campaign_id__isnull=True):
             st = status_map.get(ad.campaign_id)
+            _upd = []
             if st is not None and st != ad.effective_status:
                 ad.effective_status = st
-                ad.save(update_fields=["effective_status"])
+                _upd.append("effective_status")
+            # the campaign's CURRENT name (renames move it to its new box)
+            _nm = _META_CAMPAIGN_NAMES.get(ad.campaign_id)
+            if _nm and _nm != ad.campaign_name:
+                ad.campaign_name = _nm
+                _upd.append("campaign_name")
+            if _upd:
+                ad.save(update_fields=_upd)
     return True, f"{n} publicité(s) synchronisée(s) depuis Meta.", n
 
 

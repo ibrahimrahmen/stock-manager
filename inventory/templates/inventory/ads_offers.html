@@ -45,6 +45,10 @@ body{background:var(--bg);font-family:'DM Sans',sans-serif;color:var(--text);min
 .bm .l{font-size:11px;color:var(--muted);text-transform:uppercase;}
 .bm .v{font-size:20px;font-weight:600;margin-top:4px;}
 .cpo{color:var(--amber);font-weight:700;}
+/* Coût / cmd colour (owner 2026-12-15): < 4 DT green, 4–6 DT yellow, > 6 DT red */
+.cpo.cpo-good{color:var(--green);}
+.cpo.cpo-mid{color:#e6b800;}
+.cpo.cpo-bad{color:var(--red);}
 .campaign{background:var(--surface);border:0.5px solid var(--border);border-radius:14px;padding:16px 18px;margin-bottom:10px;display:flex;align-items:center;gap:16px;flex-wrap:wrap;}
 .campaign .cname{flex:1;min-width:180px;font-weight:500;}
 .campaign .cspend{font-size:18px;font-weight:600;min-width:80px;text-align:right;}
@@ -169,7 +173,7 @@ select{background:var(--surface2);color:var(--text);border:0.5px solid var(--bor
           <td class="num">{{ r.spend|floatformat:2 }} DT</td>
           <td class="num">{{ r.orders }}{% if r.captured_orders %} <span class="pill pill-blue" title="captées par Messenger — campagne pas encore liée à une offre">💬{{ r.captured_orders }}</span>{% endif %}{% if r.link_orders %} <span class="pill pill-ok" title="commandes site (Converty barats.tn / boutique) arrivées avec le lien de CETTE pub — nombre réel">🔗{{ r.link_orders }}</span>{% endif %}{% if r.meta_exact %} <span class="pill pill-ok" title="Barats.tn : nombre = Achats déclarés par Meta pour cette campagne (exact)">Meta</span>{% elif r.meta_purchases %} <span class="pill pill-muted" title="achats déclarés par Meta/Converty (inclut les abandons) — info seulement">🛒{{ r.meta_purchases }}</span>{% endif %}</td>
           <td class="num">{{ r.revenue|floatformat:2 }} DT</td>
-          <td class="num cpo">{% if r.cpo %}{{ r.cpo|floatformat:3 }} DT{% else %}—{% endif %}</td>
+          <td class="num cpo{% if r.cpo %}{% if r.cpo < 4 %} cpo-good{% elif r.cpo <= 6 %} cpo-mid{% else %} cpo-bad{% endif %}{% endif %}">{% if r.cpo %}{{ r.cpo|floatformat:3 }} DT{% else %}—{% endif %}</td>
           <td class="num {% if r.profit < 0 %}neg{% else %}pos{% endif %}">{{ r.profit|floatformat:2 }} DT</td>
         </tr>
       {% endfor %}
@@ -205,7 +209,7 @@ select{background:var(--surface2);color:var(--text);border:0.5px solid var(--bor
     <div class="barats-metrics">
       <div class="bm"><div class="l">Dépense</div><div class="v">{{ pb.spend|floatformat:2 }} DT</div></div>
       <div class="bm"><div class="l">Commandes (pub)</div><div class="v">{{ pb.orders }}</div></div>
-      <div class="bm"><div class="l">Coût / cmd</div><div class="v cpo">{% if pb.cpo %}{{ pb.cpo|floatformat:3 }} DT{% else %}—{% endif %}</div></div>
+      <div class="bm"><div class="l">Coût / cmd</div><div class="v cpo{% if pb.cpo %}{% if pb.cpo < 4 %} cpo-good{% elif pb.cpo <= 6 %} cpo-mid{% else %} cpo-bad{% endif %}{% endif %}">{% if pb.cpo %}{{ pb.cpo|floatformat:3 }} DT{% else %}—{% endif %}</div></div>
       <div class="bm"><div class="l">Revenu</div><div class="v">{{ pb.revenue|floatformat:2 }} DT</div></div>
       <div class="bm"><div class="l">Profit</div><div class="v {% if pb.profit < 0 %}neg{% else %}pos{% endif %}">{{ pb.profit|floatformat:2 }} DT</div></div>
     </div>
@@ -221,7 +225,7 @@ select{background:var(--surface2);color:var(--text);border:0.5px solid var(--bor
           <td class="num">{{ r.spend|floatformat:2 }} DT</td>
           <td class="num">{{ r.orders }}{% if r.captured_orders %} <span class="pill pill-blue" title="captées par Messenger — campagne pas encore liée à une offre">💬{{ r.captured_orders }}</span>{% endif %}{% if r.link_orders %} <span class="pill pill-ok" title="commandes site (Converty barats.tn / boutique) arrivées avec le lien de CETTE pub — nombre réel">🔗{{ r.link_orders }}</span>{% endif %}{% if r.meta_exact %} <span class="pill pill-ok" title="Barats.tn : nombre = Achats déclarés par Meta pour cette campagne (exact)">Meta</span>{% elif r.meta_purchases %} <span class="pill pill-muted" title="achats déclarés par Meta/Converty (inclut les abandons) — info seulement">🛒{{ r.meta_purchases }}</span>{% endif %}</td>
           <td class="num">{{ r.revenue|floatformat:2 }} DT</td>
-          <td class="num cpo">{% if r.cpo %}{{ r.cpo|floatformat:3 }} DT{% else %}—{% endif %}</td>
+          <td class="num cpo{% if r.cpo %}{% if r.cpo < 4 %} cpo-good{% elif r.cpo <= 6 %} cpo-mid{% else %} cpo-bad{% endif %}{% endif %}">{% if r.cpo %}{{ r.cpo|floatformat:3 }} DT{% else %}—{% endif %}</td>
           <td class="num {% if r.profit < 0 %}neg{% else %}pos{% endif %}">{{ r.profit|floatformat:2 }} DT</td>
         </tr>
       {% endfor %}
