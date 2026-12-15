@@ -28604,7 +28604,100 @@ def _colour_dist(a, b):
     return (dh * 2.0 * w) + abs(sa - sb) * 0.6 + abs(va - vb) * 1.0
 
 
-def _photo_colour_guess(conv, offer):
+def _fill_photo_urls(conv):
+    """The customer's photos in the order he SENT them (message by message,
+    and inside a message in Meta's order), distinct, from his recent days."""
+    out = []
+    try:
+        ordered = _clean_conversation_messages(conv.messages or [])
+    except Exception:
+        ordered = list(conv.messages or [])
+    newest = None
+    for m in ordered:
+        if m.get("from") == "user":
+            t = _parse_msg_ts(m.get("ts"))
+            if t is not None and (newest is None or t > newest):
+                newest = t
+    for m in ordered:
+        if m.get("from") != "user":
+            continue
+        t = _parse_msg_ts(m.get("ts"))
+        if t is not None and newest is not None and t < newest - 3 * 86400:
+            continue
+        for u in (m.get("images") or []):
+            if u and u != "local" and u not in out:
+                out.append(u)
+    return out
+
+
+def _photo_colour_ai(conv, offer, url=None):
+    """luna LOOKS at the customer's photo next to each colour's photo and says
+    which colour it is (38882 2026-12-15: a phone screenshot of the two-tone
+    « Gillet ACG » ad — beige with brown sleeves — read as « brown » by the
+    simple main-colour method). One vision call, only when an employee presses
+    « 🤖 Remplir ». Same return shape as _photo_colour_guess, or [] on failure."""
+    import re as _re
+    out = []
+    if offer is None:
+        return out
+    urls = [url] if url else []
+    if not urls:
+        for m in reversed(conv.messages or []):
+            if m.get("from") == "user":
+                for u in (m.get("images") or []):
+                    if u and u != "local" and u not in urls:
+                        urls.append(u)
+            if urls:
+                break
+    if not urls:
+        return out
+    for op in offer.products.all():
+        cands = []   # (variant, photo path) — one per colour name
+        seen = set()
+        for v in op.product.variants.all():
+            lbl = (v.color_label or v.color_name or "").strip()
+            if not v.image or lbl.lower() in seen:
+                continue
+            try:
+                cands.append((v, v.image.path))
+                seen.add(lbl.lower())
+            except Exception:
+                continue
+        if len(cands) < 2:
+            continue
+        listing = "\n".join("%d. %s" % (i + 1, (v.color_label or v.color_name))
+                            for i, (v, _p) in enumerate(cands))
+        prompt = (
+            "La PREMIÈRE image est la photo envoyée par le CLIENT (souvent une "
+            "capture d'écran de notre pub : ignore les bords du téléphone, les "
+            "boutons et le fond). Les images SUIVANTES sont les couleurs de NOTRE "
+            "produit « %s », dans cet ordre :\n%s\n\n"
+            "Quel numéro est la MÊME couleur que le vêtement du client ? Regarde "
+            "la couleur PRINCIPALE du corps du vêtement (un vêtement bicolore = la "
+            "couleur du corps, pas des manches/détails). Format STRICT : le "
+            "numéro, une virgule, 'sur' ou 'pasur'. Ex : '2,sur'. Si aucune ne "
+            "correspond : '0,pasur'." % (op.product.name, listing))
+        try:
+            ans = _claude_generate(prompt, max_tokens=1500, temperature=0.0,
+                                   image_urls=urls[:1],
+                                   local_images=[p for (_v, p) in cands],
+                                   max_images=1 + len(cands), model=_vision_model())
+        except Exception:
+            ans = ""
+        m = _re.search(r"\d+", (ans or ""))
+        if not m:
+            continue
+        k = int(m.group())
+        if k < 1 or k > len(cands):
+            continue
+        v = cands[k - 1][0]
+        sure = "pasur" not in (ans or "").lower() and "pas sur" not in (ans or "").lower()
+        out.append((op.product.name, v.color_label or v.color_name, sure,
+                    op.product_id, v.id))
+    return out
+
+
+def _photo_colour_guess(conv, offer, url=None):
     """The COLOUR of the customer's photo among the offer's real colours
     (38874 2026-12-15: blue picture, « bleu » never typed -> no colour).
     Compares the garment's main colour with each colour variant's photo.
@@ -28612,8 +28705,8 @@ def _photo_colour_guess(conv, offer):
     out = []
     if offer is None:
         return out
-    urls = []
-    for m in reversed(conv.messages or []):
+    urls = [url] if url else []
+    for m in ([] if urls else reversed(conv.messages or [])):
         if m.get("from") == "user":
             for u in (m.get("images") or []):
                 if u and u != "local" and u not in urls:
@@ -28651,15 +28744,22 @@ def _photo_colour_guess(conv, offer):
     return out
 
 
-def _luna_fill_proposal(order, conv):
+def _luna_fill_proposal(order, conv, use_ai=False):
     """What luna WOULD put in a DM order's articles (owner 2026-12-15 preview,
     nothing written): her chat extraction (conv.extracted items: product /
     colour / size / qty) resolved to a real offer + colour + size; when she
     named no product, the product the chat is about (photo identification /
     ad / test product). Returns a list of dicts."""
     out = []
+    _photo_cache = {}   # (offer id, photo) -> colour read from that photo
     ex = getattr(conv, "extracted", None) or {}
     items = [it for it in (ex.get("items") or []) if isinstance(it, dict)]
+    # his photos, in the order he sent them; the pieces whose colour comes
+    # from a photo take them one by one (the LAST n photos for n pieces)
+    _n_need = sum(1 for it in items if not (it.get("color") or "").strip()) or 1
+    _allp = _fill_photo_urls(conv)
+    _photo_urls = _allp[-_n_need:] if len(_allp) >= _n_need else _allp
+    _photo_slot = [0]
     ctx_name, ctx_from = "", ""
     try:
         if (getattr(conv, "identified_offer", "") or "").strip():
@@ -28723,11 +28823,32 @@ def _luna_fill_proposal(order, conv):
                                                 else "couleur « %s » introuvable" % colour_in))
             except Exception:
                 pass
-        # colour NOT written -> read it from the customer's photo
+        # colour NOT written -> read it from the customer's photo (luna LOOKS
+        # at it when an employee pressed « 🤖 Remplir »; the cheap main-colour
+        # method otherwise / as a fallback). One photo, several pieces -> only
+        # the FIRST takes its colour for sure (38882: « zouz… hedhi M … L »).
+        # SEVERAL photos + several pieces (38882: « zouz » + a beige AND a brown
+        # picture, then « M », « L ») -> piece 1 = photo 1, piece 2 = photo 2…
+        # in the order she sent them. More pieces than photos -> the extra
+        # pieces' colour is only assumed (flagged).
         colour_photo = []
+        _assumed = False
         if offer is not None and not colour_in:
             try:
-                for pn, lbl, sure, _pid, _vid in _photo_colour_guess(conv, offer):
+                _k = _photo_slot[0]
+                _photo_slot[0] += 1
+                _url = None
+                if _photo_urls:
+                    if _k < len(_photo_urls):
+                        _url = _photo_urls[_k]
+                    else:
+                        _url = _photo_urls[-1]
+                        _assumed = True
+                _ck = (offer.id, _url)
+                if _ck not in _photo_cache:
+                    _g = _photo_colour_ai(conv, offer, url=_url) if use_ai else []
+                    _photo_cache[_ck] = _g or _photo_colour_guess(conv, offer, url=_url)
+                for pn, lbl, sure, _pid, _vid in _photo_cache[_ck]:
                     colour_photo.append("%s → %s%s" % (pn, lbl, "" if sure else " (pas sûr)"))
                     _vmap[_pid] = _vid
                     if not sure:
@@ -28738,6 +28859,7 @@ def _luna_fill_proposal(order, conv):
             "_offer_id": offer.id if offer is not None else None,
             "_variants": _vmap,
             "_photo_unsure": _photo_unsure,
+            "_colour_assumed": _assumed,
             "_is_test": bool(_test_price),
             "colour_from_photo": colour_photo,
             "luna_read": pname or "—",
@@ -28772,10 +28894,44 @@ def _size_as_stocked(product, variant_id, size):
     return code
 
 
+def _variant_colour_name(variant_id):
+    try:
+        from .models import ProductVariant
+        v = ProductVariant.objects.filter(pk=variant_id).first()
+        return (v.color_label or v.color_name) if v else "?"
+    except Exception:
+        return "?"
+
+
+def _colour_stock(product, variant_id, size):
+    """Units IN STOCK (in stock + returned) of that colour in that size, across
+    the product family (same grouping as the articles window)."""
+    n = 0
+    try:
+        from .models import Product, ProductVariant, ProductUnit
+        from django.db.models import Q
+        v = ProductVariant.objects.filter(pk=variant_id).first()
+        if v is None:
+            return 0
+        ckey = (v.color_label or v.color_name or "").strip().lower()
+        want = _size_as_stocked(product, variant_id, size)
+        root = product.parent_product or product
+        for fp in Product.objects.filter(Q(id=root.id) | Q(parent_product=root)):
+            for fv in fp.variants.all():
+                if (fv.color_label or fv.color_name or "").strip().lower() != ckey:
+                    continue
+                n += fv.units.filter(size=want, status__in=(
+                    ProductUnit.IN_STOCK, ProductUnit.RETURNED)).count()
+    except Exception:
+        pass
+    return n
+
+
 def _same_colour_with_size(product, variant_id, size):
-    """When `variant_id`'s colour lacks `size`, another variant of the SAME
-    colour under another name (BROWN = Marron, BLACK = Noir…) in the product
-    family that has it. Returns that variant id, or None."""
+    """The SAME colour may be stored under two names (BROWN = Marron, BLACK =
+    Noir…). Pick the one that has the size IN STOCK (38882: « BROWN » M 1 /
+    L 0, « Marron » M 15 / L 24 — luna chose BROWN). Returns a better variant
+    id, or None to keep the current one."""
     import re as _re
     from .models import Product, ProductVariant
     from django.db.models import Q
@@ -28783,8 +28939,7 @@ def _same_colour_with_size(product, variant_id, size):
     if v is None:
         return None
     have = _colour_sizes(product, variant_id)
-    if _size_as_stocked(product, variant_id, size) in have:
-        return None   # already fine
+    _cur_stock = _colour_stock(product, variant_id, size)
 
     def _norm(x):
         return _re.sub(r"[^a-z]", "", (x or "").lower())
@@ -28793,6 +28948,8 @@ def _same_colour_with_size(product, variant_id, size):
         if _COLOUR_SYNONYMS.get(k):
             keys.add(_COLOUR_SYNONYMS[k])
     root = product.parent_product or product
+    best, best_stock = None, _cur_stock
+    _cur_has = _size_as_stocked(product, variant_id, size) in have
     for fp in Product.objects.filter(Q(id=root.id) | Q(parent_product=root)):
         for fv in fp.variants.all():
             if fv.id == v.id:
@@ -28801,9 +28958,13 @@ def _same_colour_with_size(product, variant_id, size):
             fk |= {_COLOUR_SYNONYMS[x] for x in list(fk) if _COLOUR_SYNONYMS.get(x)}
             if not (fk & keys):
                 continue
-            if _size_as_stocked(product, fv.id, size) in _colour_sizes(product, fv.id):
-                return fv.id
-    return None
+            _st = _colour_stock(product, fv.id, size)
+            if _st > best_stock:
+                best, best_stock = fv.id, _st
+            elif (best is None and not _cur_has and _cur_stock == 0
+                  and _size_as_stocked(product, fv.id, size) in _colour_sizes(product, fv.id)):
+                best = fv.id   # at least a colour name that HAS this size
+    return best
 
 
 def _colour_sizes(product, variant_id):
@@ -28847,7 +29008,7 @@ def api_order_luna_fill(request, pk):
         return JsonResponse({"status": "error",
                              "message": "Pas de conversation Facebook / Instagram liée."})
     try:
-        items = _luna_fill_proposal(order, conv)
+        items = _luna_fill_proposal(order, conv, use_ai=True)
     except Exception as e:
         return JsonResponse({"status": "error", "message": "luna : %s" % str(e)[:120]})
     from .models import Offer
@@ -28876,6 +29037,10 @@ def api_order_luna_fill(request, pk):
         ops = list(offer.products.all())
         if not vmap:
             check.append("%s : couleur pas donnée" % offer.name)
+        elif it.get("_colour_assumed"):
+            check.append("%s (%s) : couleur PAS DITE pour cet article — même "
+                         "couleur que la photo supposée, demandez au client"
+                         % (offer.name, (it.get("size_said") or "").strip("—") or "?"))
         elif it.get("_photo_unsure"):
             check.append("%s : couleur lue sur la photo, PAS SÛRE — vérifiez" % offer.name)
         elif (it.get("colour_said") or "—") == "—":
@@ -28913,6 +29078,18 @@ def api_order_luna_fill(request, pk):
                                  % (op.product.name, size, _cln,
                                     ", ".join(sorted({_disp_size(x) for x in _have},
                                                      key=lambda z: _SIZE_ORDER.get(z, 99)))))
+        # right colour + size but NOTHING in stock right now
+        if size:
+            for op in ops:
+                _vid = vmap.get(op.product_id)
+                if not _vid:
+                    continue
+                _have = _colour_sizes(op.product, _vid)
+                if (_have and _size_as_stocked(op.product, _vid, size) in _have
+                        and _colour_stock(op.product, _vid, size) == 0):
+                    check.append("%s : %s en %s = 0 en stock — vérifiez avant de confirmer"
+                                 % (op.product.name, size,
+                                    _variant_colour_name(_vid)))
         qty = int(it.get("qty") or 1)
         if qty > 1:
             check.append("%s : quantité %d — vérifiez" % (offer.name, qty))
