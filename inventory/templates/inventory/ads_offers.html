@@ -213,6 +213,14 @@ select{background:var(--surface2);color:var(--text);border:0.5px solid var(--bor
       <div class="bm"><div class="l">Revenu</div><div class="v">{{ pb.revenue|floatformat:2 }} DT</div></div>
       <div class="bm"><div class="l">Profit</div><div class="v {% if pb.profit < 0 %}neg{% else %}pos{% endif %}">{{ pb.profit|floatformat:2 }} DT</div></div>
     </div>
+    {% if pb.org_orders %}
+    <div style="margin-top:12px;padding-top:10px;border-top:0.5px solid var(--border);font-size:13px;">
+      <b>🌱 Organique</b> (sans pub) : <b>{{ pb.org_orders }}</b> commande{{ pb.org_orders|pluralize }} · <b>{{ pb.org_revenue|floatformat:2 }} DT</b>
+      <div class="muted" style="margin-top:4px;font-size:12px;line-height:1.6;">
+        {% for a in pb.org_articles %}<span class="pill pill-muted" style="margin:2px 4px 2px 0;display:inline-block;">{{ a.name }} ×{{ a.n }}</span>{% endfor %}
+      </div>
+    </div>
+    {% endif %}
   </div>
   <div class="camp-wrap">
     <table class="camptable">

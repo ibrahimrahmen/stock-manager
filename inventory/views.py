@@ -27011,6 +27011,27 @@ def ads_offers_dashboard(request):
         if _trace is not None:
             _trace.append({"order": o.id, "page": (o.sales_page.name if o.sales_page_id else ""),
                            "status": o.status, "counted_in": where, "how": kind})
+        if where == "Organique":
+            _org_add(o)
+
+    # ORGANIC split by PAGE, with the articles (owner 2026-12-15): each page
+    # box shows its own organic orders and what they contain.
+    from collections import Counter as _CtO
+    _org_by_page = {}   # page name (lower) -> {"name","n","rev","art": Counter}
+
+    def _org_add(o):
+        _pn = (o.sales_page.name if o.sales_page_id else "") or "Sans page"
+        rec = _org_by_page.setdefault(_pn.strip().lower(), {
+            "name": _pn, "n": 0, "rev": Decimal("0"), "art": _CtO()})
+        rec["n"] += 1
+        rec["rev"] += (o.total or Decimal("0")) - (o.delivery_fee or Decimal("0"))
+        _names = [(oo.offer_name or "").strip() for oo in o.order_offers.all()
+                  if (oo.offer_name or "").strip()]
+        if _names:
+            for _nm in _names:
+                rec["art"][_nm] += 1
+        else:
+            rec["art"]["articles pas encore choisis"] += 1
     for o in st_orders:
         pid = o.sales_page_id
         _cap = "unset"
@@ -27183,6 +27204,16 @@ def ads_offers_dashboard(request):
             camp_rev[a.id] = _web_avg * Decimal(mp)
             meta_fallback.add(a.id)
             _taken += mp
+            # ...and out of THAT page's organic line too
+            try:
+                _pk = _campaign_box(a.campaign_name, _known_pages).strip().lower()
+                _rec = _org_by_page.get(_pk)
+                if _rec:
+                    _x = min(mp, _rec["n"])
+                    _rec["n"] -= _x
+                    _rec["rev"] -= _web_avg * Decimal(_x)
+            except Exception:
+                pass
         _t = min(_taken, web_org_n)
         organic_orders -= _t
         organic_rev -= _web_avg * Decimal(_t)
@@ -27430,10 +27461,27 @@ def ads_offers_dashboard(request):
         blk["orders"] += r["orders"]
         blk["revenue"] += r["revenue"]
         blk["campaigns"].append(r)
+    # each page's ORGANIC orders go into its own box (a page with organic
+    # orders but no campaign today still gets a box)
+    for _pk, _rec in _org_by_page.items():
+        if _rec["n"] <= 0:
+            continue
+        _blk = next((b for bx, b in _pbd.items()
+                     if (bx or "").strip().lower() == _pk), None)
+        if _blk is None:
+            _blk = _pbd[_rec["name"]] = {
+                "page_name": _rec["name"], "spend": Decimal("0"), "orders": 0,
+                "revenue": Decimal("0"), "campaigns": []}
+        _blk["org_orders"] = _rec["n"]
+        _blk["org_revenue"] = _rec["rev"]
+        _blk["org_articles"] = [{"name": k, "n": v} for k, v in _rec["art"].most_common(12)]
     pageblocks_direct = []
     for box, blk in _pbd.items():
         blk["cpo"] = (blk["spend"] / blk["orders"]) if blk["orders"] else None
         blk["profit"] = blk["revenue"] - blk["spend"]
+        blk.setdefault("org_orders", 0)
+        blk.setdefault("org_revenue", Decimal("0"))
+        blk.setdefault("org_articles", [])
         pageblocks_direct.append(blk)
     # pages by spend, the 🧪 Tests box last
     pageblocks_direct.sort(key=lambda b: (b["page_name"] == "🧪 Tests", -b["spend"]))
