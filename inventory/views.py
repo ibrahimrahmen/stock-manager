@@ -26858,11 +26858,34 @@ def ads_offers_dashboard(request):
         if a.campaign_name:
             name_to_ad.setdefault(a.campaign_name.strip().lower(), a.id)
 
+    # WEBSITE pages (Converty / barats.tn / our shop = every sales page that is
+    # NOT a Facebook / Instagram page) and their campaigns. Owner 2026-12-15:
+    # a website campaign's « Commandes » = ONLY the orders that arrived with
+    # its ad link (🔗, utm_*), 1 order = 1, revenue = the order's real total
+    # minus delivery, counted on the day it was placed (cancelled / returned /
+    # exchanges left out). Website orders with no ad link -> Organique.
+    _social_sp = set()
+    try:
+        _social_sp = {int(v) for v in MESSENGER_PAGE_TO_SALESPAGE.values()}
+    except Exception:
+        pass
+    web_page_ids = {p.id for p in pages if p.id not in _social_sp}
+    web_camp_ids = set()
+    for a in ads:
+        try:
+            _bp = page_by_lname.get(_campaign_box(a.campaign_name, _known_pages).lower())
+        except Exception:
+            _bp = None
+        if (a.id in barats_camp_ids or (_bp and _bp in web_page_ids)
+                or any(lk.sales_page_id in web_page_ids for lk in a.links.all()
+                       if lk.sales_page_id)):
+            web_camp_ids.add(a.id)
+
     claim_page = defaultdict(list)   # (offer_id, page_id) -> [ad, ...]
     claim_any = defaultdict(list)    # offer_id -> [ad, ...] (no page known)
     linked_ids = set()
     for a in ads:
-        if a.id in barats_camp_ids:
+        if a.id in barats_camp_ids or a.id in web_camp_ids:
             continue
         lks = list(a.links.all())
         if not lks:
@@ -26907,17 +26930,32 @@ def ads_offers_dashboard(request):
     buckets = {}                                    # tuple(ad ids) -> {"ads","n","rev"}
     barats_pool_n = 0
     barats_pool_rev = Decimal("0")
+    _RET_LIKE = (Order.RETURNING, Order.RETURNED, Order.ANNULEE)
     for o in st_orders:
         pid = o.sales_page_id
         _cap = "unset"
+        # --- WEBSITE order: its ad link decides, nothing is estimated -------
+        _aid = None
         try:
             _oc = (getattr(o, "ad_campaign_id", "") or "").strip()
             if _oc:
                 _aid = _camp_by_id.get(_oc) or _camp_by_id.get(_oc.lower())
-                if _aid:
-                    camp_link_orders[_aid] += 1
         except Exception:
-            pass
+            _aid = None
+        _is_web = bool(_aid) or (pid in web_page_ids) or bool(
+            (getattr(o, "converty_order_id", "") or "").strip())
+        if _is_web:
+            if o.status in _RET_LIKE or getattr(o, "exchange_of_id", None):
+                continue
+            _net = (o.total or Decimal("0")) - (o.delivery_fee or Decimal("0"))
+            if _aid:
+                camp_orders[_aid] += 1
+                camp_rev[_aid] += _net
+                camp_link_orders[_aid] += 1
+            else:
+                organic_orders += 1
+                organic_rev += _net
+            continue
         for oo in o.order_offers.all():
             if not oo.offer_id:
                 continue
@@ -26975,7 +27013,9 @@ def ads_offers_dashboard(request):
     barats_unit_rev = (barats_pool_rev / Decimal(barats_pool_n)) if barats_pool_n else Decimal("0")
     barats_meta_total = 0
     for a in ads:
-        if a.id not in barats_camp_ids:
+        # website campaigns now count their REAL ad-link orders (above), not
+        # Meta's Achats (owner 2026-12-15)
+        if a.id not in barats_camp_ids or a.id in web_camp_ids:
             continue
         mp = max(int(getattr(a, "meta_purchases", 0) or 0), 0)
         camp_orders[a.id] = mp
@@ -27176,7 +27216,9 @@ def ads_offers_dashboard(request):
             # orders are capped by this, so showing it explains the number.
             "meta_purchases": int(getattr(a, "meta_purchases", 0) or 0),
             # Barats.tn: orders = exactly Meta's Achats (not our capture).
-            "meta_exact": a.id in barats_camp_ids,
+            "meta_exact": a.id in barats_camp_ids and a.id not in web_camp_ids,
+            # website campaign: « Commandes » = real orders via its ad link
+            "web_link_mode": a.id in web_camp_ids,
             # Offer(s) this campaign is linked to (for the owner to verify the
             # attribution). Each: name + page label ("@ Page" or "toutes pages").
             "linked_offers": [
