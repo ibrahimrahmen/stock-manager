@@ -26954,6 +26954,7 @@ def ads_offers_dashboard(request):
     barats_pool_n = 0
     barats_pool_rev = Decimal("0")
     _RET_LIKE = (Order.RETURNING, Order.RETURNED, Order.ANNULEE)
+    web_org_n, web_org_rev = 0, Decimal("0")   # website orders with NO ad link
     for o in st_orders:
         pid = o.sales_page_id
         _cap = "unset"
@@ -26978,6 +26979,8 @@ def ads_offers_dashboard(request):
             else:
                 organic_orders += 1
                 organic_rev += _net
+                web_org_n += 1
+                web_org_rev += _net
             continue
         for oo in o.order_offers.all():
             if not oo.offer_id:
@@ -27047,6 +27050,50 @@ def ads_offers_dashboard(request):
     barats_taken = min(barats_meta_total, barats_pool_n)
     organic_orders += barats_pool_n - barats_taken
     organic_rev += barats_pool_rev - barats_unit_rev * Decimal(barats_taken)
+
+    # --- Website campaigns of an AD ACCOUNT whose links never carry the
+    # campaign (Barats.tn's account …0755 — owner 2026-12-15: « Barats.tn first
+    # ad brought 8 orders, why 0 ») -> Meta's own Achats (🛒), marked « Meta »,
+    # taken out of the website Organique. Accounts that DO send the ad link
+    # (Converty / Arrow …0203) keep their exact 🔗 count.
+    meta_fallback = set()
+    try:
+        from datetime import timedelta as _tdf
+        from collections import Counter as _Cf
+        _per_camp = _Cf(Order.objects
+                        .filter(created_at__gte=timezone.now() - _tdf(days=14))
+                        .exclude(ad_campaign_id="")
+                        .values_list("ad_campaign_id", flat=True))
+        _acc_of = dict(Ad.objects.filter(campaign_id__in=list(_per_camp.keys()))
+                       .exclude(account_id="").values_list("campaign_id", "account_id"))
+        _per_acc = _Cf()
+        for _cid, _n in _per_camp.items():
+            if _acc_of.get(_cid):
+                _per_acc[_acc_of[_cid]] += _n
+        # an account « sends the ad link » when it brought 5+ linked orders in
+        # 14 days (a stray hand-tagged order doesn't count — Barats.tn's
+        # « First Ad copie »)
+        _link_accounts = {acc for acc, n in _per_acc.items() if n >= 5}
+        _web_avg = (web_org_rev / Decimal(web_org_n)) if web_org_n else Decimal("0")
+        _taken = 0
+        for a in ads:
+            if a.id not in web_camp_ids or camp_link_orders.get(a.id, 0):
+                continue
+            _acc = (a.account_id or "").strip()
+            if not _acc or _acc in _link_accounts:
+                continue
+            mp = max(int(getattr(a, "meta_purchases", 0) or 0), 0)
+            if mp <= 0:
+                continue
+            camp_orders[a.id] = mp
+            camp_rev[a.id] = _web_avg * Decimal(mp)
+            meta_fallback.add(a.id)
+            _taken += mp
+        _t = min(_taken, web_org_n)
+        organic_orders -= _t
+        organic_rev -= _web_avg * Decimal(_t)
+    except Exception:
+        meta_fallback = set()
 
     total_spend = Decimal("0")
 
@@ -27239,7 +27286,8 @@ def ads_offers_dashboard(request):
             # orders are capped by this, so showing it explains the number.
             "meta_purchases": int(getattr(a, "meta_purchases", 0) or 0),
             # Barats.tn: orders = exactly Meta's Achats (not our capture).
-            "meta_exact": a.id in barats_camp_ids and a.id not in web_camp_ids,
+            "meta_exact": ((a.id in barats_camp_ids and a.id not in web_camp_ids)
+                           or a.id in meta_fallback),
             # website campaign: « Commandes » = real orders via its ad link
             "web_link_mode": a.id in web_camp_ids,
             # Offer(s) this campaign is linked to (for the owner to verify the
