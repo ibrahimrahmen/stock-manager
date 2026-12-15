@@ -5300,6 +5300,12 @@ def _test_from_ad(conv, tests=None):
             return None
         camp = ((getattr(conv, "source_campaign_name", "") or "")
                 or (getattr(conv, "source_campaign", "") or "")).strip().lower()
+        # « Story Instagram » / « Publication » … are generic labels shared by
+        # EVERY story / post reply — never a test's name (hadi.louati
+        # 2026-12-15). Only real ids / links can tie those chats to a test.
+        if camp in ("story instagram", "story", "instagram", "facebook",
+                    "publication", "reel", "post", "story facebook"):
+            camp = ""
         ad_id = str(getattr(conv, "source_ad_id", "") or "").strip()
         blob = [str(getattr(conv, "source_ad_ref", "") or "").lower()]
         for m in (getattr(conv, "messages", None) or [])[:12]:
@@ -5411,10 +5417,35 @@ def _conv_test_product(conv, order=None):
                 return pt
     except Exception:
         pass
+    # His ORDER already holds REAL catalogue products (hadi.louati 2026-12-15:
+    # VESTE NORTH FACE ordered, then « mizelou makalmounich » got « Hedha
+    # modèle jdid… fi jem3tin ») -> it is not a pre-order, whatever the chat's
+    # story / ad / photo suggests. Only the team's « sent to test » (above)
+    # makes an order a test order.
     try:
         tests = list(ProductTest.objects.filter(status__in=_active))
     except Exception:
         tests = []
+    try:
+        if order is not None:
+            _names = set()
+            for _oo in order.order_offers.all():
+                _names.add(" ".join((_oo.offer_name or (_oo.offer.name if _oo.offer_id else "")
+                                     ).lower().split()))
+            for _ln in order.lines.filter(product__isnull=False).select_related("product"):
+                _names.add(" ".join((_ln.product.name or "").lower().split()))
+            _names.discard("")
+            if _names:
+                # an offer named like a test takes that test's orders -> still
+                # a test (unless that product is in stock now = a real product)
+                _test_hit = [t for t in tests
+                             if " ".join((t.name or "").lower().split()) in _names
+                             and not _test_name_in_stock(t.name)]
+                if _test_hit:
+                    return _test_hit[0]
+                return None
+    except Exception:
+        pass
     # A test whose product is ALREADY IN STOCK is a real product now (the team
     # just hasn't moved the test to « history » yet) — sell it normally, never
     # « modèle jdid 9a3dine n7adhrou fih » (djo___prve_01, 2026-12-06: Ensemble
@@ -19933,6 +19964,19 @@ def api_debug_conv(request):
         data["decider_log"] = _ccd.get("dint_log:%s" % c.pk) or []
     except Exception:
         pass
+    # Which TEST product (pre-order) the bot thinks this chat is about, and the
+    # sure ad link if any — « why was this treated as a test product? ».
+    try:
+        _ptd = _conv_test_product(c)
+        _pta = _test_from_ad(c)
+        data["test_product"] = {
+            "conv_test_product": _ptd.name if _ptd is not None else None,
+            "from_ad_link": _pta.name if _pta is not None else None,
+            "ad_refs_of_that_test": ((_pta.ad_refs or "")[:300]
+                                     if _pta is not None else None),
+        }
+    except Exception as _e:
+        data["test_product"] = {"error": str(_e)[:120]}
     # The customer memory luna's decider + brain receive (his orders, any chat).
     try:
         data["customer_memory"] = _customer_memory(c)
