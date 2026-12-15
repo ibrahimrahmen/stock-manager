@@ -27321,6 +27321,10 @@ def ads_offers_dashboard(request):
     _pbd = {}
     for r in camp_rows:
         box = _campaign_box(r["ad"].campaign_name, _known_pages)
+        # every TEST campaign (« … test … » in its name) in ONE box, whatever
+        # its page (owner 2026-12-15)
+        if _is_test_ad_name(r["ad"].campaign_name):
+            box = "🧪 Tests"
         blk = _pbd.get(box)
         if blk is None:
             blk = _pbd[box] = {
@@ -27337,7 +27341,8 @@ def ads_offers_dashboard(request):
         blk["cpo"] = (blk["spend"] / blk["orders"]) if blk["orders"] else None
         blk["profit"] = blk["revenue"] - blk["spend"]
         pageblocks_direct.append(blk)
-    pageblocks_direct.sort(key=lambda b: b["spend"], reverse=True)
+    # pages by spend, the 🧪 Tests box last
+    pageblocks_direct.sort(key=lambda b: (b["page_name"] == "🧪 Tests", -b["spend"]))
 
     # ---- Top summary: total ad spend over the period, number of orders that are
     # LIVRÉE + PAYÉE (created in the period), and the cost per delivered order. ----
