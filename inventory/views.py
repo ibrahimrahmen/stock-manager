@@ -28534,6 +28534,42 @@ def _shopify_ad_params(so):
 
 
 @login_required(login_url="/login/")
+def api_debug_order_ads(request):
+    """Superuser diagnostic: recent website orders grouped by the ad campaign
+    their link carries, and whether /ads-offers/ knows that campaign (Ad row by
+    campaign_id or name). ?days=2"""
+    if not request.user.is_superuser:
+        return JsonResponse({"error": "forbidden"}, status=403)
+    from collections import Counter
+    from datetime import timedelta as _td
+    from .models import Order, Ad
+    try:
+        days = max(1, min(30, int(request.GET.get("days") or 2)))
+    except Exception:
+        days = 2
+    qs = (Order.objects.filter(created_at__gte=timezone.now() - _td(days=days))
+          .exclude(ad_campaign_id=""))
+    cnt = Counter((o.ad_campaign_id, o.sales_page.name if o.sales_page_id else "")
+                  for o in qs.select_related("sales_page"))
+    by_id = {(a.campaign_id or "").strip(): a for a in Ad.objects.all() if (a.campaign_id or "").strip()}
+    by_name = {(a.campaign_name or "").strip().lower(): a for a in Ad.objects.all()}
+    rows = []
+    for (cid, page), n in cnt.most_common(40):
+        a = by_id.get(cid) or by_name.get(cid.lower())
+        rows.append({"utm_campaign": cid, "page": page, "orders": n,
+                     "dashboard_campaign": a.campaign_name if a else None,
+                     "archived": bool(a and a.archived)})
+    sample_raw = [o.ad_utm_raw[:300] for o in qs.order_by("-id")[:3]]
+    return JsonResponse({"status": "ok", "days": days, "campaigns": rows,
+                         "sample_raw": sample_raw,
+                         "ad_rows_with_campaign_id": len(by_id),
+                         "barats_ads": [{"name": a.campaign_name, "campaign_id": a.campaign_id,
+                                         "archived": a.archived}
+                                        for a in Ad.objects.filter(campaign_name__icontains="barats.tn")[:10]]},
+                        json_dumps_params={"ensure_ascii": False})
+
+
+@login_required(login_url="/login/")
 def api_shopify_backfill_ads(request):
     """Superuser: fill the AD of recent Shopify (barats.tn) orders from their
     landing_site utm_*. ?days=N (default 7). Never overwrites. Also tells how
