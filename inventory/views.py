@@ -26919,6 +26919,7 @@ def ads_offers_dashboard(request):
     st_orders = (Order.objects
                  .filter(created_at__gte=_win_start, created_at__lt=_win_end,
                          sent_to_test__isnull=True)
+                 .select_related("sales_page")
                  .prefetch_related("order_offers", "messenger_conversations"))
 
     page_by_lname = {(p.name or "").strip().lower(): p.id for p in pages}
@@ -27002,6 +27003,14 @@ def ads_offers_dashboard(request):
     barats_pool_rev = Decimal("0")
     _RET_LIKE = (Order.RETURNING, Order.RETURNED, Order.ANNULEE)
     web_org_n, web_org_rev = 0, Decimal("0")   # website orders with NO ad link
+    # ?trace=1 -> where EACH order of the period was counted (owner check)
+    _trace = [] if request.GET.get("trace") else None
+    _ad_name = {a.id: a.campaign_name for a in ads}
+
+    def _tr(o, where, kind):
+        if _trace is not None:
+            _trace.append({"order": o.id, "page": (o.sales_page.name if o.sales_page_id else ""),
+                           "status": o.status, "counted_in": where, "how": kind})
     for o in st_orders:
         pid = o.sales_page_id
         _cap = "unset"
@@ -27023,11 +27032,13 @@ def ads_offers_dashboard(request):
                 camp_orders[_aid] += 1
                 camp_rev[_aid] += _net
                 camp_link_orders[_aid] += 1
+                _tr(o, _ad_name.get(_aid, "?"), "site — lien pub 🔗")
             else:
                 organic_orders += 1
                 organic_rev += _net
                 web_org_n += 1
                 web_org_rev += _net
+                _tr(o, "Organique", "site — sans lien pub")
             continue
         # --- CHAT order (Messenger / Instagram): the ad its chat came from
         # decides (stored on the order, else read from the chat now), 1 order
@@ -27049,38 +27060,50 @@ def ads_offers_dashboard(request):
                 camp_orders[_cid] += 1
                 camp_rev[_cid] += _net
                 camp_captured[_cid] += 1
+                _tr(o, _ad_name.get(_cid, "?"), "chat ouvert depuis la pub 💬")
             else:
                 organic_orders += 1
                 organic_rev += _net
+                _tr(o, "Organique", "chat sans pub")
             continue
+        # --- Order with NO chat (typed by the team): ONE place for the whole
+        # order (owner 2026-12-15: an order « Robe Bella + another article »
+        # was counted in the campaign AND in Organique). The campaign linked to
+        # one of its products on this page = an ESTIMATE; else Organique.
+        # 1 order = 1, real total, cancelled / returns / exchanges left out.
+        if o.status in _RET_LIKE or getattr(o, "exchange_of_id", None):
+            continue
+        _net = (o.total or Decimal("0")) - (o.delivery_fee or Decimal("0"))
+        _cand = None
         for oo in o.order_offers.all():
             if not oo.offer_id:
                 continue
-            q = oo.quantity or 1
-            r = (oo.bundle_price or Decimal("0")) * q
-            cand = claim_page.get((oo.offer_id, pid))
-            if not cand and pid != barats_tn_page_id:
-                cand = claim_any.get(oo.offer_id)
-            if cand:
-                key = tuple(a.id for a in cand)
-                b = buckets.setdefault(key, {"ads": cand, "n": 0, "rev": Decimal("0")})
-                b["n"] += q
-                b["rev"] += r
-                continue
-            if pid is not None and pid == barats_tn_page_id:
-                barats_pool_n += q
-                barats_pool_rev += r
-                continue
-            if _cap == "unset":
-                _cap = _captured_ad(o)
-            if (_cap is not None and _cap not in linked_ids
-                    and _cap not in barats_camp_ids):
-                camp_orders[_cap] += q
-                camp_rev[_cap] += r
-                camp_captured[_cap] += q
-                continue
-            organic_orders += q
-            organic_rev += r
+            _cand = claim_page.get((oo.offer_id, pid))
+            if not _cand and pid != barats_tn_page_id:
+                _cand = claim_any.get(oo.offer_id)
+            if _cand:
+                break
+        if _cand:
+            key = tuple(a.id for a in _cand)
+            b = buckets.setdefault(key, {"ads": _cand, "n": 0, "rev": Decimal("0")})
+            b["n"] += 1
+            b["rev"] += _net
+            _tr(o, " / ".join(_ad_name.get(a.id, "?") for a in _cand),
+                "sans chat — ESTIMATION par le produit")
+            continue
+        organic_orders += 1
+        organic_rev += _net
+        _tr(o, "Organique", "sans chat, aucun produit lié à une pub")
+
+    if _trace is not None:
+        from collections import Counter as _Ct
+        _sum = _Ct(t["counted_in"] for t in _trace)
+        _dup = [k for k, n in _Ct(t["order"] for t in _trace).items() if n > 1]
+        return JsonResponse({"status": "ok", "from": str(_win_start), "to": str(_win_end),
+                             "orders_counted": len(_trace),
+                             "orders_counted_twice": _dup,
+                             "per_place": _sum.most_common(),
+                             "orders": _trace}, json_dumps_params={"ensure_ascii": False})
 
     # Split each shared (offer, page) total between its campaigns by Meta
     # purchases (largest remainder; revenue follows the counts).
