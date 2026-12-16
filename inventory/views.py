@@ -5336,19 +5336,41 @@ def _test_from_ad(conv, tests=None):
                 if not r_ids and not r_codes and len(r) >= 5 and camp and (
                         r == camp or r in camp):
                     return t
-        # 2) « test » + every word of the test's name in the ad's name
+        # 2) « test » + every DISTINCTIVE word of the test's name in the ad's
+        #    name. Garment-TYPE words are interchangeable (Hassen Eljem
+        #    2026-12-16: test « tenue adidas » vs ad « Test Survêtement
+        #    Adidas » never matched, so the in-stock Ensemble Adidas 89 DT was
+        #    quoted instead of the test's 79 DT). A test of THIS chat's page
+        #    wins a tie.
         if camp:
             ctoks = set(_norm_match_tokens(camp))
             if "test" in ctoks:
-                best, best_n = None, 0
+                _TYPE = {"tenue", "tenu", "ensemble", "ensembles", "survetement",
+                         "survet", "survete", "jogging", "set", "pack", "complet",
+                         "pieces", "piece", "pcs", "2pcs", "3pcs", "homme", "femme",
+                         "new", "nouveau", "nouvelle"}
+                try:
+                    _sp_here = int(MESSENGER_PAGE_TO_SALESPAGE.get(
+                        str(getattr(conv, "page_id", "") or ""), 0) or 0)
+                except Exception:
+                    _sp_here = 0
+                best, best_key = None, None
                 for t in tests:
                     ttoks = [x for x in _norm_match_tokens(t.name) if len(x) >= 3
                              and x != "test"]
-                    if ttoks and all(
-                            x in ctoks or any(c.startswith(x[:5]) for c in ctoks
-                                              if len(x) >= 5)
-                            for x in ttoks) and len(ttoks) > best_n:
-                        best, best_n = t, len(ttoks)
+                    dist = [x for x in ttoks if x not in _TYPE]
+                    if not dist:
+                        continue   # a name made only of type words is too vague
+                    if not all(x in ctoks or any(c.startswith(x[:5]) for c in ctoks
+                                                 if len(x) >= 5)
+                               for x in dist):
+                        continue
+                    _types_ok = sum(1 for x in ttoks if x in _TYPE and x in ctoks)
+                    key = (len(dist),
+                           1 if getattr(t, "sales_page_id", None) == _sp_here else 0,
+                           _types_ok)
+                    if best_key is None or key > best_key:
+                        best, best_key = t, key
                 if best is not None:
                     return best
     except Exception:
@@ -14625,6 +14647,8 @@ def product_test_add(request):
                             daemon=True).start()
         except Exception:
             pass
+        # its colour photos are recognisable right away (photo fingerprint)
+        _learn_test_photos_async(pt.id)
         return redirect("/testing-production/?tab=testing")
     return render(request, "inventory/testing_production_add.html", ctx)
 
@@ -14839,9 +14863,32 @@ def product_test_edit(request, pk):
             except Exception:
                 pass
 
+        # its (new) colour photos are recognisable right away
+        _learn_test_photos_async(pt.id)
         return redirect("/testing-production/?tab=" + pt.status)
     return render(request, "inventory/testing_production_edit.html",
                   {"pt": pt, "pages": pages})
+
+
+def _learn_test_photos_async(pt_id):
+    """Add a test product's photos (colour photos + photos assigned on « Photos
+    non reconnues ») to the photo fingerprint bank, in the background — no need
+    to wait for a full rebuild (owner 2026-12-16: « I entered the new test
+    photo and all », still not recognised)."""
+    import threading as _thr
+
+    def _run():
+        try:
+            from .models import ProductTest as _PT
+            _p = _PT.objects.filter(pk=pt_id).first()
+            if _p is not None:
+                _add_test_hashes(_p, _test_photo_paths(_p))
+        except Exception:
+            pass
+    try:
+        _thr.Thread(target=_run, daemon=True).start()
+    except Exception:
+        _run()
 
 
 @login_required(login_url="/login/")
