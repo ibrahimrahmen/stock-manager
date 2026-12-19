@@ -825,6 +825,11 @@ def _customer_lang(conv):
     # The customer's LATEST own messages in Arabic script -> Arabic, even if
     # earlier lines were Latin.
     _recent = " ".join(_own[-4:]).lower()
+    # order DATA in Latin letters (« Taille M », « XL », « 42 ») is not his
+    # language: Charfi 2026-12-16 wrote Arabic but « Taille M » made the
+    # confirmation go out in Latin letters.
+    _recent = _re.sub(r"(?<![a-z])(taille|tailles|size|pointure|t|xs|s|m|l|xl|xxl|"
+                      r"xxxl|\dxl)(?![a-z])", " ", _recent)
     _ra = len(_re.findall(r"[؀-ۿ]", _recent))
     _rl = len(_re.findall(r"[a-z]", _recent))
     if _ra >= 3 and _ra >= _rl:
@@ -3396,6 +3401,11 @@ def _already_sent_reply(msgs, text, window=40):
     return False
 
 
+def _price_claim_key(conv_id, m, li):
+    _id = (m.get("mid") or "").strip() or ("%s:%s" % (li, m.get("ts") or ""))
+    return "price_sent:%s:%s" % (conv_id, _id)
+
+
 def _price_claim(conv_id, msgs, li):
     """Shared one-send lock for the price worker: the first worker to claim the
     customer's newest message sends; parallel workers (photo + text bubbles,
@@ -3403,10 +3413,26 @@ def _price_claim(conv_id, msgs, li):
     try:
         from django.core.cache import cache as _cc
         _m = msgs[li] if 0 <= li < len(msgs) else {}
-        _id = (_m.get("mid") or "").strip() or ("%s:%s" % (li, _m.get("ts") or ""))
-        return bool(_cc.add("price_sent:%s:%s" % (conv_id, _id), 1, 3600))
+        return bool(_cc.add(_price_claim_key(conv_id, _m, li), 1, 3600))
     except Exception:
         return True
+
+
+# Written in luna's outcome note when the price worker crashed or Meta refused
+# the message; the watchdog looks for it.
+_PHOTO_FAIL_MARK = "⚠️ panne de la réponse prix"
+
+
+def _price_send_failed(conv_id, msgs, li):
+    """Meta did not accept the message: release the one-send lock (kept for 1 h,
+    it blocked every retry) and leave a trace."""
+    try:
+        from django.core.cache import cache as _cc
+        _m = msgs[li] if 0 <= li < len(msgs) else {}
+        _cc.delete(_price_claim_key(conv_id, _m, li))
+    except Exception:
+        pass
+    _brain_outcome(conv_id, "%s : envoi refusé par Meta" % _PHOTO_FAIL_MARK)
 
 
 def _delayed_price_autoreply(conv_id, page_id, sender_id, platform=""):
@@ -3444,6 +3470,17 @@ def _delayed_price_autoreply(conv_id, page_id, sender_id, platform=""):
                 _c = _MC.objects.filter(pk=conv_id).first()
                 if not _c:
                     return
+                # He CONTESTED our price (« FL article ktbin 109 ») -> no
+                # automatic price for 2 h: the team decides (wall check
+                # 2026-12-16, mareimjohry).
+                try:
+                    from django.core.cache import cache as _ccpd
+                    if _ccpd.get("price_dispute:%s" % conv_id):
+                        _brain_outcome(conv_id, "💰 prix contesté par le client — "
+                                       "pas de prix automatique (équipe)")
+                        return
+                except Exception:
+                    pass
                 msgs = _c.messages or []
                 # Index of the customer's NEWEST real (text/photo) message — by
                 # TIMESTAMP (old history can be stored after it).
@@ -3704,6 +3741,8 @@ def _delayed_price_autoreply(conv_id, page_id, sender_id, platform=""):
                         _brain_outcome(conv_id, "prix envoyé (%s%s) : %s" % (
                             _by, (" %s%%" % _vscore) if _vscore is not None else "",
                             _ans[:120]))
+                    else:
+                        _price_send_failed(conv_id, msgs, _lu)
                     return
                 if (_by == "need_human" and _tr.get("test_product")
                         and _attempt == len(_waits) - 1):
@@ -3788,9 +3827,13 @@ def _delayed_price_autoreply(conv_id, page_id, sender_id, platform=""):
                                    "mid": "", "faq": _ans})
                         _c.messages = mm
                         _c.save(update_fields=["messages", "updated_at"])
+                    else:
+                        _price_send_failed(conv_id, msgs, _lu)
                     return
-        except Exception:
-            pass
+        except Exception as _e:
+            # never die without a trace: the watchdog retries a photo once, then
+            # the team gets it
+            _brain_outcome(conv_id, "%s : %s" % (_PHOTO_FAIL_MARK, str(_e)[:150]))
 
     threading.Thread(target=_worker, daemon=True).start()
 
@@ -4195,6 +4238,20 @@ def _delayed_brain_autoreply(conv_id, page_id, sender_id, platform="", free=Fals
                     _open_team_task(conv_id, "repeat",
                                     summary=(_br or {}).get("summary") or "")
                     return
+                # Never tell the customer he's WRONG about his own photo /
+                # product (Aziz Moumni 2026-12-16: « La, hedhi veste Ferrari,
+                # moch pull w pantalon » twice -> he cancelled). The team looks.
+                if _contradicts_customer(_ans):
+                    _brain_outcome(conv_id, "laissé au mur : luna allait contredire "
+                                   "le client sur son produit — %s" % _ans[:120])
+                    _open_team_task(
+                        conv_id, "needs_human",
+                        reason="🤔 le client dit que c'est un autre produit — vérifier "
+                               "sa photo",
+                        summary=(_br or {}).get("summary") or "",
+                        suggestion="Sam7na 🤍 ab3athelna taswira el produit eli t7eb "
+                                   "3lih w na3tiwek el prix.")
+                    return
                 # luna can't SEE images: after a NEW photo/video she must never
                 # state a price (she'd assume it's the ad's product — Morsel
                 # Baloudi got our TNF price for another shop's turtleneck).
@@ -4255,6 +4312,8 @@ _TEAM_REASONS = {
     "photo_other_page": "⚠️ photo = produit d'une autre page — choisir le bon",
     "unhappy": "😠 client mécontent — à rappeler",
     "call_pending": "📞 attend notre appel de confirmation",
+    "price_dispute": "💰 le client conteste le prix — à vérifier",
+    "product_detail": "❓ question sur le produit (longueur, matière, mannequin…)",
 }
 
 
@@ -4286,6 +4345,253 @@ def _waiting_for_our_call(conv, text):
         return po is not None and po.status == po.NON_CONFIRMEE
     except Exception:
         return False
+
+
+# --- WALL CHECK 2026-12-16 (owner: « fix all ») -------------------------------
+# Rules decided BEFORE the normal agents, for cases the wall check found
+# answered wrong or left silent. Each returns plain values; the webhook wires
+# them (see « WALL CHECK 2026-12-16 » there).
+import re as _re_wc
+
+_WHEN_WORDS = ("wa9t", "wakt", "waqt", "imta", "quand", "وقتاش", "امتى", "إمتى",
+               "متى")
+
+
+def _asks_about_our_call(text):
+    """« ltaw ma kalmtounich », « makalamtounich », « Rahou mklmounich »,
+    « wa9tech bch tkalmouni ? » — he still waits for our call (or asks when).
+    soumaya / yahya 2026-12-16: glued negations were missed -> silence."""
+    t = " %s " % " ".join((text or "").lower().split())
+    if not (any(w in t for w in _CALL_WORDS)
+            or _re_wc.search(r"k[ae]?ll?[aeiu]m", t)):   # kalam / kalem / klam
+        return False
+    if any(w in t for w in _NOT_YET_WORDS):
+        return True
+    # glued Tunisian negation « ma…ch / m…nich »: makalamtounich, mklmounich
+    if _re_wc.search(r"(?<![a-z])ma?[a-z]*(kal|kl|kel)[a-z]*m[a-z]*(ch|sh)(?![a-z])", t):
+        return True
+    if _re_wc.search(r"ما?\s?\S*كلم\S*ش", t):
+        return True
+    return any(w in t for w in _WHEN_WORDS)
+
+
+def _call_wait_order(conv):
+    """His order that still waits for our confirmation call, or None."""
+    try:
+        from .models import Order
+        o = getattr(conv, "pending_order", None) or _find_order_for_conv(conv)
+        if o is not None and o.status in (Order.NON_CONFIRMEE, Order.CONFIRMEE,
+                                          Order.RAPPELER, Order.INJOIGNABLE):
+            return o
+    except Exception:
+        pass
+    return None
+
+
+def _call_wait_reply(lang):
+    if lang == "fr":
+        return ("Toutes nos excuses 🤍 notre équipe vous appelle au plus vite "
+                "pour confirmer la commande.")
+    if lang == "ar":
+        return "سامحنا 🤍 الفريق باش يكلمك في أقرب وقت باش نأكدو الكوموند."
+    return "Sam7na 🤍 fari9na bech ykallmek fi a9rab wa9t bech nconfirmiw el commande."
+
+
+_SWAP_WORDS = ("nbadel", "nbadil", "nbaddel", "badel", "badil", "beddel", "tbadel",
+               "tbadil", "échange", "echange", "changer", "akbir", "akbar", "asghar",
+               "asgher", "kbira", "kbir", "sghira", "sghir", "نبدل", "تبديل", "نبدّل",
+               "أكبر", "اكبر", "أصغر", "اصغر")
+_RECEIVED_EXTRA = ("wislitni", "wislit", "weslitni", "wsilitni", "wsolitni",
+                   "woslitni", "wsalitni", "wsoltni", "jetni", "وصلني")
+
+
+def _received_and_wants_swap(text):
+    """« wislitni commande ama nhib nbadil akbir chwaya » (Manou 2026-12-16) =
+    he RECEIVED it and wants another size -> the exchange answer, never
+    « commandtek msajla »."""
+    t = " %s " % " ".join((text or "").lower().split())
+    got = any(w in t for w in _RECEIVED_WORDS + _RECEIVED_EXTRA)
+    return got and any(w in t for w in _SWAP_WORDS)
+
+
+def _recent_exchange_answer(conv, minutes=120):
+    """True when one of our last messages (≤ 2 h) told him how to exchange."""
+    import time as _t
+    try:
+        now = _t.time()
+        for m in reversed((conv.messages or [])[-8:]):
+            if m.get("from") != "page":
+                continue
+            if _EXCHANGE_NUMBER in (m.get("text") or ""):
+                ts = _parse_msg_ts(m.get("ts"))
+                return ts is None or now - ts <= minutes * 60
+    except Exception:
+        pass
+    return False
+
+
+_REAL_PHOTO_RE = _re_wc.compile(
+    r"(photo|foto|taswira|tswira|swira|video|vid[ée]o|vd)\s*(r[ée]e?ll?e?|riell?|"
+    r"7a9i9i\w*|haqi9i\w*|haqiqi\w*|vrai\w*)|vraie?s?\s+photos?|"
+    r"(ab3a?th?|b3a?th?|tab3a?th?|ab3a?t|tab3al)\w*\s+(\w+\s+)?(photo|taswir\w*|tswir\w*|"
+    r"video|vd)|ابعث\S*\s+(\S+\s+)?(تصو|صور|فيديو)|"
+    r"(صور|تصوير|تصويرة|تصورة)\S*\s+حقيقي|خليني\s+نشوف|ورّ?يني|ورّ?يلي")
+
+
+def _asks_real_photo(text):
+    """« Brabi n7eb 3la photo réel », « ابعثلي تصورا… خليني نشوفه » (Noussa,
+    Rayen 2026-12-16) -> he wants a REAL photo: the team sends one."""
+    return bool(_REAL_PHOTO_RE.search(" ".join((text or "").lower().split())))
+
+
+def _real_photo_reply(lang):
+    if lang == "fr":
+        return "Oui 🤍 on vous envoie une vraie photo tout de suite."
+    if lang == "ar":
+        return "إي 🤍 توّا نبعثولك تصويرة حقيقية."
+    return "Ey 🤍 tawa nab3athoulek taswira réelle."
+
+
+_PRICE_NUM_RE = _re_wc.compile(r"(?<!\d)(\d{2,3})(?:[.,]\d+)?\s*(?:dt|dinars?|d\b|د|دينار)",
+                               _re_wc.I)
+_DISPUTE_CUES = ("ktbin", "ktib", "kteb", "mektoub", "maktoub", "mktoub", "écrit",
+                 "ecrit", "marqué", "marque ", "affich", "kifch", "kifech", "kifeh",
+                 "kifach", "3lech", "3leh", "3lach", "pourquoi", "comment ça",
+                 "كاتبين", "مكتوب", "كيفاش", "علاش", "fl article", "fel article",
+                 "f article", "fil article", "fl pub", "fel pub", "fl post", "fel post")
+
+
+def _price_dispute(conv, text):
+    """(our_price, his_price) when he CONTRADICTS the price we gave (« Kifch
+    89dt???? FL article ktbin 109dt » — mareimjohry 2026-12-16), else None."""
+    try:
+        t = " ".join((text or "").lower().split())
+        if not any(k in t for k in _DISPUTE_CUES):
+            return None
+        his = [int(x) for x in _PRICE_NUM_RE.findall(t)]
+        if not his:
+            return None
+        ours = []
+        for m in reversed((conv.messages or [])[-12:]):
+            if m.get("from") == "page":
+                ours = [int(x) for x in _PRICE_NUM_RE.findall((m.get("text") or "").lower())
+                        if int(x) != int(_LIVRAISON_FEE_DT)]
+                if ours:
+                    break
+        if not ours:
+            return None
+        other = [h for h in his if h not in ours and h != int(_LIVRAISON_FEE_DT)]
+        if other:
+            return ours[0], other[0]
+        return None
+    except Exception:
+        return None
+
+
+def _price_dispute_reply(lang):
+    if lang == "fr":
+        return "Excusez-nous 🤍 on vérifie le prix et on revient vers vous tout de suite."
+    if lang == "ar":
+        return "سامحنا 🤍 نثبّتو في السوم ونرجعولك توّا."
+    return "Sam7na 🤍 nthabtou fel prix w nraj3oulek tawa."
+
+
+_ADDRESS_CUES = ("adress", "adresse", "address", "nahj", "rue ", "hay ", "7ay ",
+                 "cité", "cite ", "avenue", "av ", "résidence", "residence",
+                 "immeuble", "imm ", "appartement", "route", "km ", "gouvernorat",
+                 "délégation", "delegation", "wileya", "wilaya", "mo3tamdia",
+                 "عنوان", "نهج", "حي ", "شارع", "ولاية", "معتمدية", "منطقة", "عمارة",
+                 "قدام", "بجنب", "9odem", "9oddem", "b jenb", "bjanb")
+
+
+def _is_address_addition(text):
+    """A short message that only ADDS address details (« Okk adress hay hlel
+    nahj 3031 » — ayari 2026-12-16), no question in it."""
+    t = " %s " % " ".join((text or "").lower().split())
+    if not t.strip() or "?" in t or "؟" in t or len(t) > 160:
+        return False
+    return any(k in t for k in _ADDRESS_CUES)
+
+
+def _address_added_reply(lang):
+    if lang == "fr":
+        return "C'est noté 🤍 on a ajouté l'adresse à votre commande."
+    if lang == "ar":
+        return "باهي 🤍 زدنا العنوان للكوموند متاعك."
+    return "Behi 🤍 zedna l'adresse lel commande."
+
+
+_COLOUR_Q_RE = _re_wc.compile(
+    r"couleurs?|coloris|colou?rs?|l[ae]?wen|alwen|el wen|ألوان|الوان|الألوان|لون")
+
+
+def _asks_colours(text):
+    """« Quelles sont les couleurs disponibles ? », « chnouma el alwen ? »
+    (Chokri 2026-12-16 got « disponible + prix » and no colour)."""
+    t = " ".join((text or "").lower().split())
+    if not _COLOUR_Q_RE.search(t):
+        return False
+    return ("?" in t or "؟" in t or any(k in t for k in (
+        "quel", "dispo", "fama", "famma", "chnouma", "chnowa", "chnia", "ach",
+        "what", "which", "ech", "شنو", "شنية", "فما", "شنوما", "موجود")))
+
+
+def _colours_reply(conv, page, lang):
+    """The real colours in stock of the product he's on, or '' if unknown."""
+    try:
+        offer, confident, _n = _resolve_ad_line_offer(conv, page, [], [])
+    except Exception:
+        offer, confident = None, False
+    if offer is None or not confident:
+        try:
+            _idf = (getattr(conv, "identified_offer", "") or "").strip()
+            offer = _offer_by_name(_idf) if _idf else None
+        except Exception:
+            offer = None
+    if offer is None:
+        return ""
+    try:
+        facts = _offer_stock_facts(offer)
+    except Exception:
+        facts = []
+    cols = [c for c, sizes in facts if c and sizes]
+    if not cols:
+        return ""
+    lst = ", ".join(cols)
+    if lang == "fr":
+        return "Couleurs disponibles : %s 🤍 laquelle vous plaît ?" % lst
+    if lang == "ar":
+        return "الألوان المتوفرة : %s 🤍 أنهو اللون اللي يعجبك؟" % lst
+    return "El couleurs mawjoudin : %s 🤍 anahou el loun eli y3ajbek ?" % lst
+
+
+_DETAIL_RE = _re_wc.compile(
+    r"longueur|toul|tool|\bt[ou]+l\b|طول|length|mannequin|mannequine|modèle fait|"
+    r"le mod[eè]le (mesure|fait|porte)|mati[eè]re|tissu|9mach|9maach|قماش|coton|"
+    r"polyester|laine|cuir|ma7loul|bel bond|bl bond|b bond|élastique|elastique|"
+    r"elastic|doubl[ée]|doublure|épais|epais|khfif|thkil|poids|mesures?|dimensions?|"
+    r"\bcm\b|largeur|3ordh|عرض|كم\s+سنتي")
+
+
+def _is_product_detail_q(text):
+    """Length / model height / fabric / waist… (Hedia « longueur bomber »,
+    Nisrine « toul mannequin », Noussa « serwel ma7loul walla bl bond »)."""
+    t = " ".join((text or "").lower().split())
+    return bool(t) and bool(_DETAIL_RE.search(t))
+
+
+_CONTRADICT_RE = _re_wc.compile(
+    r"^\s*(la|lé|non|لا)\s*[,،!.]?\s*(hedhi|hedha|hethi|c'?est|ce n'?est|هذي|هذا|هذيا)\b"
+    r".*\b(moch|mouch|mech|pas|موش|مش)\b", _re_wc.I)
+
+
+def _contradicts_customer(reply):
+    """« La, hedhi veste Ferrari double face, moch pull w pantalon » (Aziz
+    2026-12-16): luna told the customer he's wrong about his own photo."""
+    r = " ".join((reply or "").split())
+    return bool(_CONTRADICT_RE.search(r)) or bool(_re_wc.search(
+        r"^\s*(ey|oui|إي)\s*[,،]?\s*(hedhi|hedha|c'?est|هذي)\b.*\b(moch|mouch|pas|موش)\b",
+        r, _re_wc.I))
 
 
 # --- SPAM / PERSONAL CONTENT (owner 2026-12-14) ------------------------------
@@ -4651,6 +4957,50 @@ def _watchdog_confirm_order(c, platform):
     return True
 
 
+# A forgotten photo / shared reel is still answered up to 3 h later (text: 1 h).
+_WD_TEXT_MAX_S = 3600
+_WD_PHOTO_MAX_S = 3 * 3600
+
+
+def _burst_needs_photo_worker(conv):
+    """His unanswered messages contain a PHOTO or a shared REEL (not a plain
+    video): only the PRICE worker can read those, luna libre can't see them."""
+    ph, vd = _burst_new_media(conv)
+    if vd:
+        return False
+    if ph:
+        return True
+    msgs = conv.messages or []
+    li = _latest_client_index(msgs)
+    if li < 0:
+        return False
+    m = msgs[li]
+    return (m.get("kind") == "shared_reel"
+            or (m.get("text") or "").strip().startswith("🎬 Reel partagé"))
+
+
+def _watchdog_photo_retry(c, key_id, waited_s):
+    """The first relaunch of a photo / reel left no result (server restart,
+    crash, failed send): analyse it ONE more time, then give it to the team.
+    (wall check 2026-12-19: 12 customers with a photo or reel left unanswered.)
+    Returns True when the photo analysis was started again."""
+    from django.core.cache import cache as _cc
+    from .models import TeamTask as _TT
+    if _cc.add("wd_photo2:%s:%s" % (c.pk, key_id), 1, 6 * 3600):
+        _brain_outcome(c.pk, "🐕 chien de garde : analyse photo relancée une "
+                       "2e fois (message sans réponse depuis %d min)"
+                       % int(waited_s // 60))
+        _delayed_price_autoreply(
+            c.pk, c.page_id, c.sender_id,
+            "instagram" if c.platform == "instagram" else "messenger")
+        return True
+    if not _TT.objects.filter(conversation_id=c.pk, status=_TT.OPEN).exists():
+        _open_team_task(c.pk, "unanswered",
+                        summary="Photo / reel sans réponse depuis %d min."
+                        % int(waited_s // 60))
+    return False
+
+
 def _reply_watchdog(max_convs=15, boot=False):
     """SAFETY NET (owner 2026-12-08, Bou Zayen: « N7el mahou lcolier 9bal ? » got
     NO reply and luna left no trace — her waiting background thread was most
@@ -4668,7 +5018,11 @@ def _reply_watchdog(max_convs=15, boot=False):
         # One « just restarted » pass for ALL processes of this deploy: the
         # messages that arrived BEFORE the restart lost their reply thread
         # (14/12 15:56 deploy: 6 chats waited 4+ min for the normal pass).
-        if not _cc.add("reply_watchdog_boot:%s" % _DEPLOY_ID, 1, 6 * 3600):
+        # (+ the minute this process started: a worker RECYCLED mid-deploy by
+        # gunicorn also killed its waiting replies — wall check 2026-12-16)
+        if not _cc.add("reply_watchdog_boot:%s:%s" % (_DEPLOY_ID,
+                                                       int(_PROCESS_START // 60)),
+                       1, 6 * 3600):
             return 0
         max_convs = max(max_convs, 40)
     elif not _cc.add("reply_watchdog_tick", 1, 50):
@@ -4679,8 +5033,9 @@ def _reply_watchdog(max_convs=15, boot=False):
     now = _tm.time()
     n = 0
     qs = (_MC.objects.filter(page_id__in=pids,
-                             updated_at__gte=_tz.now() - _td(minutes=70))
-          .exclude(status=_MC.IGNORED).order_by("-updated_at")[:80])
+                             updated_at__gte=_tz.now()
+                             - _td(seconds=_WD_PHOTO_MAX_S + 600))
+          .exclude(status=_MC.IGNORED).order_by("-updated_at")[:200])
     for c in qs:
         if n >= max_convs:
             break
@@ -4696,12 +5051,16 @@ def _reply_watchdog(max_convs=15, boot=False):
             mts = _parse_msg_ts(m.get("ts"))
             if mts is None:
                 continue
+            if now - mts > _WD_PHOTO_MAX_S:
+                continue
+            _media = _burst_needs_photo_worker(c)
+            _max_age = _WD_PHOTO_MAX_S if _media else _WD_TEXT_MAX_S
             if boot:
                 # only messages from BEFORE this restart (their worker died);
                 # newer ones have a live worker of their own
-                if not (mts < _PROCESS_START - 3 and 20 <= now - mts <= 3600):
+                if not (mts < _PROCESS_START - 3 and 20 <= now - mts <= _max_age):
                     continue
-            elif not (240 <= now - mts <= 3600):
+            elif not (240 <= now - mts <= _max_age):
                 continue
             _prior = set(" ".join((x.get("text") or "").split())
                          for x in msgs[:li + 1]
@@ -4722,6 +5081,15 @@ def _reply_watchdog(max_convs=15, boot=False):
             # (the watchdog's OWN « relancée » note is not luna handling it —
             # after a restart that relaunch may have died too)
             _own_note = "chien de garde" in _bout  # stored as « dd/mm hh:mm:ss — 🐕 … »
+            # PHOTO / REEL whose analysis was relaunched (or crashed) and gave no
+            # result: luna libre can't see it -> analyse it again, then the team.
+            if (_media and not boot and _bts and _bts >= mts
+                    and (_own_note or _PHOTO_FAIL_MARK in _bout)):
+                # 3 min: the analysis itself can take ~2 min
+                if now - _bts >= 180 and _watchdog_photo_retry(
+                        c, m.get("mid") or li, now - mts):
+                    n += 1
+                continue
             if (_bts and _bts >= mts and "l'équipe parle avec ce client" not in _bout
                     and not (boot and _own_note)):
                 # NO-REPLY FALLBACK (owner 2026-12-14): a part of the system
@@ -4784,6 +5152,39 @@ def _reply_watchdog(max_convs=15, boot=False):
                 # (kazdawibassem 2026-12-14, deploys at ~17:37 and ~17:40)
                 _key += ":boot%s" % _DEPLOY_ID
             if not _cc.add(_key, 1, 6 * 3600):
+                # Already relaunched once and STILL unanswered (wall check
+                # 2026-12-16: Jihene « 📷 + Prix svp », sono.mmxi « Prix » —
+                # the relaunched worker stayed silent and left no trace, so the
+                # chat was dropped: no answer, no team task). After 8 min:
+                # luna reads the whole chat once; after that, the team gets it.
+                try:
+                    if _media and not boot:
+                        if now - mts >= 480 and _watchdog_photo_retry(
+                                c, m.get("mid") or li, now - mts):
+                            n += 1
+                    elif now - mts >= 480:
+                        _fk = "wd_full:%s:%s" % (c.pk, m.get("mid") or li)
+                        _plat1 = ("instagram" if c.platform == "instagram"
+                                  else "messenger")
+                        if _cc.add(_fk, 1, 6 * 3600):
+                            _brain_outcome(c.pk, "🐕 chien de garde : relance sans "
+                                           "effet — luna relit toute la "
+                                           "conversation (%d min)"
+                                           % int((now - mts) // 60))
+                            _delayed_brain_autoreply(c.pk, c.page_id, c.sender_id,
+                                                     _plat1, free=True, delay=0,
+                                                     full_first=True)
+                            n += 1
+                        elif now - mts >= 720:
+                            from .models import TeamTask as _TT3
+                            if not _TT3.objects.filter(conversation_id=c.pk,
+                                                       status=_TT3.OPEN).exists():
+                                _open_team_task(
+                                    c.pk, "unanswered",
+                                    summary="Sans réponse depuis %d min : « %s »"
+                                    % (int((now - mts) // 60), _lt[:160] or "📷 photo"))
+                except Exception:
+                    pass
                 continue  # already relaunched once for this message
             _plat = "instagram" if c.platform == "instagram" else "messenger"
             # His ORDER is complete (phone + address + size) but the « وصلنا
@@ -4806,8 +5207,7 @@ def _reply_watchdog(max_convs=15, boot=False):
             # A forgotten PHOTO (often after a redeploy killed the photo
             # analysis — Ahmed Jouini 2026-12-10) needs the PRICE worker, which
             # can read images; luna libre can't and would only park it.
-            _ph, _vd = _burst_new_media(c)
-            if _ph and not _vd:
+            if _media:
                 _delayed_price_autoreply(c.pk, c.page_id, c.sender_id, _plat)
                 _what = "analyse photo relancée"
             else:
@@ -5274,10 +5674,46 @@ def _test_name_in_stock(name):
     if not nm:
         return False
     try:
-        return any(_offer_stock_facts(o)
-                   for o in Offer.objects.filter(name__iexact=nm, is_active=True))
+        if any(_offer_stock_facts(o)
+               for o in Offer.objects.filter(name__iexact=nm, is_active=True)):
+            return True
     except Exception:
         return False
+    # Same product sold under ANOTHER name (owner 2026-12-14: « robe évasé it
+    # is robe bella ») -> in stock too. Wall check 2026-12-16: slimmaha and
+    # yasmine were told « new model, ~2 weeks » for an in-stock dress.
+    try:
+        twin = _test_stock_twin_name(nm)
+        if twin:
+            return any(_offer_stock_facts(o)
+                       for o in Offer.objects.filter(name__iexact=twin, is_active=True))
+    except Exception:
+        pass
+    return False
+
+
+# Test product name -> the in-stock offer it really is. Extra pairs can be
+# added without a deploy in the config key TEST_STOCK_TWINS
+# (« robe évasé = ROBE BELLA ; other test = OTHER OFFER »).
+_TEST_STOCK_TWINS = {"robe evase": "ROBE BELLA"}
+
+
+def _test_stock_twin_name(test_name):
+    import unicodedata as _ud
+
+    def _k(s):
+        s = _ud.normalize("NFKD", (s or "").lower())
+        return " ".join("".join(ch for ch in s if not _ud.combining(ch)).split())
+    pairs = dict((_k(a), b) for a, b in _TEST_STOCK_TWINS.items())
+    try:
+        for part in (_cfg("TEST_STOCK_TWINS", "") or "").split(";"):
+            if "=" in part:
+                a, b = part.split("=", 1)
+                if a.strip() and b.strip():
+                    pairs[_k(a)] = b.strip()
+    except Exception:
+        pass
+    return pairs.get(_k(test_name), "")
 
 
 def _test_from_ad(conv, tests=None):
@@ -5524,7 +5960,11 @@ def _conv_test_product(conv, order=None):
     if _fb:
         for m in (getattr(conv, "messages", None) or []):
             raw = m.get("raw") if isinstance(m, dict) else None
-            acd = (raw or {}).get("ads_context_data") or {}
+            if not isinstance(raw, dict):
+                continue  # (a list here crashed debug-conv — chat 108521)
+            acd = raw.get("ads_context_data") or {}
+            if not isinstance(acd, dict):
+                continue
             blob = " ".join(str(acd.get(k) or "") for k in ("photo_url", "post_id"))
             for fid in _re.findall(r"\d{12,}", blob):
                 if fid in _fb:
@@ -16776,6 +17216,7 @@ def _is_order_go(text):
     # where / when / cancel / change / not = another question, never a « go »
     if _re.search(r"(?<![a-z])(win|wini|wa9tech|wa9teh|waktech|imta|wsolt|wselt|"
                   r"wsel|yousel|youssel|livr\w*|annul\w*|badel|nbadel|beddel|"
+                  r"n?b[ae]dd?[ie]l\w*|w[ie]?s[ie]?l[ie]?t\w*|wosl\w*|"
                   r"ma3adech|ma3adach|mouch|manich|bla|chabeb|ltaw|mazel|lé|la)"
                   r"(?![a-z])", t) or any(k in t for k in (
                       "وين", "وقتاش", "إمتى", "امتى", "الغي", "ألغي", "نبدل",
@@ -17283,6 +17724,17 @@ def _ai_fallback_brain(conv, page=None, model=None, free=False, full=False):
         "VOCABULAIRE (règle du patron 2026-12-14) : pour « appelle-nous » écris "
         "TOUJOURS « kallamna » (« kallamni » = appelle-moi), JAMAIS « 3ayetelna », "
         "« 3ayetli » ni « عيطلنا ». "
+        "NE CONTREDIS JAMAIS LE CLIENT sur ce que montre SA photo ou sur le produit "
+        "qu'il veut (« c'est un pull et un pantalon ») : ne dis jamais « non, c'est "
+        "la veste X, pas … ». S'il dit que c'est un autre produit → needs_human=true "
+        "(l'équipe vérifie sa photo). "
+        "PHOTO RÉELLE : s'il demande une vraie photo / vidéo du produit (« photo "
+        "réel », « ابعثلي تصويرة », « خليني نشوف »), ne réponds PAS « la qualité est "
+        "top » : dis qu'on lui envoie une photo (« Ey 🤍 tawa nab3athoulek taswira ») "
+        "et mets needs_human=true pour que l'équipe l'envoie. "
+        "QUESTION DE DÉTAIL (longueur, taille du mannequin, matière, élastique…) : "
+        "réponds seulement si le contexte te donne ce fait ; sinon needs_human=true "
+        "avec la question dans le résumé — jamais d'invention. "
         "RÈGLE ABSOLUE : n'invente JAMAIS un prix, une date de livraison précise, "
         "ni une promotion — aucun chiffre de ta part. DÉLAI DE LIVRAISON : si le "
         "contexte te donne une ligne « DÉLAI LIVRAISON », tu PEUX répondre à "
@@ -37173,6 +37625,85 @@ def api_messenger_webhook(request):
                             pass
                         _lang = _customer_lang(conv)
                         _ans = ""
+                        # WALL CHECK 2026-12-16 (owner: « fix all »): cases the
+                        # check found answered wrong or left silent — decided
+                        # here, before the normal agents.
+                        _wc_done = False
+                        _wc_ans = ""
+                        _swap_now = False
+                        try:
+                            _wt = (text or "").strip()
+                            if _price_only_on and _wt:
+                                _disp = _price_dispute(conv, _wt)
+                                _wc_order = None
+                                if _disp:
+                                    # he contradicts our price -> no more auto
+                                    # price for 2 h; the team decides
+                                    from django.core.cache import cache as _ccwc
+                                    _ccwc.set("price_dispute:%s" % conv.pk, 1, 2 * 3600)
+                                    _open_team_task(
+                                        conv.pk, "price_dispute",
+                                        summary="Le client conteste le prix : luna a "
+                                                "dit %s DT, lui a vu %s DT — « %s »"
+                                                % (_disp[0], _disp[1], _wt[:160]))
+                                    _wc_ans = _price_dispute_reply(_lang)
+                                    _wc_done = True
+                                elif _received_and_wants_swap(_wt):
+                                    _swap_now = True
+                                    _dint = "exchange"
+                                    _order_go_now = False
+                                elif (_asks_about_our_call(_wt)
+                                      and _call_wait_order(conv) is not None):
+                                    _open_team_task(
+                                        conv.pk, "call_pending",
+                                        summary="Il attend toujours notre appel : "
+                                                "« %s »" % _wt[:160])
+                                    _wc_ans = _call_wait_reply(_lang)
+                                    _wc_done = True
+                                elif _asks_real_photo(_wt):
+                                    _open_team_task(
+                                        conv.pk, "photo_request",
+                                        summary="📸 Il veut une VRAIE photo du produit : "
+                                                "« %s » — envoyez-lui une photo réelle."
+                                                % _wt[:160])
+                                    _wc_ans = _real_photo_reply(_lang)
+                                    _wc_done = True
+                                elif (getattr(conv, "pending_order_id", None)
+                                      and conv.auto_replied
+                                      and _is_address_addition(_wt)
+                                      and not _extract_tn_phone(_wt)):
+                                    _wc_order = conv.pending_order
+                                    if _wc_order is not None:
+                                        _write_luna_note_on_order(
+                                            _wc_order,
+                                            "📍 Le client ajoute à son adresse : « %s »"
+                                            % _wt[:200], by="🤖 luna · adresse")
+                                        _wc_ans = _address_added_reply(_lang)
+                                        _wc_done = True
+                                elif _is_product_detail_q(_wt):
+                                    # luna answers if she knows (product facts),
+                                    # and the team always sees the question
+                                    _open_team_task(
+                                        conv.pk, "product_detail",
+                                        summary="❓ Question sur le produit : « %s »"
+                                                % _wt[:160])
+                                    _dint = "other"
+                                    _price_q = False
+                                elif _asks_colours(_wt):
+                                    _cr = _colours_reply(conv, _sp_here, _lang)
+                                    if _cr:
+                                        _wc_ans = _cr
+                                        _wc_done = True
+                                # just told him how to EXCHANGE -> no new price /
+                                # order ask on his next words (Bassem 2026-12-16)
+                                if (not _wc_done and not _swap_now
+                                        and _dint in ("price", "order", "availability",
+                                                      "greeting")
+                                        and _recent_exchange_answer(conv)):
+                                    _dint = "other"
+                                    _price_q = False
+                        except Exception:
+                            pass
                         # ORDER ALREADY CAPTURED + a new text from the customer:
                         # luna checks (in the background) whether it adds a NEW
                         # special demand (« a partir mn 15:30 », « ba3d el 3asr »…)
@@ -37283,7 +37814,11 @@ def api_messenger_webhook(request):
                                 _browse = _browse_request(conv)
                             except Exception:
                                 _browse = None
-                        if _price_only_on and (text or "").strip() == _UNREADABLE_MARKER:
+                        if _wc_done:
+                            _ans = _wc_ans
+                            _react_mid = None
+                            _faq_fired = True
+                        elif _price_only_on and (text or "").strip() == _UNREADABLE_MARKER:
                             # He SENT something we can't read (shared FB post /
                             # Marketplace item…): say so and ask for a screenshot —
                             # never the plain « ab3athelna taswira » that makes him
@@ -37428,6 +37963,7 @@ def api_messenger_webhook(request):
                                 pass
                             _ans = ""
                         elif (_dint == "exchange" and _price_only_on
+                              and not _swap_now
                               and _is_received_notice(text)):
                             # « Wsltni (la commande) » with no problem in it:
                             # a warm « bsa7tek », never the exchange line

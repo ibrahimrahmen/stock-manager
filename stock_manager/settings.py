@@ -82,6 +82,15 @@ CACHES = {
     'default': {
         'BACKEND': 'django.core.cache.backends.db.DatabaseCache',
         'LOCATION': 'django_cache_table',
+        # The default MAX_ENTRIES (300) was far too small: with hundreds of
+        # chats a day, Django kept deleting a third of the entries — reply
+        # locks, « already relaunched » marks, luna's outcome notes, photo
+        # memory… (owner 2026-12-16: chats with « luna never ran »). Expired
+        # entries are still removed first; culling only above 200 000.
+        'OPTIONS': {
+            'MAX_ENTRIES': 200000,
+            'CULL_FREQUENCY': 10,
+        },
     }
 }
 
