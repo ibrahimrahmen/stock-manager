@@ -279,6 +279,23 @@ def _wa_graph(method, path, payload=None):
         return getattr(e, "code", 0), body
 
 
+
+def _meta_graph_get(path, token):
+    """Read-only Graph API GET; the JSON, or {"error": ...}. The token never leaves the server."""
+    import urllib.parse
+    import urllib.request
+    sep = "&" if "?" in path else "?"
+    url = f"https://graph.facebook.com/v21.0/{path}{sep}access_token={urllib.parse.quote(token or '', safe='')}"
+    try:
+        with urllib.request.urlopen(url, timeout=20) as resp:
+            return json.loads(resp.read())
+    except Exception as e:
+        try:
+            return json.loads(e.read())
+        except Exception:
+            return {"error": {"message": type(e).__name__}}
+
+
 @_owner_only
 @require_POST
 def api_whatsapp_test(request):
@@ -327,6 +344,29 @@ def api_whatsapp_test(request):
                                                        if c.get("variant_id") and ai_office._wa_photo(c["variant_id"])), None)}
             if body.get("send"):
                 out["salma_demo"]["sent"] = ai_office.whatsapp_reply(demo_to, str(body.get("salma_demo")))
+    if body.get("meta_write_check"):
+        # READ-ONLY: what the Meta key may do, and where each campaign's budget sits.
+        from .views import _cfg
+        token = _cfg("META_ACCESS_TOKEN", "").strip()
+        per = dict(p.strip().replace("act_", "").split(":", 1) for p in
+                   _cfg("META_AD_ACCOUNT_TOKENS", "").split(",") if ":" in p)
+        accounts = [a.strip().replace("act_", "") for a in _cfg("META_AD_ACCOUNT_ID", "").split(",") if a.strip()]
+        report = {}
+        for acc in accounts:
+            tok = per.get(acc, token)
+            perms = _meta_graph_get("me/permissions", tok)
+            info = _meta_graph_get(f"act_{acc}?fields=currency,account_status", tok)
+            camps = _meta_graph_get(f"act_{acc}/campaigns?fields=name,daily_budget,lifetime_budget,"
+                                    "effective_status&effective_status=['ACTIVE']&limit=5", tok)
+            report[acc[-4:]] = {
+                "own_token": acc in per,
+                "granted": sorted(p["permission"] for p in perms.get("data", []) if p.get("status") == "granted"),
+                "perm_error": (perms.get("error") or {}).get("message", "")[:120],
+                "currency": info.get("currency"), "account_status": info.get("account_status"),
+                "sample": [{"cbo_daily": c.get("daily_budget"), "lifetime": c.get("lifetime_budget")}
+                           for c in camps.get("data", [])],
+                "camp_error": (camps.get("error") or {}).get("message", "")[:120]}
+        out["meta_write_check"] = report
     if body.get("telegram_setup"):
         from . import salma_telegram
         out["telegram"] = salma_telegram.setup()

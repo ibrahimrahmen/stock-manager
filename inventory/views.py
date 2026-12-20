@@ -2478,6 +2478,7 @@ _CONFIG_SECTIONS = [
         ("RESEND_API_KEY", "Clé API Resend (email)", True),
         ("TELEGRAM_BOT_TOKEN", "Token du bot Telegram", True),
         ("TELEGRAM_CHAT_ID", "Chat ID Telegram", False),
+        ("ADS_TELEGRAM_BOT_TOKEN", "Token du bot Ads Manager (BotFather)", True),
     ]),
     ("Google Drive (catalogue → Meta AI)", "🗂️", [
         ("GOOGLE_SA_JSON", "Clé JSON du compte de service Google", True),
