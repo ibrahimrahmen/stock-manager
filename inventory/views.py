@@ -4979,6 +4979,18 @@ def _burst_needs_photo_worker(conv):
             or (m.get("text") or "").strip().startswith("🎬 Reel partagé"))
 
 
+def _only_untimed_reel(conv):
+    """The chat holds ONE customer message, a shared reel added by the Instagram
+    share lookup (stored with no time), and nobody has answered."""
+    msgs = conv.messages or []
+    users = [m for m in msgs if m.get("from") == "user"]
+    if len(users) != 1 or users[0].get("kind") != "shared_reel" \
+            or _parse_msg_ts(users[0].get("ts")) is not None:
+        return False
+    return not any(m.get("from") == "page" and _thread_msg_flag(m) != "system"
+                   for m in msgs)
+
+
 def _watchdog_photo_retry(c, key_id, waited_s):
     """The first relaunch of a photo / reel left no result (server restart,
     crash, failed send): analyse it ONE more time, then give it to the team.
@@ -5049,6 +5061,9 @@ def _reply_watchdog(max_convs=15, boot=False):
                 continue
             m = msgs[li]
             mts = _parse_msg_ts(m.get("ts"))
+            if mts is None and _only_untimed_reel(c):
+                # the reel opened the chat: the chat's creation is its time
+                mts = c.created_at.timestamp()
             if mts is None:
                 continue
             if now - mts > _WD_PHOTO_MAX_S:
@@ -36848,6 +36863,11 @@ def api_messenger_webhook(request):
                                     except Exception:
                                         pass
                                     _c.save(update_fields=_upd)
+                                    # A reel alone never started a reply (wall
+                                    # check 2026-12-19) -> price worker now.
+                                    if "messages" in _upd and _only_untimed_reel(_c):
+                                        _delayed_price_autoreply(
+                                            _c.pk, pg, sn, "instagram")
                                 elif _info.get("kind") == "media" and _info.get("media_url"):
                                     # A shared raw frame. Do NOT Vision-guess the
                                     # product into source_campaign_name — that made
