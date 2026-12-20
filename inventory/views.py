@@ -13959,6 +13959,10 @@ def api_scan_reception(request):
 
     from .models import log_action, AuditLog
     if result.get("status") == "ok":
+        try:
+            _release_rupture_orders()   # 📦 waiting orders whose stock is back
+        except Exception:
+            pass
         unit_bc = (result.get("unit") or {}).get("barcode", barcode)
         log_action(
             request.user, AuditLog.SCAN_RECEPTION,
@@ -24257,10 +24261,14 @@ def orders_list(request):
         status_filter = "non_confirmee"
 
     qs = Order.objects.select_related("customer", "region", "sales_page").prefetch_related(
-        "lines__product", "order_offers", "shipping_orders"
+        "lines__product__parent_product", "lines__variant", "order_offers", "shipping_orders"
     )
     # Orders sent to a product test leave the list until they're sent back.
     qs = qs.filter(sent_to_test__isnull=True)
+    # « 📦 Rupture » orders too, until their stock arrives (they come back by
+    # themselves then).
+    _release_rupture_orders()
+    qs = qs.filter(waiting_stock_at__isnull=True)
 
     # Source filter: barats.tn / arrow.tn / converty, facebook (every other
     # page), or one specific page (page_<id>). Default = all sources.
@@ -24402,6 +24410,14 @@ def orders_list(request):
     except Exception:
         _dm_map = {}
 
+    # 📦 out-of-stock badge (one stock query for the whole page)
+    _sidx = None
+    for o in orders:
+        o.rupture = []
+        if o.status in _RUPTURE_STATUSES and not (o.bordereau_barcode or "").strip():
+            if _sidx is None:
+                _sidx = _stock_index()
+            o.rupture = _order_stock_issues(o, _sidx)
     for o in orders:
         o.dm_platform = _dm_map.get(o.id, "")
         live_count = order_counts.get(o.customer_id, 1)
@@ -24430,8 +24446,10 @@ def orders_list(request):
     # a product test — they're hidden from the list, so the counts must match
     # (otherwise the "non confirmé" count stays high after sending to test).
     counts_qs = _apply_order_source_filter(
-        Order.objects.filter(sent_to_test__isnull=True), source_filter
+        Order.objects.filter(sent_to_test__isnull=True, waiting_stock_at__isnull=True),
+        source_filter
     )
+    rupture_count = Order.objects.filter(waiting_stock_at__isnull=False).count()
     # Chip counts follow the same rules: an explicit date range scopes every
     # status; otherwise 'Aujourd'hui' limits early statuses only.
     if range_active:
@@ -24474,6 +24492,7 @@ def orders_list(request):
             pass
 
     return render(request, "inventory/orders_list.html", {
+        "rupture_count": rupture_count,
         "orders": orders,
         "status_filter": status_filter,
         "source_filter": source_filter,
@@ -26938,6 +26957,9 @@ def api_orders_search(request):
             "scheduled_for": o.scheduled_for.strftime("%Y-%m-%d") if o.scheduled_for else "",
             "is_exchange": bool(o.exchange_of_id),
             "dm_platform": _dm_map.get(o.id, ""),
+            "rupture": [i["label"] for i in _order_stock_issues(o)]
+            if o.status in _RUPTURE_STATUSES else [],
+            "waiting_stock": bool(o.waiting_stock_at),
         })
     return JsonResponse({"status": "ok", "results": results, "count": len(results)})
 
@@ -30233,6 +30255,256 @@ def _same_colour_with_size(product, variant_id, size):
                   and _size_as_stocked(product, fv.id, size) in _colour_sizes(product, fv.id)):
                 best = fv.id   # at least a colour name that HAS this size
     return best
+
+
+# ===================== 📦 RUPTURE (owner 2026-12-20) =========================
+# An order whose size / colour has NO stock gets a red badge; the team moves it
+# to « 📦 Rupture » with a button (the order is kept, the team calls the
+# customer). The Rupture page groups them by product × colour × size = what to
+# produce again. When the units are scanned in, the order goes back to
+# « Non confirmée » by itself with a « ✅ stock arrivé » note.
+_RUPTURE_STATUSES = ("non_confirmee", "confirmee", "rappeler_plus_tard", "injoignable")
+_COLOUR_CANON = {"black": "noir", "white": "blanc", "red": "rouge", "blue": "bleu",
+                 "green": "vert", "gray": "gris", "grey": "gris", "yellow": "jaune",
+                 "pink": "rose", "brown": "marron", "purple": "violet"}
+
+
+def _colour_key(c):
+    import re as _r
+    k = _r.sub(r"[^a-z]", "", (c or "").lower())
+    return _COLOUR_CANON.get(k, k)
+
+
+def _stock_index():
+    """{(root product id, colour, size code): units in stock} — ONE query."""
+    from collections import defaultdict
+    from django.db.models import Count
+    from .models import ProductUnit
+    idx = defaultdict(int)
+    for r in (ProductUnit.objects.filter(status__in=(ProductUnit.IN_STOCK,
+                                                     ProductUnit.RETURNED))
+              .values("variant__product_id", "variant__product__parent_product_id",
+                      "variant__color_label", "variant__color_name", "size")
+              .annotate(n=Count("id"))):
+        root = r["variant__product__parent_product_id"] or r["variant__product_id"]
+        ck = _colour_key(r["variant__color_label"] or r["variant__color_name"])
+        idx[(root, ck, _undisp_size(str(r["size"] or "").strip()))] += r["n"]
+    return idx
+
+
+def _order_stock_issues(order, idx=None):
+    """Articles of an ACTIVE order (not shipped) with not enough stock:
+    [{product, colour, size, missing, have, label}]. Lines without a colour or
+    a size are skipped (nothing to check yet). Never raises."""
+    from collections import defaultdict
+    try:
+        if (order.status not in _RUPTURE_STATUSES or (order.bordereau_barcode or "").strip()
+                or getattr(order, "exchange_of_id", None)):
+            return []
+        need, info = defaultdict(int), {}
+        for ln in order.lines.all():
+            if not ln.variant_id or not (ln.size or "").strip():
+                continue
+            p, v = ln.product, ln.variant
+            root = p.parent_product_id or p.id
+            col = v.color_label or v.color_name or ""
+            key = (root, _colour_key(col), _undisp_size(ln.size.strip()))
+            need[key] += ln.quantity or 1
+            info[key] = ((p.parent_product.name if p.parent_product_id else p.name),
+                         col, _disp_size(key[2]), root)
+        if not need:
+            return []
+        if idx is None:
+            idx = _stock_index()
+        out = []
+        for k, q in need.items():
+            have = idx.get(k, 0)
+            if have < q:
+                pn, col, sz, root = info[k]
+                out.append({"product": pn, "colour": col, "size": sz, "root": root,
+                            "missing": q - have, "have": have,
+                            "label": "%s %s %s" % (pn, col, sz)})
+        return out
+    except Exception:
+        return []
+
+
+def _release_rupture_orders(force=False):
+    """Waiting orders whose stock is back -> back to the orders list with a
+    « ✅ stock arrivé » note; cancelled / shipped ones simply leave the list.
+    At most once a minute unless force. Returns how many came back."""
+    from django.core.cache import cache as _cc
+    from .models import Order
+    if not force and not _cc.add("rupture_release", 1, 60):
+        return 0
+    n = 0
+    try:
+        # oldest first: they get the stock first
+        qs = list(Order.objects.filter(waiting_stock_at__isnull=False)
+                  .order_by("waiting_stock_at")
+                  .prefetch_related("lines__product__parent_product", "lines__variant")[:500])
+        if not qs:
+            return 0
+        idx = _stock_index()
+        for o in qs:
+            if o.status not in _RUPTURE_STATUSES or (o.bordereau_barcode or "").strip():
+                o.waiting_stock_at = None
+                o.save(update_fields=["waiting_stock_at", "updated_at"])
+                continue
+            if _order_stock_issues(o, idx):
+                continue
+            # this order takes those units: the next waiting order only comes
+            # back if there is stock left for it too (1 piece = 1 customer)
+            for ln in o.lines.all():
+                if ln.variant_id and (ln.size or "").strip():
+                    _k = (ln.product.parent_product_id or ln.product.id,
+                          _colour_key(ln.variant.color_label or ln.variant.color_name),
+                          _undisp_size(ln.size.strip()))
+                    idx[_k] = idx.get(_k, 0) - (ln.quantity or 1)
+            o.waiting_stock_at = None
+            o.save(update_fields=["waiting_stock_at", "updated_at"])
+            _write_luna_note_on_order(
+                o, "✅ Stock arrivé (%s) — à rappeler : %s"
+                % (timezone.localtime(timezone.now()).strftime("%d/%m %H:%M"),
+                   o.waiting_stock_note or "article en rupture"), by="📦 rupture")
+            n += 1
+    except Exception:
+        pass
+    return n
+
+
+@csrf_exempt
+@require_POST
+@login_required(login_url="/login/")
+def api_order_to_rupture(request, pk):
+    """The team moves an order to « 📦 Rupture » (button next to the badge)."""
+    from .models import Order, log_action, AuditLog
+    if not _orders_role_check(request):
+        return JsonResponse({"status": "error"}, status=403)
+    o = Order.objects.filter(pk=pk).first()
+    if o is None:
+        return JsonResponse({"status": "error", "message": "Commande introuvable."}, status=404)
+    if o.status not in _RUPTURE_STATUSES or (o.bordereau_barcode or "").strip():
+        return JsonResponse({"status": "error",
+                             "message": "Seulement une commande pas encore expédiée."}, status=400)
+    issues = _order_stock_issues(o)
+    txt = ", ".join("%s (manque %s)" % (i["label"], i["missing"]) for i in issues) \
+        or "article en rupture"
+    o.waiting_stock_at = timezone.now()
+    o.waiting_stock_note = txt[:400]
+    o.save(update_fields=["waiting_stock_at", "waiting_stock_note", "updated_at"])
+    _write_luna_note_on_order(o, "📦 En rupture — %s. Appeler le client : on le refait." % txt,
+                              by="📦 rupture")
+    try:
+        log_action(request.user, AuditLog.EDIT, request=request,
+                   description="Commande #%s mise en rupture : %s" % (o.id, txt[:200]),
+                   target_model="Order", target_id=o.id)
+    except Exception:
+        pass
+    return JsonResponse({"status": "ok"})
+
+
+@csrf_exempt
+@require_POST
+@login_required(login_url="/login/")
+def api_order_rupture_back(request, pk):
+    """Send a waiting order back to the orders list by hand."""
+    from .models import Order
+    if not _orders_role_check(request):
+        return JsonResponse({"status": "error"}, status=403)
+    o = Order.objects.filter(pk=pk).first()
+    if o is None:
+        return JsonResponse({"status": "error", "message": "Commande introuvable."}, status=404)
+    o.waiting_stock_at = None
+    o.save(update_fields=["waiting_stock_at", "updated_at"])
+    _write_luna_note_on_order(o, "↩ Renvoyée aux commandes depuis 📦 Rupture (%s)"
+                              % (o.waiting_stock_note or "")[:200], by="📦 rupture")
+    return JsonResponse({"status": "ok"})
+
+
+def _rupture_groups(orders, idx):
+    """(lines, plan): lines = [{product, colour, size, customers, missing,
+    orders}] sorted by most customers; plan = {root: {name, page, colours:
+    {colour: {size: missing}}}} for « 🧵 Relancer la production »."""
+    from collections import OrderedDict
+    lines, plan = OrderedDict(), {}
+    for o in orders:
+        o.rupture_now = _order_stock_issues(o, idx)
+        for i in o.rupture_now:
+            k = (i["product"], i["colour"], i["size"])
+            ln = lines.setdefault(k, {"product": i["product"], "colour": i["colour"],
+                                      "size": i["size"], "root": i["root"],
+                                      "customers": 0, "missing": 0, "orders": []})
+            ln["customers"] += 1
+            ln["missing"] += i["missing"]
+            ln["orders"].append(o.id)
+            p = plan.setdefault(i["root"], {"name": i["product"], "pages": {}, "colours": {}})
+            p["colours"].setdefault(i["colour"], {})
+            p["colours"][i["colour"]][i["size"]] = (
+                p["colours"][i["colour"]].get(i["size"], 0) + i["missing"])
+            if o.sales_page_id:
+                p["pages"][o.sales_page_id] = p["pages"].get(o.sales_page_id, 0) + 1
+    out = sorted(lines.values(), key=lambda x: (-x["customers"], x["product"]))
+    return out, plan
+
+
+@login_required(login_url="/login/")
+def rupture_page(request):
+    """📦 Rupture: orders waiting for stock, grouped by what to produce again."""
+    from .models import Order
+    if not _orders_role_check(request):
+        return redirect("home")
+    released = _release_rupture_orders(force=True)
+    orders = list(Order.objects.filter(waiting_stock_at__isnull=False)
+                  .select_related("customer", "sales_page", "region")
+                  .prefetch_related("lines__product__parent_product", "lines__variant")
+                  .order_by("waiting_stock_at"))
+    idx = _stock_index()
+    lines, plan = _rupture_groups(orders, idx)
+    products = []
+    for root, p in plan.items():
+        n_orders = len({oid for ln in lines if ln["root"] == root for oid in ln["orders"]})
+        products.append({"root": root, "name": p["name"], "orders": n_orders,
+                         "units": sum(q for c in p["colours"].values() for q in c.values()),
+                         "colours": sorted(p["colours"].items())})
+    products.sort(key=lambda x: -x["units"])
+    return render(request, "inventory/rupture.html", {
+        "orders": orders, "lines": lines, "products": products, "released": released,
+    })
+
+
+@csrf_exempt
+@require_POST
+@login_required(login_url="/login/")
+def api_rupture_produce(request):
+    """« 🧵 Relancer la production » for one product: a new Production entry
+    (Testing / Production) with the missing colours / sizes as its plan."""
+    from .models import Order, ProductTest, ProductTestVariant
+    if not _orders_role_check(request):
+        return JsonResponse({"status": "error"}, status=403)
+    try:
+        root = int(json.loads(request.body or "{}").get("root") or 0)
+    except Exception:
+        root = 0
+    orders = list(Order.objects.filter(waiting_stock_at__isnull=False)
+                  .prefetch_related("lines__product__parent_product", "lines__variant"))
+    _l, plan = _rupture_groups(orders, _stock_index())
+    p = plan.get(root)
+    if not p:
+        return JsonResponse({"status": "error", "message": "Plus rien en rupture pour ce produit."})
+    page_id = max(p["pages"], key=p["pages"].get) if p["pages"] else None
+    n = sum(q for c in p["colours"].values() for q in c.values())
+    pt = ProductTest.objects.create(
+        name=p["name"], status=ProductTest.PRODUCTION, sales_page_id=page_id,
+        created_by=request.user, production_plan=p["colours"], production_started=False,
+        production_stage="en_production",
+        note="🧵 Relancé depuis 📦 Rupture le %s : %s pièce(s) demandée(s) par des clients en attente."
+             % (timezone.localtime(timezone.now()).strftime("%d/%m/%Y"), n))
+    for col, sizes in p["colours"].items():
+        ProductTestVariant.objects.create(product_test=pt, color_label=col[:50],
+                                          sizes=",".join(sizes.keys())[:120])
+    return JsonResponse({"status": "ok", "id": pt.id,
+                         "url": "/testing-production/%s/detail/" % pt.id})
 
 
 def _colour_sizes(product, variant_id):

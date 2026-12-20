@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html lang="fr" data-theme="{{ user_theme }}">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>📦 Rupture</title>
+<link href="https://fonts.googleapis.com/css2?family=DM+Serif+Display&family=DM+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0;}
+:root{--bg:#0f0f0d;--surface:#1a1a17;--surface2:#222220;--border:rgba(255,255,255,0.08);--text:#f0ede6;--muted:#8a887f;--green:#4ade9a;--red:#f87171;--blue:#5b9dff;}
+body{background:var(--bg);font-family:'DM Sans',sans-serif;color:var(--text);min-height:100vh;}
+.topbar{display:flex;justify-content:space-between;align-items:center;padding:18px 24px;border-bottom:0.5px solid var(--border);}
+.brand{font-family:'DM Serif Display',serif;font-size:22px;}
+.userbar a,.userbar button{color:var(--muted);text-decoration:none;font-size:13px;}
+.wrap{max-width:980px;margin:0 auto;padding:28px 24px;}
+h1{font-family:'DM Serif Display',serif;font-size:26px;font-weight:400;margin-bottom:4px;}
+h2{font-size:15px;margin:26px 0 10px;}
+.sub{color:var(--muted);font-size:13px;margin-bottom:18px;line-height:1.5;}
+.ok{background:rgba(74,222,154,0.12);color:var(--green);border-radius:10px;padding:9px 12px;font-size:13px;margin-bottom:14px;}
+.card{background:var(--surface);border:0.5px solid var(--border);border-radius:14px;overflow:hidden;}
+.prod{padding:14px 16px;border-bottom:0.5px solid var(--border);display:flex;gap:14px;align-items:flex-start;flex-wrap:wrap;}
+.prod:last-child{border-bottom:none;}
+.prod .nm{font-weight:600;font-size:15px;}
+.prod .meta{color:var(--muted);font-size:12px;margin-top:2px;}
+.sizes{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px;}
+.pill{background:rgba(248,113,113,0.14);color:var(--red);border:0.5px solid rgba(248,113,113,0.45);border-radius:8px;padding:3px 8px;font-size:12px;font-weight:600;}
+.btn{background:rgba(74,222,154,0.14);color:var(--green);border:0.5px solid rgba(74,222,154,0.45);border-radius:8px;padding:7px 12px;font-size:12px;cursor:pointer;font-family:inherit;font-weight:600;white-space:nowrap;margin-left:auto;}
+.btn:hover{background:rgba(74,222,154,0.25);}
+.backbtn{background:rgba(91,157,255,0.14);color:var(--blue);border:0.5px solid rgba(91,157,255,0.4);border-radius:8px;padding:6px 12px;font-size:12px;cursor:pointer;font-family:inherit;font-weight:600;white-space:nowrap;}
+.orow{display:flex;align-items:center;gap:14px;padding:12px 16px;border-bottom:0.5px solid var(--border);flex-wrap:wrap;}
+.orow:last-child{border-bottom:none;}
+.oid{font-family:monospace;color:var(--muted);font-size:12px;}
+.who{font-weight:500;font-size:14px;}
+.muted{color:var(--muted);font-size:12px;}
+.total{margin-left:auto;font-weight:600;white-space:nowrap;}
+.empty{padding:44px 20px;text-align:center;color:var(--muted);}
+table{width:100%;border-collapse:collapse;font-size:13px;}
+td,th{padding:9px 14px;border-bottom:0.5px solid var(--border);text-align:left;}
+th{color:var(--muted);font-weight:500;font-size:12px;}
+td.n{font-weight:600;}
+</style>
+{% include "inventory/_tp_chrome.html" %}
+</head>
+<body>
+<div class="topbar">
+  <div class="brand">Barats</div>
+  <div class="userbar">
+    <a class="navbtn" href="{% url 'dashboard' %}">🏠 Dashboard</a>
+    <a href="{% url 'orders_list' %}">← Commandes</a>
+  </div>
+</div>
+<div style="display:none">{% csrf_token %}</div>
+<div class="wrap">
+  <h1>📦 Rupture</h1>
+  <div class="sub">Commandes dont la taille / couleur n'est plus en stock. Elles sont gardées : appelez le client pour lui dire qu'on la refait.
+    Dès que le stock est scanné, la commande revient toute seule dans « Non confirmée » avec la note « ✅ stock arrivé ».</div>
+  {% if released %}<div class="ok">✅ {{ released }} commande{{ released|pluralize }} revenue{{ released|pluralize }} dans les commandes : le stock est arrivé.</div>{% endif %}
+
+  {% if orders %}
+  <h2>🧵 À produire</h2>
+  <div class="card">
+    {% for p in products %}
+    <div class="prod">
+      <div>
+        <div class="nm">{{ p.name }}</div>
+        <div class="meta">{{ p.orders }} client{{ p.orders|pluralize }} en attente · {{ p.units }} pièce{{ p.units|pluralize }}</div>
+        <div class="sizes">{% for col, sizes in p.colours %}{% for sz, q in sizes.items %}<span class="pill">{{ col }} {{ sz }} × {{ q }}</span>{% endfor %}{% endfor %}</div>
+      </div>
+      <button class="btn" onclick="produce({{ p.root }}, this)">🧵 Relancer la production</button>
+    </div>
+    {% endfor %}
+  </div>
+
+  <h2>Par taille / couleur</h2>
+  <div class="card"><table>
+    <tr><th>Produit</th><th>Couleur</th><th>Taille</th><th>Clients</th><th>Pièces manquantes</th></tr>
+    {% for l in lines %}<tr><td>{{ l.product }}</td><td>{{ l.colour }}</td><td>{{ l.size }}</td><td class="n">{{ l.customers }}</td><td>{{ l.missing }}</td></tr>{% endfor %}
+  </table></div>
+
+  <h2>Commandes en attente ({{ orders|length }})</h2>
+  <div class="card">
+    {% for o in orders %}
+    <div class="orow" data-order-id="{{ o.id }}">
+      <div>
+        <div class="who">{{ o.customer.name|default:o.customer.phone }} <span class="oid">#{{ o.id }}</span></div>
+        <div class="muted">{{ o.customer.phone }}{% if o.sales_page %} · {{ o.sales_page.name }}{% endif %} · en attente depuis le {{ o.waiting_stock_at|date:"d/m H:i" }}</div>
+        <div class="muted">{{ o.article_summary }}</div>
+        <div class="sizes">{% for r in o.rupture_now %}<span class="pill">manque : {{ r.colour }} {{ r.size }}{% if r.missing > 1 %} × {{ r.missing }}{% endif %}</span>{% empty %}<span class="muted">{{ o.waiting_stock_note }}</span>{% endfor %}</div>
+      </div>
+      <div class="total">{{ o.total|floatformat:0 }} DT</div>
+      <button class="backbtn" onclick="sendBack({{ o.id }})">↩ Renvoyer aux commandes</button>
+    </div>
+    {% endfor %}
+  </div>
+  {% else %}
+  <div class="card"><div class="empty">Aucune commande en rupture. Sur la liste des commandes, le badge rouge « 📦 rupture » et son bouton « 📦 En rupture » envoient une commande ici.</div></div>
+  {% endif %}
+</div>
+<script>
+function csrf(){ const el=document.querySelector('[name=csrfmiddlewaretoken]'); return el?el.value:''; }
+function sendBack(id){
+  fetch('/api/orders/'+id+'/rupture-back/', {method:'POST', headers:{'Content-Type':'application/json','X-CSRFToken':csrf()}})
+   .then(r=>r.json()).then(function(j){ if(j.status==='ok'){ const r=document.querySelector(`.orow[data-order-id="${id}"]`); if(r) r.remove(); } else alert('Erreur: '+(j.message||'')); });
+}
+function produce(root, btn){
+  btn.disabled=true; btn.textContent='…';
+  fetch('/api/rupture/produce/', {method:'POST', headers:{'Content-Type':'application/json','X-CSRFToken':csrf()}, body: JSON.stringify({root: root})})
+   .then(r=>r.json()).then(function(j){ if(j.status==='ok'){ location.href=j.url; } else { btn.disabled=false; btn.textContent='🧵 Relancer la production'; alert(j.message||'Erreur'); } });
+}
+</script>
+</body>
+</html>

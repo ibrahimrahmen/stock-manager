@@ -779,6 +779,11 @@ class Order(models.Model):
     sent_to_test = models.ForeignKey(
         "ProductTest", on_delete=models.SET_NULL, null=True, blank=True,
         related_name="test_orders")
+    # « 📦 Rupture » (owner 2026-12-20): the ordered size / colour has no stock;
+    # the team moved the order out of the list until it is produced again. It
+    # comes back to the list by itself when the stock arrives.
+    waiting_stock_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    waiting_stock_note = models.CharField(max_length=400, blank=True, default="")
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
     # Optional "schedule for later" date. Defaults to today on creation.

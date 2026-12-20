@@ -222,6 +222,10 @@ tr.create-row input:focus,tr.create-row select:focus{outline:none;border-color:v
 .loc-empty{padding:14px;color:var(--muted);font-size:13px;text-align:center;}
 .add-articles-btn:disabled{opacity:0.4;cursor:not-allowed;}
 .send-test-wrap{margin-top:6px;}
+.rupt-wrap{margin-top:6px;display:flex;gap:6px;align-items:center;flex-wrap:wrap;}
+.rupt-badge{background:rgba(248,113,113,0.14);color:#f87171;border:0.5px solid rgba(248,113,113,0.45);border-radius:8px;padding:3px 8px;font-size:11px;font-weight:600;}
+.rupt-btn{background:rgba(248,113,113,0.18);color:#f87171;border:0.5px solid rgba(248,113,113,0.5);border-radius:8px;padding:4px 10px;font-size:11px;cursor:pointer;font-family:inherit;font-weight:600;}
+.rupt-btn:hover{background:rgba(248,113,113,0.3);}
 .send-test-btn{background:rgba(91,157,255,0.14);color:#5b9dff;border:0.5px solid rgba(91,157,255,0.4);border-radius:8px;padding:4px 10px;font-size:11px;cursor:pointer;font-family:inherit;font-weight:600;}
 .send-test-btn:hover{background:rgba(91,157,255,0.25);}
 .stmodal-bg{position:fixed;inset:0;background:rgba(0,0,0,0.6);display:none;align-items:center;justify-content:center;z-index:200;padding:20px;}
@@ -374,6 +378,7 @@ tr.create-row input:focus,tr.create-row select:focus{outline:none;border-color:v
     <a href="?status=injoignable&source={{ source_filter }}{% if today_on %}&today=1{% endif %}{% if date_from %}&from={{ date_from }}&to={{ date_to }}{% endif %}" class="chip {% if status_filter == 'injoignable' %}active{% endif %}">Injoignable <span class="count">{{ counts.injoignable|default:0 }}</span></a>
     <a href="?status=pas_serieux&source={{ source_filter }}{% if today_on %}&today=1{% endif %}{% if date_from %}&from={{ date_from }}&to={{ date_to }}{% endif %}" class="chip {% if status_filter == 'pas_serieux' %}active{% endif %}">Pas sérieux <span class="count">{{ counts.pas_serieux|default:0 }}</span></a>
     <a href="?status=annulee&source={{ source_filter }}{% if today_on %}&today=1{% endif %}{% if date_from %}&from={{ date_from }}&to={{ date_to }}{% endif %}" class="chip {% if status_filter == 'annulee' %}active{% endif %}">Annulée <span class="count">{{ counts.annulee|default:0 }}</span></a>
+    <a href="{% url 'rupture_page' %}" class="chip" style="border-color:rgba(248,113,113,0.5);color:#f87171;" title="Commandes en attente de stock (taille / couleur en rupture)">📦 Rupture <span class="count">{{ rupture_count }}</span></a>
     <a href="?status=supprime_navex&source={{ source_filter }}{% if today_on %}&today=1{% endif %}{% if date_from %}&from={{ date_from }}&to={{ date_to }}{% endif %}" class="chip {% if status_filter == 'supprime_navex' %}active{% endif %}" style="border-color:var(--red);color:var(--red);">⚠ Supprimé Navex <span class="count">{{ counts.supprime_navex|default:0 }}</span></a>
     </div>
 
@@ -430,7 +435,7 @@ tr.create-row input:focus,tr.create-row select:focus{outline:none;border-color:v
             <div>{{ o.region.name|default:"" }}{% if o.ville %} · {{ o.ville }}{% endif %}</div>
             {% if o.address %}<div class="muted" style="font-size:11px;">{{ o.address|truncatechars:50 }}</div>{% endif %}
           </td>
-          <td class="muted">{{ o.article_summary }}{% if o.capture_product_confidence %}{% if o.capture_product_note %}<span class="cap-flag cap-warn" data-note="{{ o.capture_product_note|escape }}" onclick="capNote(this)" title="Produit incertain — cliquez"><svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.6l6.6 12.2H1.4z" fill="#f5a623"/><rect x="7.2" y="6" width="1.6" height="4.2" rx="0.8" fill="#0a0a08"/><circle cx="8" cy="12" r="0.95" fill="#0a0a08"/></svg></span>{% else %}<span class="cap-flag cap-ok" title="Produit confirmé automatiquement d'après la photo"><svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="8" fill="#1a9e6e"/><path d="M4.4 8.3l2.1 2.1 5-5.2" stroke="#fff" stroke-width="1.7" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg></span>{% endif %}{% endif %}{% if o.status == 'non_confirmee' %}<div class="send-test-wrap"><button type="button" class="send-test-btn" onclick="openSendTest({{ o.id }}, event)">🧪 Envoyer au test</button></div>{% endif %}</td>
+          <td class="muted">{{ o.article_summary }}{% if o.capture_product_confidence %}{% if o.capture_product_note %}<span class="cap-flag cap-warn" data-note="{{ o.capture_product_note|escape }}" onclick="capNote(this)" title="Produit incertain — cliquez"><svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.6l6.6 12.2H1.4z" fill="#f5a623"/><rect x="7.2" y="6" width="1.6" height="4.2" rx="0.8" fill="#0a0a08"/><circle cx="8" cy="12" r="0.95" fill="#0a0a08"/></svg></span>{% else %}<span class="cap-flag cap-ok" title="Produit confirmé automatiquement d'après la photo"><svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="8" fill="#1a9e6e"/><path d="M4.4 8.3l2.1 2.1 5-5.2" stroke="#fff" stroke-width="1.7" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg></span>{% endif %}{% endif %}{% if o.status == 'non_confirmee' %}<div class="send-test-wrap"><button type="button" class="send-test-btn" onclick="openSendTest({{ o.id }}, event)">🧪 Envoyer au test</button></div>{% endif %}{% if o.rupture %}<div class="rupt-wrap"><span class="rupt-badge" title="Pas assez de stock pour cette couleur / taille">📦 rupture : {% for r in o.rupture %}{{ r.colour }} {{ r.size }}{% if not forloop.last %}, {% endif %}{% endfor %}</span> <button type="button" class="rupt-btn" onclick="moveRupture({{ o.id }}, event)">📦 En rupture</button></div>{% endif %}</td>
           <td style="text-align:right;font-weight:500;">{% if o.amount_collected is not None %}<span title="Montant encaissé (Navex)">{{ o.amount_collected|floatformat:0 }} DT</span>{% if o.amount_collected != o.total %}<div class="muted" style="font-size:10px;font-weight:400;" title="Total commande">({{ o.total|floatformat:0 }})</div>{% endif %}{% else %}{{ o.total|floatformat:0 }} DT{% endif %}</td>
           <td>
             {% if o.status == 'annulee' %}
@@ -1173,7 +1178,7 @@ function buildOrderRowHtml(o) {
       <div>${region}${villeBlock}</div>
       ${addressBlock}
     </td>
-    <td class="muted">${articleSummary}${o.status === 'non_confirmee' ? `<div class="send-test-wrap"><button type="button" class="send-test-btn" onclick="openSendTest(${o.id}, event)">🧪 Envoyer au test</button></div>` : ''}</td>
+    <td class="muted">${articleSummary}${o.status === 'non_confirmee' ? `<div class="send-test-wrap"><button type="button" class="send-test-btn" onclick="openSendTest(${o.id}, event)">🧪 Envoyer au test</button></div>` : ''}${(o.rupture && o.rupture.length) ? `<div class="rupt-wrap"><span class="rupt-badge">📦 rupture : ${o.rupture.map(x=>String(x).replace(/</g,'&lt;')).join(', ')}</span>${o.waiting_stock ? ' <span class="rupt-badge">en attente dans 📦 Rupture</span>' : ` <button type="button" class="rupt-btn" onclick="moveRupture(${o.id}, event)">📦 En rupture</button>`}</div>` : ''}</td>
     <td style="text-align:right;font-weight:500;">${totalCellHtml}</td>
     <td>${o.status === 'annulee'
         ? `<span class="status status-annulee">${statusDisplay}</span>`
@@ -2905,6 +2910,16 @@ function capNote(el){
   },0);
 }
 
+// ===== 📦 Rupture: move an out-of-stock order out of the list =====
+function moveRupture(orderId, ev){
+  if(ev){ ev.stopPropagation(); ev.preventDefault(); }
+  fetch('/api/orders/'+orderId+'/rupture/', {method:'POST',
+    headers:{'Content-Type':'application/json','X-CSRFToken':csrfToken()}})
+   .then(r=>r.json()).then(function(j){
+     if(j.status==='ok'){ const row=document.querySelector(`tr[data-order-id="${orderId}"]`); if(row) row.remove(); }
+     else { alert('Erreur: '+(j.message||'')); }
+   }).catch(function(e){ alert('Erreur: '+e); });
+}
 // ===== Envoyer au test : pick a product-in-test for this order =====
 let _sendTestOrderId = null;
 function openSendTest(orderId, ev){
