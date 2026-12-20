@@ -892,3 +892,20 @@ class SalmaWhatsAppPhotoTests(TestCase):
         self.assertIn("Encore 2 produits", first[-1]["text"]["body"])
         self.assertEqual(len(sent), 3)                       # 2 cards + "C'est tout"
         self.assertIn("C'est tout", sent[-1]["text"]["body"])
+
+
+class SalmaScheduleTests(TestCase):
+    def test_once_per_slot_and_only_at_alert_hours(self):
+        from django.core.cache import cache
+        cache.clear()
+        tz = timezone.get_current_timezone()
+
+        def at(h, m=5):
+            return datetime(2026, 12, 20, h, m, tzinfo=tz)
+        with patch("inventory.ai_office.urgent_stock_alert", return_value={"new": 0}) as run:
+            self.assertIsNone(ai_office.salma_scheduled_check(at(8)))
+            self.assertIsNotNone(ai_office.salma_scheduled_check(at(9)))
+            self.assertIsNone(ai_office.salma_scheduled_check(at(9, 10)))   # same slot
+            self.assertIsNotNone(ai_office.salma_scheduled_check(at(13)))
+            self.assertIsNone(ai_office.salma_scheduled_check(at(20)))
+        self.assertEqual(run.call_count, 2)

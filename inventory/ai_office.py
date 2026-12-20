@@ -1959,6 +1959,22 @@ def urgent_stock_alert(send=True, now_items=None):
     return out
 
 
+SALMA_ALERT_HOURS = (9, 13, 17)     # Tunis time
+
+
+def salma_scheduled_check(now=None):
+    """Called every few minutes by the in-app loop (inventory/apps.py): runs the
+    urgent alert once per slot (9h, 13h, 17h). The cache lock makes sure only one
+    server process does it. Returns the alert summary, or None when not due."""
+    from django.core.cache import cache
+    now = timezone.localtime(now) if now else timezone.localtime()
+    if now.hour not in SALMA_ALERT_HOURS:
+        return None
+    if not cache.add(f"salma_slot:{now:%Y-%m-%d}:{now.hour}", 1, 86400):
+        return None
+    return urgent_stock_alert()
+
+
 ALERT_TEMPLATE_BODY = ("⚠️ Stock urgent - {{1}}\n🔴 {{2}}\n🔴 {{3}}\n🔴 {{4}}\n"
                        "Répondez OK pour le détail.")
 

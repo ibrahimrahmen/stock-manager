@@ -17,6 +17,37 @@ class InventoryConfig(AppConfig):
         # (e.g. a reply thread killed by a redeploy). ON by default;
         # REPLY_WATCHDOG=0 turns it off.
         self._maybe_start_reply_watchdog()
+        # Salma's urgent stock alerts (9h, 13h, 17h). SALMA_ALERTS=0 turns it off.
+        self._maybe_start_salma_alerts()
+
+    def _maybe_start_salma_alerts(self):
+        import os
+        import sys
+        import threading
+        import time
+
+        # Only in the real web server, never in manage.py commands or tests.
+        if "gunicorn" not in " ".join(sys.argv):
+            return
+        if os.environ.get("SALMA_ALERTS", "1").strip() in ("0", "off", "false"):
+            return
+
+        def _loop():
+            time.sleep(120)   # let the app finish booting
+            while True:
+                try:
+                    from .ai_office import salma_scheduled_check
+                    salma_scheduled_check()
+                except Exception:
+                    pass
+                try:   # long-lived thread: never keep a dead DB connection
+                    from django.db import close_old_connections
+                    close_old_connections()
+                except Exception:
+                    pass
+                time.sleep(300)
+
+        threading.Thread(target=_loop, daemon=True, name="salma-alerts").start()
 
     def _maybe_start_reply_watchdog(self):
         import os
