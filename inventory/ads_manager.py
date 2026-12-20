@@ -36,6 +36,7 @@ from . import salma_telegram as tg
 TOKEN_KEY = "ADS_TELEGRAM_BOT_TOKEN"
 LINKS_KEY = "ADS_TELEGRAM_LINKS"
 RED_CPO = 6                       # DT per order, the red of /ads-offers/
+GREEN_CPO = 4                     # below this: the green of /ads-offers/
 ALERT_TTL = 4 * 86400
 WAIT_TTL = 15 * 60
 ADS_WORDS = {"pub", "pubs", "ads", "publicité", "publicités", "publicite", "publicites"}
@@ -87,12 +88,15 @@ def _edit(chat, message_id, text, buttons=None):
                              "parse_mode": "HTML", "reply_markup": {"inline_keyboard": buttons or []}})
 
 
-def _buttons(aid, state):
+def _buttons(aid, state, kind="red"):
+    if state == "open" and kind == "green":
+        return [[{"text": "✅ Laisser", "callback_data": f"am:{aid}:keep"},
+                 {"text": "➕ Augmenter", "callback_data": f"am:{aid}:raise"}]]
     if state == "open":
         return [[{"text": "⛔ Arrêter", "callback_data": f"am:{aid}:stop"},
                  {"text": "✅ Laisser", "callback_data": f"am:{aid}:keep"},
                  {"text": "➖ Baisser", "callback_data": f"am:{aid}:lower"}]]
-    if state in ("stopped", "lowered"):
+    if state in ("stopped", "lowered", "raised"):
         return [[{"text": "↩️ Annuler", "callback_data": f"am:{aid}:undo"}]]
     return []
 
@@ -202,15 +206,19 @@ def red_cards(today=None):
     red = [r for r in by_day[main].values()
            if (r["cpo"] and r["cpo"] > RED_CPO) or (not r["orders"] and r["spend"] > RED_CPO)]
     red.sort(key=lambda r: (r["orders"] > 0, -(r["spend"] / r["orders"] if r["orders"] else r["spend"])))
+    # then the green ones (owner: « after the red ones, the green ones »), best first
+    green = sorted((r for r in by_day[main].values() if r["orders"] and r["cpo"] and r["cpo"] < GREEN_CPO),
+                   key=lambda r: r["cpo"])
     cards = []
-    for r in red:
+    for r in red + green:
+        kind = "red" if r in red else "green"
         ad = r["ad"]
         name = " ".join((ad.campaign_name or "").split())
         b = budget(ad.campaign_id, ad.account_id) if ad.campaign_id else {"level": "none", "dt": 0}
-        lines = [f"🔴 *{name}*"] + [_day_line(_label(d, today), by_day[d].get(ad.id)) for d in order]
+        lines = [f"{'🔴' if kind == 'red' else '🟢'} *{name}*"] + [_day_line(_label(d, today), by_day[d].get(ad.id)) for d in order]
         if b["level"] in ("campaign", "adsets"):
             lines.append(f"Budget : {_dt(b['dt'])}/jour")
-        cards.append({"campaign": ad.campaign_id, "account": ad.account_id, "name": name,
+        cards.append({"campaign": ad.campaign_id, "account": ad.account_id, "name": name, "kind": kind,
                       "text": "\n".join(lines),
                       "days": [{"label": _label(d, today), "spend": float(by_day[d][ad.id]["spend"])
                                 if ad.id in by_day[d] else 0.0,
@@ -229,8 +237,10 @@ def send_cards(numbers, today=None):
         return []
     chats = {n: links()[n] for n in numbers if n in links()}
     reached = set()
-    head = (f"📣 *Pubs en rouge – {today:%d/%m}* : {len(cards)}" if cards
-            else f"📣 *Pubs – {today:%d/%m}* : ✅ aucune pub en rouge.")
+    n_red = sum(1 for c in cards if c["kind"] == "red")
+    n_green = len(cards) - n_red
+    head = (f"📣 *Pubs – {today:%d/%m}* : 🔴 {n_red} en rouge · 🟢 {n_green} en vert" if cards
+            else f"📣 *Pubs – {today:%d/%m}* : ni rouge ni vert.")
     for n, chat in chats.items():
         if _send(chat, head):
             reached.add(n)
@@ -254,9 +264,17 @@ def _send_next(qid):
         cache.delete("am_queue:" + qid)
         return
     c = q["cards"].pop(0)
+    kind = c.get("kind", "red")
+    if kind == "green" and not q.get("green_started"):
+        q["green_started"] = True
+        for chat in q["chats"]:
+            _send(chat, "🟢 *Maintenant les pubs en vert* : garder ou augmenter.")
     cache.set("am_queue:" + qid, q, ALERT_TTL)
-    n = q["total"] - len(q["cards"])
-    c = {**c, "name_tag": f"{n}/{q['total']}"}
+    same = [x for x in q["cards"] if x.get("kind", "red") == kind]
+    total = q.get("totals", {}).get(kind) or (len(same) + 1)
+    q.setdefault("totals", {})[kind] = total
+    cache.set("am_queue:" + qid, q, ALERT_TTL)
+    c = {**c, "name_tag": f"{total - len(same)}/{total}"}
     aid = secrets.token_hex(4)
     try:
         png = render_card(c, date.fromisoformat(q["day"]))
@@ -265,12 +283,12 @@ def _send_next(qid):
     msgs, photo = [], png
     for chat in q["chats"]:
         if png:
-            sent = _send_photo(chat, photo, f"{c['name']}  ({c['name_tag']})", _buttons(aid, "open"))
+            sent = _send_photo(chat, photo, f"{c['name']}  ({c['name_tag']})", _buttons(aid, "open", kind))
             if sent:
                 mid, photo = sent               # Telegram's id of the picture: no re-upload
                 msgs.append([chat, mid])
                 continue
-        mid = _send(chat, f"{c['text']}\n({c['name_tag']})", _buttons(aid, "open"))
+        mid = _send(chat, f"{c['text']}\n({c['name_tag']})", _buttons(aid, "open", kind))
         if mid:
             msgs.append([chat, mid])
     if msgs:
@@ -341,17 +359,19 @@ def render_card(c, day):
     product, page = (product or c["name"]).strip(), page.strip()
     today = c["days"][0]
     d.rounded_rectangle((40, 40, W - 40, H - 40), 44, fill=CARD)
-    d.rounded_rectangle((90, 95, 310, 150), 28, fill=(60, 24, 28))
-    text((200, 123), "EN ROUGE", 32, RED, True, "mm")
+    green_card = c.get("kind") == "green"
+    TONE = GREEN if green_card else RED
+    d.rounded_rectangle((90, 95, 310, 150), 28, fill=(20, 56, 40) if green_card else (60, 24, 28))
+    text((200, 123), "EN VERT" if green_card else "EN ROUGE", 32, TONE, True, "mm")
     text((90, 175), product, fit(product, 70, W - 180), TXT, True)
     text((92, 265), "  ·  ".join(x for x in (page, f"{day:%d/%m}") if x), 36, MUTED)
     if today["orders"]:
         hero, unit, sub = _dt(today["spend"] / today["orders"])[:-3], "DT", "par commande"
     else:
         hero, unit, sub = _dt(today["spend"])[:-3], "DT", "sans commande"
-    text((90, 330), hero, 190, RED, True)
+    text((90, 330), hero, 190, TONE, True)
     hx = 90 + d.textlength(hero, font=_font(190)) + 40
-    text((hx, 420), unit, 60, RED, True)
+    text((hx, 420), unit, 60, TONE, True)
     text((hx, 492), sub, 36, MUTED)
     line = f"{_dt(today['spend'])} dépensés  ·  {today['orders']} commande{'s' if today['orders'] > 1 else ''}"
     if c.get("budget"):
@@ -433,9 +453,10 @@ def _update_cards(aid, alert, status):
         if alert.get("photo"):
             _api("editMessageCaption", {"chat_id": chat, "message_id": mid, "parse_mode": "HTML",
                                         "caption": tg._html(f"*{alert['name']}*\n{status}")[:1000],
-                                        "reply_markup": {"inline_keyboard": _buttons(aid, alert["state"])}})
+                                        "reply_markup": {"inline_keyboard": _buttons(
+                                            aid, alert["state"], alert.get("kind", "red"))}})
         else:
-            _edit(chat, mid, alert["text"] + "\n\n" + status, _buttons(aid, alert["state"]))
+            _edit(chat, mid, alert["text"] + "\n\n" + status, _buttons(aid, alert["state"], alert.get("kind", "red")))
 
 
 def _ok(resp):
@@ -470,16 +491,16 @@ def act(aid, action, who, chat):
             _answered(alert)
             _update_cards(aid, alert, f"✅ Laissée par {who} à {now}")
             return "OK"
-        if action == "lower" and alert["state"] == "open":
+        if action in ("lower", "raise") and alert["state"] == "open":
             b = budget(cid, acc)
             if b["level"] not in ("campaign", "adsets"):
                 return ("Budget « à vie » : à changer dans Ads Manager." if b["level"] == "lifetime"
                         else _err({"error": {"message": b.get("error") or "budget introuvable"}}))
-            cache.set("am_wait:" + str(chat), aid, WAIT_TTL)
+            cache.set("am_wait:" + str(chat), {"aid": aid, "mode": action}, WAIT_TTL)
             _send(chat, f"De combien de DT par jour ? (budget actuel : {_dt(b['dt'])}/jour)\n"
                         f"*{alert['name']}*", force_reply=True)
             return "Écrivez le montant"
-        if action == "undo" and alert["state"] in ("stopped", "lowered"):
+        if action == "undo" and alert["state"] in ("stopped", "lowered", "raised"):
             undo = alert["undo"] or {}
             if "status" in undo:
                 r = _meta("POST", cid, acc, {"status": undo["status"]})
@@ -500,8 +521,9 @@ def act(aid, action, who, chat):
         cache.delete("am_lock:" + aid)
 
 
-def lower(aid, amount_dt, who):
-    """Lower the daily budget by amount_dt DT. Returns the answer for the person."""
+def lower(aid, amount_dt, who, raise_it=False):
+    """Lower (or, for a green ad, raise) the daily budget by amount_dt DT.
+    Returns the answer for the person."""
     alert = cache.get("am_alert:" + aid)
     if not alert or alert["state"] != "open":
         return "Cette pub a déjà été traitée."
@@ -510,7 +532,7 @@ def lower(aid, amount_dt, who):
     if b["level"] not in ("campaign", "adsets") or not b["cents"]:
         return "Je ne trouve pas son budget par jour : changez-le dans Ads Manager."
     rate = _rate(acc)
-    new_total = b["cents"] - round(amount_dt / rate * 100)
+    new_total = b["cents"] + (1 if raise_it else -1) * round(amount_dt / rate * 100)
     if new_total < 100:
         return (f"Trop bas : le budget est de {_dt(b['dt'])}/jour et Meta demande au moins "
                 f"{_dt(rate)}/jour. Arrêtez plutôt la pub.")
@@ -525,10 +547,11 @@ def lower(aid, amount_dt, who):
                     _meta("POST", o, acc, {"daily_budget": c})
             return _err(r)
         done.append(obj)
-    alert.update(state="lowered", undo={"budgets": b["items"]})
+    alert.update(state="raised" if raise_it else "lowered", undo={"budgets": b["items"]})
     _answered(alert)
     new_dt = sum(c for _o, c in changes) / 100 * rate
-    _update_cards(aid, alert, f"➖ Budget baissé par {who} : {_dt(b['dt'])} → {_dt(new_dt)}/jour "
+    _update_cards(aid, alert, f"{'➕ Budget augmenté' if raise_it else '➖ Budget baissé'} par {who} : "
+                              f"{_dt(b['dt'])} → {_dt(new_dt)}/jour "
                               f"({timezone.localtime():%H:%M})")
     _log(f"Ads Manager : « {alert['name']} » budget {_dt(b['dt'])} → {_dt(new_dt)}/jour par {who}")
     return f"✅ Fait : {_dt(new_dt)}/jour."
@@ -576,19 +599,22 @@ def _amount(text):
 
 
 def _on_message(chat, text, who):
-    aid = cache.get("am_wait:" + chat)
+    wait = cache.get("am_wait:" + chat)
+    if isinstance(wait, str):
+        wait = {"aid": wait, "mode": "lower"}
     amount = _amount(text)
-    if aid and amount:
+    if wait and amount:
         cache.delete("am_wait:" + chat)
-        _send(chat, lower(aid, amount, who) if amount > 0 else "Montant invalide.")
-    elif aid:
+        _send(chat, lower(wait["aid"], amount, who, raise_it=wait["mode"] == "raise")
+              if amount > 0 else "Montant invalide.")
+    elif wait:
         _send(chat, "Écrivez juste le nombre de DT, par exemple : 5", force_reply=True)
     elif text.strip().lower().strip("!?. ") in ADS_WORDS:
         number = _who(chat)
         if not send_cards([number]):
             _send(chat, "⚠️ Meta ne répond pas. Réessayez dans quelques minutes.")
     else:
-        _send(chat, "Écrivez *pubs* pour voir les pubs en rouge.")
+        _send(chat, "Écrivez *pubs* pour voir les pubs en rouge et en vert.")
 
 
 @csrf_exempt

@@ -66,7 +66,8 @@ class AdsManagerTests(TestCase):
             return am.send_cards([OWNER, OTHER])
 
     def card_id(self):
-        return self.sent[-1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"].split(":")[1]
+        last = [m for m in self.sent if m.get("reply_markup", {}).get("inline_keyboard")][-1]
+        return last["reply_markup"]["inline_keyboard"][0][0]["callback_data"].split(":")[1]
 
     def tap(self, chat, aid, action, name="Ibrahim"):
         self.n = getattr(self, "n", 0) + 1
@@ -229,8 +230,10 @@ class AdsManagerQueueTests(AdsManagerTests):
         self.assertIn("Converty | Prime", self.cards()[-1]["text"])                  # 25 DT/cmd
         aid = self.card_id()
         self.tap("11", aid, "lower"); self.write("11", "3")
+        self.assertIn("🟢 <b>Fine</b>", self.cards()[-1]["text"])                  # 2 DT/cmd: green, after
+        self.tap("22", self.card_id(), "keep")
         self.assertTrue(any("C'est tout" in m["text"] for m in self.sent[-2:]))
-        self.assertEqual(len(self.cards()), 6)                                      # Fine never sent
+        self.assertEqual(len(self.cards()), 8)                                      # 4 cards x 2 phones
         before = len(self.sent)
         self.tap("22", aid, "undo")                                                 # undo doesn't resend
         self.assertEqual(len(self.sent), before)
@@ -318,6 +321,57 @@ class BeforeEightTests(AdsManagerTests):
         self.assertTrue(card.splitlines()[1].startswith("Hier : 75,0 DT · 3 cmd"))
         with patch("inventory.views.ads_day_rows", side_effect=self.rows):
             self.assertIn(f"{self.today - timedelta(days=1):%d/%m}", ai_office.red_ads_message())
+
+    test_card_shows_three_days_and_buttons_to_both = None
+    test_stop_updates_both_phones_and_undo = None
+    test_lower_asks_amount_converts_dt_and_undo_restores = None
+    test_lower_too_far_refused_and_adsets_split = None
+    test_keep_and_strangers = None
+    test_meta_refusal_is_shown_not_hidden = None
+    test_19h_goes_through_the_ads_bot = None
+
+
+class GreenAdsTests(AdsManagerTests):
+    """After the red ads, the green ones (< 4 DT/cmd), best first: Laisser / Augmenter."""
+
+    def rows(self, day):
+        mk = lambda ad, spend, n: {"ad": ad, "spend": Decimal(spend), "orders": n,
+                                   "cpo": Decimal(spend) / n if n else None}
+        return True, [mk(self.ad, "75", 3), mk(self.good, "10", 5), mk(self.best, "9", 9), mk(self.mid, "25", 5)]
+
+    def setUp(self):
+        super().setUp()
+        self.best = Ad.objects.create(campaign_id="C5", campaign_name="Best", account_id="0959")
+        self.mid = Ad.objects.create(campaign_id="C6", campaign_name="Yellow", account_id="0959")
+
+    def cards(self):
+        return [m for m in self.sent if m.get("reply_markup", {}).get("inline_keyboard")]
+
+    def test_red_then_green_best_first_and_raise(self):
+        self.send()
+        self.assertIn("🔴 1 en rouge · 🟢 2 en vert", self.sent[0]["text"])
+        self.tap("11", self.card_id(), "keep")                                 # red done
+        self.assertTrue(any("pubs en vert" in m["text"] for m in self.sent))
+        card = self.cards()[-1]
+        self.assertIn("🟢 <b>Best</b>", card["text"])                           # 1 DT/cmd first
+        self.assertEqual([b["text"] for b in card["reply_markup"]["inline_keyboard"][0]],
+                         ["✅ Laisser", "➕ Augmenter"])
+        aid = self.card_id()
+        self.tap("22", aid, "raise"); self.write("22", "6")                    # +2 USD on 10 USD
+        self.assertIn(("POST", "C5", {"daily_budget": 1200}), self.meta)
+        self.assertIn("➕ Budget augmenté par Ibrahim : 30,0 DT → 36,0 DT/jour", self.edits[-1]["text"])
+        self.assertIn("🟢 <b>Good</b>", self.cards()[-1]["text"])               # 2 DT/cmd next
+        self.tap("11", self.card_id(), "keep")
+        self.assertTrue(any("C'est tout" in m["text"] for m in self.sent[-2:]))
+        self.assertFalse(any("Yellow" in m["text"] for m in self.sent))         # 5 DT/cmd: neither
+        self.tap("11", aid, "undo")
+        self.assertIn(("POST", "C5", {"daily_budget": 1000}), self.meta)
+
+    def test_green_picture(self):
+        png = REAL_RENDER({"name": "Converty | Best", "kind": "green", "budget": 30.0, "days": [
+            {"label": "Aujourd'hui", "spend": 9.0, "orders": 9}, {"label": "Hier", "spend": 8.0, "orders": 4},
+            {"label": "Avant-hier", "spend": 7.0, "orders": 2}]}, timezone.localdate())
+        self.assertGreater(len(png), 5000)
 
     test_card_shows_three_days_and_buttons_to_both = None
     test_stop_updates_both_phones_and_undo = None
