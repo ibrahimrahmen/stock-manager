@@ -106,7 +106,11 @@ def setup():
     if not hook.get("ok"):
         return {"error": hook.get("description")}
     done, bot = links(), me["result"]["username"]
-    return {"bot": bot, "people": {n: "connecté" if n in done else f"https://t.me/{bot}?start={_sign(n)}"
+    info = api("getWebhookInfo", {}).get("result") or {}
+    return {"bot": bot, "delivery": {k: info.get(k) for k in (
+                "url", "pending_update_count", "last_error_date", "last_error_message",
+                "allowed_updates", "ip_address")},
+            "people": {n: "connecté" if n in done else f"https://t.me/{bot}?start={_sign(n)}"
                                    for n in sorted(salma_numbers())}}
 
 
