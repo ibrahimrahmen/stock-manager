@@ -75,6 +75,23 @@ class PhotoWatchdogTest(TestCase):
         self.assertEqual(self.delayed_price_autoreply.call_count, 1)
         self.delayed_brain_autoreply.assert_not_called()
 
+    def test_reel_saved_without_a_time_is_found(self):
+        c = self.chat(0, "🎬 Reel partagé : x", kind="shared_reel", ts="", mid="")
+        self.assertEqual(self.tick(60), 0)       # too recent
+        self.assertEqual(self.tick(300), 1)
+        self.assertEqual(self.delayed_price_autoreply.call_count, 1)
+        c.refresh_from_db()
+        c.messages = c.messages + [{"from": "page", "text": "119 Dt", "ts": "", "mid": ""}]
+        c.save()
+        self.assertFalse(views._only_untimed_reel(c))
+        self.assertEqual(self.tick(600), 0)
+
+    def test_reel_next_to_a_text_is_not_a_reel_only_chat(self):
+        c = self.chat(1, "Prix")
+        c.messages = c.messages + [{"from": "user", "kind": "shared_reel", "ts": "",
+                                    "mid": "", "text": "🎬 Reel partagé : x"}]
+        self.assertFalse(views._only_untimed_reel(c))
+
     def test_plain_video_goes_to_luna(self):
         self.chat(10, "🎥 Vidéo", video=["https://x/v.mp4"])
         self.tick()
