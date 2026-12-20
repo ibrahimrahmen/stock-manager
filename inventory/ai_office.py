@@ -1769,6 +1769,9 @@ def wa_stock_groups(items=None, query=""):
 
 def _wa_send(payload):
     """Raw WhatsApp Cloud API send; the message id (or True) on 200, else False."""
+    if str(payload.get("to", "")).startswith("tg:"):
+        from . import salma_telegram
+        return salma_telegram.send(payload)
     import urllib.request
     from .views import _cfg
     token, pnid = _cfg("WHATSAPP_TOKEN", "").strip(), _cfg("WHATSAPP_PHONE_NUMBER_ID", "").strip()
@@ -1854,6 +1857,18 @@ def salma_numbers():
     return {n for n in (_wa_to(x) for x in raw.replace(";", ",").split(",")) if n}
 
 
+def salma_dest(number):
+    """Where Salma writes to this person: Telegram once connected, else WhatsApp."""
+    from .salma_telegram import dest
+    return dest(number)
+
+
+def salma_person(address):
+    """Whose address is it? Always their WhatsApp number from the config."""
+    from .salma_telegram import person
+    return person(address)
+
+
 def _salma():
     return AIEmployee.objects.filter(role=AIEmployee.ROLE_STOCK, is_active=True).first()
 
@@ -1882,7 +1897,7 @@ def whatsapp_reply(wa_id, text, reply_to=""):
         if t in WA_ADS_WORDS:
             return bool(_wa_send({"to": wa_id, "type": "text", "text": {
                 "body": red_ads_message() or "⚠️ Meta ne répond pas. Réessayez dans quelques minutes."}}))
-        if t in WA_PHOTO_WORDS and wa_id == salma_photo_number():
+        if t in WA_PHOTO_WORDS and salma_person(wa_id) == salma_photo_number():
             left = push_unrecognized_photos(asked=True)
             return bool(_wa_send({"to": wa_id, "type": "text", "text": {"body": (
                 f"📷 Encore {left} photo{'s' if left > 1 else ''}. Écrivez *photos* pour la suite."
@@ -1915,7 +1930,10 @@ def whatsapp_reply(wa_id, text, reply_to=""):
             conv.save()
             return True
         reply, err = chat(emp, conv, text, extra_system=SALMA_WA_SYSTEM)
-        return _whatsapp_send_text(wa_id, reply or "سامحني، ما نجمتش نجاوب توة. عاود بعد شوية 🙏")
+        reply = reply or "سامحني، ما نجمتش نجاوب توة. عاود بعد شوية 🙏"
+        if wa_id.startswith("tg:"):
+            return bool(_wa_send({"to": wa_id, "type": "text", "text": {"body": reply}}))
+        return _whatsapp_send_text(wa_id, reply)
     except Exception:
         return False
 
@@ -1930,7 +1948,7 @@ WA_ADS_WORDS = {"pub", "pubs", "ads", "publicité", "publicités", "publicite", 
 def wa_window_open(wa_id):
     """Did this number write to Salma in the last 24h? (else Meta drops free messages)"""
     from django.core.cache import cache
-    if cache.get("salma_wa_open:" + wa_id):
+    if wa_id.startswith("tg:") or cache.get("salma_wa_open:" + wa_id):   # Telegram: no such rule
         return True
     since = timezone.now() - timedelta(seconds=WA_WINDOW_S)
     for c in AIConversation.objects.filter(wa_id=wa_id, updated_at__gte=since):
@@ -1983,13 +2001,13 @@ def send_red_ads(now=None):
 
     def key(n):
         return f"salma_red_ads:{now:%Y-%m-%d}:{n}"
-    todo = [n for n in sorted(salma_numbers()) if not cache.get(key(n)) and wa_window_open(n)]
+    todo = [n for n in sorted(salma_numbers()) if not cache.get(key(n)) and wa_window_open(salma_dest(n))]
     if not todo or not cache.add("salma_red_ads_lock", 1, 240):     # one server process
         return []
     text = red_ads_message(now.date())
     sent = []
     for n in todo if text else []:
-        if _wa_send({"to": n, "type": "text", "text": {"body": text}}):
+        if _wa_send({"to": salma_dest(n), "type": "text", "text": {"body": text}}):
             cache.set(key(n), 1, 2 * 86400)
             sent.append(n)
     return sent
@@ -2041,8 +2059,9 @@ def push_unrecognized_photos(asked=False, now=None):
     from django.core.cache import cache
     from .models import UnrecognizedPhoto
     to = salma_photo_number()
+    to = to and salma_dest(to)
     now = timezone.localtime(now) if now else timezone.localtime()
-    if not to or not cache.get("salma_wa_open:" + to) or not (asked or 8 <= now.hour < 23):
+    if not to or not wa_window_open(to) or not (asked or 8 <= now.hour < 23):
         return 0
     qs = UnrecognizedPhoto.objects.filter(status=UnrecognizedPhoto.PENDING, wa_message_id="")
     if not asked:
@@ -2079,7 +2098,7 @@ def wa_photo_answer(wa_id, text, reply_to=""):
     from django.core.cache import cache
     from .models import UnrecognizedPhoto
     from .views import _unrec_resolve
-    if wa_id != salma_photo_number():
+    if not salma_photo_number() or salma_person(wa_id) != salma_photo_number():
         return ""
     t = text.strip().lower().strip("!?. ")
     choice = cache.get("salma_photo_choice:" + wa_id) or {}
@@ -2168,9 +2187,18 @@ def urgent_stock_alert(send=True, now_items=None, only=None):
     template = (_cfg("SALMA_ALERT_TEMPLATE", "") or SALMA_ALERT_TEMPLATE_DEFAULT).strip()
     date = timezone.localdate().strftime("%d/%m")
     emp = _salma()
-    for wa_id in numbers:
-        if _whatsapp_send_template(wa_id, template, "fr", [date] + shown):
-            out["sent_to"].append(wa_id)
+    for number in numbers:
+        wa_id = salma_dest(number)
+        if wa_id.startswith("tg:"):      # free text: the whole list, no Meta template
+            body = [f"⚠️ *Stock urgent – {date}*", ""] + ["🔴 " + x for x in lines[:20]]
+            if len(lines) > 20:
+                body.append(f"➕ {len(lines) - 20} autres.")
+            ok = _wa_send({"to": wa_id, "type": "text", "text": {
+                "body": "\n".join(body + ["", "Écrivez *stock* pour les photos et les quantités."])}})
+        else:
+            ok = _whatsapp_send_template(wa_id, template, "fr", [date] + shown)
+        if ok:
+            out["sent_to"].append(number)
             if emp is not None:   # so an "OK" reply has the alert as context
                 conv = _wa_conversation(emp, wa_id)
                 conv.messages = list(conv.messages or []) + [{
