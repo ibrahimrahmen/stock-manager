@@ -181,7 +181,7 @@ def red_cards(today=None):
         by_day[back] = {r["ad"].id: r for r in rows}
     red = [r for r in by_day[0].values()
            if (r["cpo"] and r["cpo"] > RED_CPO) or (not r["orders"] and r["spend"] > RED_CPO)]
-    red.sort(key=lambda r: -r["spend"])
+    red.sort(key=lambda r: (r["orders"] > 0, -(r["spend"] / r["orders"] if r["orders"] else r["spend"])))
     cards = []
     for r in red:
         ad = r["ad"]
@@ -190,13 +190,21 @@ def red_cards(today=None):
         lines = [f"🔴 *{name}*"] + [_day_line(label, by_day[back].get(ad.id)) for label, back in DAYS]
         if b["level"] in ("campaign", "adsets"):
             lines.append(f"Budget : {_dt(b['dt'])}/jour")
+        days = []
+        for label, back in DAYS:
+            x = by_day[back].get(ad.id)
+            days.append({"label": label, "spend": float(x["spend"]) if x else 0.0,
+                         "orders": x["orders"] if x else 0})
         cards.append({"campaign": ad.campaign_id, "account": ad.account_id, "name": name,
-                      "text": "\n".join(lines)})
+                      "text": "\n".join(lines), "days": days,
+                      "budget": b["dt"] if b["level"] in ("campaign", "adsets") else None})
     return cards
 
 
 def send_cards(numbers, today=None):
-    """Send today's red ads to these people. Returns the numbers reached."""
+    """Start today's red ads for these people: a header, then ONE card. The next
+    card comes only once someone has answered this one (owner: « i have to
+    interfere first with the one you send me »). Returns the numbers reached."""
     cards = red_cards(today)
     if cards is None:
         return []
@@ -208,13 +216,187 @@ def send_cards(numbers, today=None):
     for n, chat in chats.items():
         if _send(chat, head):
             reached.add(n)
-    for c in cards:
-        aid = secrets.token_hex(4)
-        msgs = [[chat, mid] for chat in chats.values()
-                if (mid := _send(chat, c["text"], _buttons(aid, "open")))]
-        if msgs:
-            cache.set("am_alert:" + aid, {**c, "msgs": msgs, "state": "open", "undo": None}, ALERT_TTL)
+    if cards and reached:
+        qid = secrets.token_hex(4)
+        cache.set("am_queue:" + qid, {"cards": cards, "chats": [chats[n] for n in sorted(reached)],
+                                      "day": today.isoformat(), "total": len(cards)}, ALERT_TTL)
+        _send_next(qid)
     return sorted(reached)
+
+
+def _send_next(qid):
+    """Send the next card of this batch, or say it's finished."""
+    from datetime import date
+    q = cache.get("am_queue:" + qid)
+    if not q:
+        return
+    if not q["cards"]:
+        for chat in q["chats"]:
+            _send(chat, "✅ C'est tout pour aujourd'hui.")
+        cache.delete("am_queue:" + qid)
+        return
+    c = q["cards"].pop(0)
+    cache.set("am_queue:" + qid, q, ALERT_TTL)
+    n = q["total"] - len(q["cards"])
+    c = {**c, "name_tag": f"{n}/{q['total']}"}
+    aid = secrets.token_hex(4)
+    try:
+        png = render_card(c, date.fromisoformat(q["day"]))
+    except Exception:
+        png = None                                  # the text card still goes out
+    msgs, photo = [], png
+    for chat in q["chats"]:
+        if png:
+            sent = _send_photo(chat, photo, f"{c['name']}  ({c['name_tag']})", _buttons(aid, "open"))
+            if sent:
+                mid, photo = sent               # Telegram's id of the picture: no re-upload
+                msgs.append([chat, mid])
+                continue
+        mid = _send(chat, f"{c['text']}\n({c['name_tag']})", _buttons(aid, "open"))
+        if mid:
+            msgs.append([chat, mid])
+    if msgs:
+        cache.set("am_alert:" + aid, {**{k: v for k, v in c.items() if k != "days"}, "msgs": msgs,
+                                      "photo": bool(png), "state": "open", "undo": None,
+                                      "queue": qid}, ALERT_TTL)
+    else:
+        _send_next(qid)                             # could not be sent at all: go on
+
+
+def _answered(alert):
+    """This card got its answer: send the next one, once."""
+    if alert.get("queue") and not alert.get("next_sent"):
+        alert["next_sent"] = True
+        threading.Thread(target=_send_next, args=(alert["queue"],), daemon=True).start()
+
+
+# ------------------------------------------------------------- photo card ---
+_SYSTEM_FONTS = ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                 "/usr/share/fonts/dejavu/DejaVuSans.ttf",
+                 "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+                 "C:/Windows/Fonts/segoeui.ttf")
+
+
+def _font_path():
+    return next((p for p in _SYSTEM_FONTS if os.path.exists(p)), None)
+
+
+def _font(size):
+    """A system font with accents if the server has one, else Pillow's built-in one."""
+    from PIL import ImageFont
+    path = _font_path()
+    return ImageFont.truetype(path, size) if path else ImageFont.load_default(size=size)
+
+
+def _plain(t):
+    """Pillow's built-in font has no accents: write « depenses », never boxes."""
+    if _font_path():
+        return t
+    import unicodedata
+    t = unicodedata.normalize("NFKD", t)
+    return "".join(ch for ch in t if not unicodedata.combining(ch) and (ord(ch) < 128 or ch == "·"))
+
+
+def render_card(c, day):
+    """The red ad as a picture (owner's design « C »): name, today's cost per order
+    in big, the 3 days as bars with the 6 DT limit. PNG bytes."""
+    import io
+    from PIL import Image, ImageDraw
+    W = H = 1080
+    BG, CARD, TXT, MUTED = (14, 17, 23), (24, 28, 37), (240, 242, 246), (140, 148, 163)
+    RED, AMBER, GREEN, GREY = (248, 92, 92), (245, 180, 70), (70, 200, 130), (90, 96, 110)
+    im = Image.new("RGB", (W, H), BG)
+    d = ImageDraw.Draw(im)
+
+    def text(xy, t, size, fill, bold=False, anchor="la"):
+        t = _plain(t)
+        d.text(xy, t, font=_font(size), fill=fill, anchor=anchor,
+               stroke_width=max(1, size // 28) if bold else 0, stroke_fill=fill)
+
+    def fit(t, size, width):
+        t = _plain(t)
+        while size > 30 and d.textlength(t, font=_font(size)) > width:
+            size -= 4
+        return size
+
+    page, _, product = c["name"].rpartition("|")
+    product, page = (product or c["name"]).strip(), page.strip()
+    today = c["days"][0]
+    d.rounded_rectangle((40, 40, W - 40, H - 40), 44, fill=CARD)
+    d.rounded_rectangle((90, 95, 310, 150), 28, fill=(60, 24, 28))
+    text((200, 123), "EN ROUGE", 32, RED, True, "mm")
+    text((90, 175), product, fit(product, 70, W - 180), TXT, True)
+    text((92, 265), "  ·  ".join(x for x in (page, f"{day:%d/%m}") if x), 36, MUTED)
+    if today["orders"]:
+        hero, unit, sub = _dt(today["spend"] / today["orders"])[:-3], "DT", "par commande"
+    else:
+        hero, unit, sub = _dt(today["spend"])[:-3], "DT", "sans commande"
+    text((90, 330), hero, 190, RED, True)
+    hx = 90 + d.textlength(hero, font=_font(190)) + 40
+    text((hx, 420), unit, 60, RED, True)
+    text((hx, 492), sub, 36, MUTED)
+    line = f"{_dt(today['spend'])} dépensés  ·  {today['orders']} commande{'s' if today['orders'] > 1 else ''}"
+    if c.get("budget"):
+        line += f"  ·  budget {_dt(c['budget'])}/j"
+    text((92, 560), line, fit(line, 36, W - 180), TXT)
+
+    top, base = 690, 930
+    vals = [x["spend"] / x["orders"] if x["orders"] else None for x in reversed(c["days"])]
+    maxv = max([v for v in vals if v] + [RED_CPO]) * 1.12
+    x0, bw, gap = 110, 190, 90
+    y6 = base - RED_CPO / maxv * (base - top)
+    for i, (x, v) in enumerate(zip(reversed(c["days"]), vals)):
+        bx = x0 + i * (bw + gap)
+        if v is None:                                  # no order that day
+            h, col, val = (base - top) * (0.92 if x["spend"] else 0.04), GREY, "0 cmd" if x["spend"] else "—"
+        else:
+            h = max(8, v / maxv * (base - top))
+            col, val = (RED if v > RED_CPO else GREEN), _dt(v)[:-3]
+        if i < 2:
+            col = tuple(int(k * .55) for k in col)
+        d.rounded_rectangle((bx, base - h, bx + bw, base), 18, fill=col)
+        text((bx + bw / 2, base - h - 30), val, 40, TXT, True, "mm")
+        text((bx + bw / 2, base + 32), x["label"], 32, MUTED, anchor="mm")
+    end = x0 + 3 * bw + 2 * gap
+    for xs in range(x0 - 20, end + 20, 28):
+        d.line((xs, y6, min(xs + 14, end + 20), y6), fill=AMBER, width=4)
+    text((end + 34, y6 - 34), "limite", 28, AMBER)
+    text((end + 34, y6 - 2), f"{RED_CPO} DT", 30, AMBER, True)
+    out = io.BytesIO()
+    im.save(out, "PNG", optimize=True)
+    return out.getvalue()
+
+
+def _send_photo(chat, photo, caption, buttons):
+    """Send the picture (PNG bytes, or Telegram's id of one already sent).
+    Returns (message id, Telegram photo id) or None."""
+    from .views import _cfg
+    token = _cfg(TOKEN_KEY, "").strip()
+    fields = {"chat_id": str(chat), "caption": tg._html(f"*{caption}*")[:1000], "parse_mode": "HTML",
+              "reply_markup": json.dumps({"inline_keyboard": buttons})}
+    if isinstance(photo, str):
+        out = _api("sendPhoto", {**fields, "reply_markup": {"inline_keyboard": buttons}, "photo": photo})
+    else:
+        boundary = "----am" + secrets.token_hex(8)
+        body = b"".join(
+            f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode()
+            for k, v in fields.items())
+        body += (f'--{boundary}\r\nContent-Disposition: form-data; name="photo"; filename="pub.png"\r\n'
+                 f"Content-Type: image/png\r\n\r\n").encode() + photo + f"\r\n--{boundary}--\r\n".encode()
+        req = urllib.request.Request(f"https://api.telegram.org/bot{token}/sendPhoto", data=body, method="POST")
+        req.add_header("Content-Type", "multipart/form-data; boundary=" + boundary)
+        try:
+            with urllib.request.urlopen(req, timeout=40) as r:
+                out = json.loads(r.read())
+        except Exception as e:
+            try:
+                out = json.loads(e.read())
+            except Exception:
+                out = {"ok": False}
+    if not out.get("ok"):
+        return None
+    res = out["result"]
+    return res["message_id"], (res.get("photo") or [{}])[-1].get("file_id") or photo
 
 
 # ----------------------------------------------------------------- actions ---
@@ -230,7 +412,12 @@ def _update_cards(aid, alert, status):
     alert["status_line"] = status
     cache.set("am_alert:" + aid, alert, ALERT_TTL)
     for chat, mid in alert["msgs"]:
-        _edit(chat, mid, alert["text"] + "\n\n" + status, _buttons(aid, alert["state"]))
+        if alert.get("photo"):
+            _api("editMessageCaption", {"chat_id": chat, "message_id": mid, "parse_mode": "HTML",
+                                        "caption": tg._html(f"*{alert['name']}*\n{status}")[:1000],
+                                        "reply_markup": {"inline_keyboard": _buttons(aid, alert["state"])}})
+        else:
+            _edit(chat, mid, alert["text"] + "\n\n" + status, _buttons(aid, alert["state"]))
 
 
 def _ok(resp):
@@ -256,11 +443,13 @@ def act(aid, action, who, chat):
             if not _ok(r):
                 return _err(r)
             alert.update(state="stopped", undo={"status": "ACTIVE"})
+            _answered(alert)
             _update_cards(aid, alert, f"⛔ Arrêtée par {who} à {now}")
             _log(f"Ads Manager : « {alert['name']} » arrêtée par {who}")
             return "Pub arrêtée"
         if action == "keep" and alert["state"] == "open":
             alert["state"] = "kept"
+            _answered(alert)
             _update_cards(aid, alert, f"✅ Laissée par {who} à {now}")
             return "OK"
         if action == "lower" and alert["state"] == "open":
@@ -319,6 +508,7 @@ def lower(aid, amount_dt, who):
             return _err(r)
         done.append(obj)
     alert.update(state="lowered", undo={"budgets": b["items"]})
+    _answered(alert)
     new_dt = sum(c for _o, c in changes) / 100 * rate
     _update_cards(aid, alert, f"➖ Budget baissé par {who} : {_dt(b['dt'])} → {_dt(new_dt)}/jour "
                               f"({timezone.localtime():%H:%M})")

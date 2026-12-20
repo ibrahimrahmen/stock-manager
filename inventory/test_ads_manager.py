@@ -12,6 +12,7 @@ from . import ads_manager as am, ai_office
 from .models import Ad, AuditLog, set_setting
 
 OWNER, OTHER = "21697159750", "21626773820"
+REAL_RENDER = am.render_card      # the tests switch it off; this one draws for real
 
 
 class AdsManagerTests(TestCase):
@@ -24,6 +25,7 @@ class AdsManagerTests(TestCase):
         self.budget = {"daily_budget": "1000"}          # 10 USD, campaign level
         p = [patch.object(am, "_api", side_effect=self.api), patch.object(am, "_meta", side_effect=self.fake_meta),
              patch.object(am, "_rate", return_value=3.0),
+             patch.object(am, "render_card", side_effect=getattr(self, "render", self.no_picture)),
              patch.object(am.threading, "Thread", side_effect=lambda target, args, daemon:
                           type("T", (), {"start": lambda s: target(*args)})())]
         for x in p:
@@ -33,7 +35,11 @@ class AdsManagerTests(TestCase):
         self.good = Ad.objects.create(campaign_id="C2", campaign_name="Good", account_id="0959")
         self.today = timezone.localdate()
 
+    def no_picture(self, *a):
+        raise OSError("no picture: these tests read the text card")
+
     def api(self, method, params):
+        self.all_calls = getattr(self, "all_calls", []) + [(method, params)]
         if method == "sendMessage":
             self.sent.append(params)
             return {"ok": True, "result": {"message_id": len(self.sent)}}
@@ -77,10 +83,10 @@ class AdsManagerTests(TestCase):
     def test_card_shows_three_days_and_buttons_to_both(self):
         self.assertEqual(sorted(self.send()), sorted([OWNER, OTHER]))
         cards = [m for m in self.sent if m.get("reply_markup")]
-        self.assertEqual([m["chat_id"] for m in cards], ["11", "22"])      # only the red ad, to both
+        self.assertEqual(sorted(m["chat_id"] for m in cards), ["11", "22"])   # one card, both phones
         self.assertEqual(cards[0]["text"], "🔴 <b>Converty | Prime</b>\nAujourd'hui : 75,0 DT · 3 cmd · 25,0 DT/cmd\n"
                                            "Hier : 75,0 DT · 8 cmd · 9,4 DT/cmd\nAvant-hier : 75,0 DT · 0 cmd\n"
-                                           "Budget : 30,0 DT/jour")
+                                           "Budget : 30,0 DT/jour\n(1/1)")
         self.assertEqual([b["text"] for b in cards[0]["reply_markup"]["inline_keyboard"][0]],
                          ["⛔ Arrêter", "✅ Laisser", "➖ Baisser"])
 
@@ -143,3 +149,119 @@ class AdsManagerTests(TestCase):
             self.assertEqual(sorted(ai_office.send_red_ads(at)), sorted([OWNER, OTHER]))
         self.assertFalse(salma_text.called)
         self.assertTrue(any(m.get("reply_markup") for m in self.sent))
+
+
+class AdsManagerPhotoTests(AdsManagerTests):
+    """Design C: one picture per red ad, buttons under it, caption updated after a tap."""
+
+    def render(self, c, day):
+        from PIL import Image
+        import io
+        png = am.__dict__["_real_render"](c, day)
+        im = Image.open(io.BytesIO(png))
+        self.assertEqual(im.size, (1080, 1080))
+        self.pictures.append(c)
+        return png
+
+    def setUp(self):
+        self.pictures, self.photos = [], []
+        am._real_render = am.render_card
+        super().setUp()
+        p = patch.object(am, "_send_photo", side_effect=self.photo)
+        p.start(); self.addCleanup(p.stop)
+
+    def photo(self, chat, photo, caption, buttons):
+        self.photos.append((chat, photo if isinstance(photo, str) else "bytes", caption, buttons))
+        return 500 + len(self.photos), "FILEID"
+
+    def test_one_picture_per_ad_reused_and_caption_after_tap(self):
+        self.send()
+        self.assertEqual([p for _c, p, _cap, _b in self.photos], ["bytes", "FILEID"])   # uploaded once
+        self.assertEqual([d["orders"] for d in self.pictures[0]["days"]], [3, 8, 0])
+        aid = self.photos[0][3][0][0]["callback_data"].split(":")[1]
+        self.tap("11", aid, "stop")
+        edits = [(m, p) for m, p in self.all_calls if m.startswith("edit")]
+        self.assertEqual({m for m, _p in edits}, {"editMessageCaption"})
+        self.assertIn("Arrêtée par", edits[-1][1]["caption"])
+
+    def test_zero_order_ad_still_draws(self):
+        self.ad.campaign_name = "Arrow | tenue"; self.ad.save()
+        png = am._real_render({"name": "Arrow | tenue", "budget": None, "days": [
+            {"label": "Aujourd'hui", "spend": 34.4, "orders": 0}, {"label": "Hier", "spend": 0.0, "orders": 0},
+            {"label": "Avant-hier", "spend": 12.0, "orders": 4}]}, timezone.localdate())
+        self.assertGreater(len(png), 5000)
+
+    # the text-card tests above don't apply to pictures
+    test_card_shows_three_days_and_buttons_to_both = None
+    test_stop_updates_both_phones_and_undo = None
+    test_lower_asks_amount_converts_dt_and_undo_restores = None
+    test_lower_too_far_refused_and_adsets_split = None
+    test_keep_and_strangers = None
+    test_meta_refusal_is_shown_not_hidden = None
+    test_19h_goes_through_the_ads_bot = None
+
+
+class AdsManagerQueueTests(AdsManagerTests):
+    """One card at a time, worst cost per order first; the next one after an answer."""
+
+    def rows(self, day):
+        mk = lambda ad, spend, n: {"ad": ad, "spend": Decimal(spend), "orders": n,
+                                   "cpo": Decimal(spend) / n if n else None}
+        return True, [mk(self.ad, "75", 3), mk(self.good, "40", 1), mk(self.zero, "20", 0), mk(self.fine, "10", 5)]
+
+    def setUp(self):
+        super().setUp()
+        self.good.campaign_name = "Pire"; self.good.save()
+        self.zero = Ad.objects.create(campaign_id="C3", campaign_name="Zero", account_id="0959")
+        self.fine = Ad.objects.create(campaign_id="C4", campaign_name="Fine", account_id="0959")
+
+    def cards(self):
+        return [m for m in self.sent if m.get("reply_markup", {}).get("inline_keyboard")]
+
+    def test_one_at_a_time_worst_first(self):
+        self.send()
+        self.assertEqual(sorted(m["chat_id"] for m in self.cards()), ["11", "22"])  # one card, both phones
+        self.assertIn("Zero", self.cards()[0]["text"])                              # 0 orders = worst
+        self.tap("11", self.card_id(), "keep")
+        self.assertIn("Pire", self.cards()[-1]["text"])                             # 40 DT/cmd
+        self.tap("22", self.card_id(), "stop")
+        self.assertIn("Converty | Prime", self.cards()[-1]["text"])                  # 25 DT/cmd
+        aid = self.card_id()
+        self.tap("11", aid, "lower"); self.write("11", "3")
+        self.assertTrue(any("C'est tout" in m["text"] for m in self.sent[-2:]))
+        self.assertEqual(len(self.cards()), 6)                                      # Fine never sent
+        before = len(self.sent)
+        self.tap("22", aid, "undo")                                                 # undo doesn't resend
+        self.assertEqual(len(self.sent), before)
+
+    def test_no_next_card_before_an_answer(self):
+        self.send()
+        self.tap("11", self.card_id(), "lower")                    # only asks the amount
+        self.assertEqual(len(self.cards()), 2)
+
+    # the single-ad tests above are for the 2-ad example
+    test_card_shows_three_days_and_buttons_to_both = None
+    test_stop_updates_both_phones_and_undo = None
+    test_lower_asks_amount_converts_dt_and_undo_restores = None
+    test_lower_too_far_refused_and_adsets_split = None
+    test_keep_and_strangers = None
+    test_meta_refusal_is_shown_not_hidden = None
+    test_19h_goes_through_the_ads_bot = None
+
+
+class CardFontTests(AdsManagerTests):
+    def test_without_system_font_no_accent_boxes(self):
+        with patch.object(am, "_font_path", return_value=None):
+            self.assertEqual(am._plain("dépensés · Robe évasé"), "depenses · Robe evase")
+            png = REAL_RENDER({"name": "coucou | Robe évasé", "budget": None, "days": [
+                {"label": "Aujourd'hui", "spend": 20.0, "orders": 2}, {"label": "Hier", "spend": 0.0, "orders": 0},
+                {"label": "Avant-hier", "spend": 9.0, "orders": 1}]}, timezone.localdate())
+        self.assertGreater(len(png), 5000)
+
+    test_card_shows_three_days_and_buttons_to_both = None
+    test_stop_updates_both_phones_and_undo = None
+    test_lower_asks_amount_converts_dt_and_undo_restores = None
+    test_lower_too_far_refused_and_adsets_split = None
+    test_keep_and_strangers = None
+    test_meta_refusal_is_shown_not_hidden = None
+    test_19h_goes_through_the_ads_bot = None
