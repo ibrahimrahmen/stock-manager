@@ -39,7 +39,6 @@ RED_CPO = 6                       # DT per order, the red of /ads-offers/
 ALERT_TTL = 4 * 86400
 WAIT_TTL = 15 * 60
 ADS_WORDS = {"pub", "pubs", "ads", "publicité", "publicités", "publicite", "publicites"}
-DAYS = (("Aujourd'hui", 0), ("Hier", 1), ("Avant-hier", 2))
 
 
 # ---------------------------------------------------------------- telegram ---
@@ -168,18 +167,39 @@ def _day_line(label, r):
     return f"{label} : {_dt(r['spend'])} · {n} cmd · {cpo}" if n else f"{label} : {_dt(r['spend'])} · 0 cmd"
 
 
+YESTERDAY_UNTIL = 8          # owner: « show yesterday until 8 am »
+
+
+def before_cutover():
+    """Before 8h the day has barely started: the figures shown are yesterday's."""
+    return timezone.localtime().hour < YESTERDAY_UNTIL
+
+
+def _label(d, today):
+    return {0: "Aujourd'hui", 1: "Hier", 2: "Avant-hier"}.get((today - d).days, f"{d:%d/%m}")
+
+
 def red_cards(today=None):
-    """[{campaign, account, name, text}] for the ads in the red today, or None when
-    Meta gave no figures. The figures are the /ads-offers/ ones, day by day."""
+    """(day, [{campaign, account, name, text, days, budget}]) for the ads in the red
+    on the most recent day Meta has figures for, or (None, None) when Meta gives
+    nothing. Just after midnight the new day has no spend yet: the cards are then
+    about yesterday (and say so) instead of a false « Meta ne répond pas »."""
     from .views import ads_day_rows
+    asked = today
     today = today or timezone.localdate()
-    by_day = {}
-    for _label, back in reversed(DAYS):            # today last: the dashboard keeps today's spend
-        ok, rows = ads_day_rows(today - timedelta(days=back))
-        if back == 0 and not ok:
-            return None
-        by_day[back] = {r["ad"].id: r for r in rows}
-    red = [r for r in by_day[0].values()
+    yesterday = today - timedelta(days=1)
+    for main in ((yesterday,) if asked is None and before_cutover() else (today, yesterday)):
+        days = [main - timedelta(days=k) for k in (2, 1, 0)]     # main day last: the page keeps it
+        by_day, ok = {}, False
+        for d in days:
+            ok, rows = ads_day_rows(d)
+            by_day[d] = {r["ad"].id: r for r in rows}
+        if ok:
+            break
+    else:
+        return None, None
+    order = [main, main - timedelta(days=1), main - timedelta(days=2)]
+    red = [r for r in by_day[main].values()
            if (r["cpo"] and r["cpo"] > RED_CPO) or (not r["orders"] and r["spend"] > RED_CPO)]
     red.sort(key=lambda r: (r["orders"] > 0, -(r["spend"] / r["orders"] if r["orders"] else r["spend"])))
     cards = []
@@ -187,28 +207,26 @@ def red_cards(today=None):
         ad = r["ad"]
         name = " ".join((ad.campaign_name or "").split())
         b = budget(ad.campaign_id, ad.account_id) if ad.campaign_id else {"level": "none", "dt": 0}
-        lines = [f"🔴 *{name}*"] + [_day_line(label, by_day[back].get(ad.id)) for label, back in DAYS]
+        lines = [f"🔴 *{name}*"] + [_day_line(_label(d, today), by_day[d].get(ad.id)) for d in order]
         if b["level"] in ("campaign", "adsets"):
             lines.append(f"Budget : {_dt(b['dt'])}/jour")
-        days = []
-        for label, back in DAYS:
-            x = by_day[back].get(ad.id)
-            days.append({"label": label, "spend": float(x["spend"]) if x else 0.0,
-                         "orders": x["orders"] if x else 0})
         cards.append({"campaign": ad.campaign_id, "account": ad.account_id, "name": name,
-                      "text": "\n".join(lines), "days": days,
+                      "text": "\n".join(lines),
+                      "days": [{"label": _label(d, today), "spend": float(by_day[d][ad.id]["spend"])
+                                if ad.id in by_day[d] else 0.0,
+                                "orders": by_day[d][ad.id]["orders"] if ad.id in by_day[d] else 0}
+                               for d in order],
                       "budget": b["dt"] if b["level"] in ("campaign", "adsets") else None})
-    return cards
+    return main, cards
 
 
 def send_cards(numbers, today=None):
     """Start today's red ads for these people: a header, then ONE card. The next
     card comes only once someone has answered this one (owner: « i have to
     interfere first with the one you send me »). Returns the numbers reached."""
-    cards = red_cards(today)
+    today, cards = red_cards(today)
     if cards is None:
         return []
-    today = today or timezone.localdate()
     chats = {n: links()[n] for n in numbers if n in links()}
     reached = set()
     head = (f"📣 *Pubs en rouge – {today:%d/%m}* : {len(cards)}" if cards

@@ -1046,6 +1046,8 @@ class SalmaRedAdsTests(TestCase):
         p = patch("inventory.ai_office._wa_send", side_effect=lambda x: self.sent.append(x) or "wamid.1")
         p.start(); self.addCleanup(p.stop)
         self.day = timezone.localdate()
+        c = patch("inventory.ads_manager.before_cutover", return_value=False)
+        c.start(); self.addCleanup(c.stop)
 
     def at(self, h, m=2):
         return datetime(self.day.year, self.day.month, self.day.day, h, m, tzinfo=timezone.get_current_timezone())

@@ -1963,8 +1963,16 @@ def red_ads_message(day=None):
     those that spent more than that without a single order. None when Meta gave no
     figures: never pretend that everything is fine."""
     from .views import ads_day_rows
+    from .ads_manager import before_cutover
+    asked = day
     day = day or timezone.localdate()
+    if asked is None and before_cutover():   # owner: yesterday until 8h
+        day = day - timedelta(days=1)
+        asked = day
     meta_ok, rows = ads_day_rows(day)
+    if not meta_ok and asked is None:      # just after midnight: no spend yet today
+        day = day - timedelta(days=1)
+        meta_ok, rows = ads_day_rows(day)
     if not meta_ok:
         return None
 

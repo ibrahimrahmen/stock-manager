@@ -25,6 +25,7 @@ class AdsManagerTests(TestCase):
         self.budget = {"daily_budget": "1000"}          # 10 USD, campaign level
         p = [patch.object(am, "_api", side_effect=self.api), patch.object(am, "_meta", side_effect=self.fake_meta),
              patch.object(am, "_rate", return_value=3.0),
+             patch.object(am, "before_cutover", return_value=getattr(self, "early", False)),
              patch.object(am, "render_card", side_effect=getattr(self, "render", self.no_picture)),
              patch.object(am.threading, "Thread", side_effect=lambda target, args, daemon:
                           type("T", (), {"start": lambda s: target(*args)})())]
@@ -257,6 +258,66 @@ class CardFontTests(AdsManagerTests):
                 {"label": "Aujourd'hui", "spend": 20.0, "orders": 2}, {"label": "Hier", "spend": 0.0, "orders": 0},
                 {"label": "Avant-hier", "spend": 9.0, "orders": 1}]}, timezone.localdate())
         self.assertGreater(len(png), 5000)
+
+    test_card_shows_three_days_and_buttons_to_both = None
+    test_stop_updates_both_phones_and_undo = None
+    test_lower_asks_amount_converts_dt_and_undo_restores = None
+    test_lower_too_far_refused_and_adsets_split = None
+    test_keep_and_strangers = None
+    test_meta_refusal_is_shown_not_hidden = None
+    test_19h_goes_through_the_ads_bot = None
+
+
+class AfterMidnightTests(AdsManagerTests):
+    """00:10: Meta has nothing for the new day yet -> the cards are about yesterday."""
+
+    def rows(self, day):
+        if day == self.today:
+            return False, []
+        n = {1: 3, 2: 8, 3: 0}[(self.today - day).days]
+        return True, [{"ad": self.ad, "spend": Decimal("75"), "orders": n, "cpo": Decimal("75") / n if n else None}]
+
+    def test_yesterday_instead_of_false_error(self):
+        self.assertEqual(sorted(self.send()), sorted([OWNER, OTHER]))
+        self.assertIn(f"{self.today - timedelta(days=1):%d/%m}", self.sent[0]["text"])
+        card = [m for m in self.sent if m.get("reply_markup")][0]["text"]
+        self.assertIn("Hier : 75,0 DT · 3 cmd", card)
+        self.assertIn("Avant-hier : 75,0 DT · 8 cmd", card)
+        self.assertNotIn("Aujourd'hui", card)
+
+    def test_salma_text_too(self):
+        with patch("inventory.views.ads_day_rows", side_effect=self.rows):
+            self.assertIn(f"{self.today - timedelta(days=1):%d/%m}", ai_office.red_ads_message())
+
+    def test_meta_really_down_still_says_so(self):
+        with patch("inventory.views.ads_day_rows", return_value=(False, [])):
+            self.assertEqual(am.send_cards([OWNER]), [])
+            self.assertIsNone(ai_office.red_ads_message())
+
+    test_card_shows_three_days_and_buttons_to_both = None
+    test_stop_updates_both_phones_and_undo = None
+    test_lower_asks_amount_converts_dt_and_undo_restores = None
+    test_lower_too_far_refused_and_adsets_split = None
+    test_keep_and_strangers = None
+    test_meta_refusal_is_shown_not_hidden = None
+    test_19h_goes_through_the_ads_bot = None
+
+
+class BeforeEightTests(AdsManagerTests):
+    """Before 8h: yesterday even when today already has a little spend."""
+    early = True
+
+    def rows(self, day):
+        n = 1 if day == self.today else {1: 3, 2: 8, 3: 0}[(self.today - day).days]
+        return True, [{"ad": self.ad, "spend": Decimal("75"), "orders": n,
+                       "cpo": Decimal("75") / n if n else None}]
+
+    def test_yesterday_before_8(self):
+        self.send()
+        card = [m for m in self.sent if m.get("reply_markup")][0]["text"]
+        self.assertTrue(card.splitlines()[1].startswith("Hier : 75,0 DT · 3 cmd"))
+        with patch("inventory.views.ads_day_rows", side_effect=self.rows):
+            self.assertIn(f"{self.today - timedelta(days=1):%d/%m}", ai_office.red_ads_message())
 
     test_card_shows_three_days_and_buttons_to_both = None
     test_stop_updates_both_phones_and_undo = None
