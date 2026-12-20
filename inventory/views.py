@@ -36571,6 +36571,12 @@ def api_whatsapp_webhook(request):
                     nm = ((c.get("profile") or {}).get("name") or "").strip()
                     if wid and nm:
                         names[wid] = nm
+                for st in value.get("statuses", []) or []:
+                    try:
+                        from . import ai_office as _aio
+                        _aio.wa_delivery_status(st)
+                    except Exception:
+                        pass
                 for msg in value.get("messages", []) or []:
                     wamid = str(msg.get("id") or "")
                     # Dedup: Meta re-delivers on any non-200; skip seen ids.

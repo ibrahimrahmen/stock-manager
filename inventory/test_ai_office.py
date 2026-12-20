@@ -909,3 +909,31 @@ class SalmaScheduleTests(TestCase):
             self.assertIsNotNone(ai_office.salma_scheduled_check(at(13)))
             self.assertIsNone(ai_office.salma_scheduled_check(at(20)))
         self.assertEqual(run.call_count, 2)
+
+
+class SalmaOneNumberTests(SalmaWhatsAppTests):
+    def test_current_list_to_one_number_only(self):
+        from django.core.cache import cache
+        cache.clear()
+        items = [self._item("Veste Ferrari", "noir", "M", "rupture")]
+        sent = []
+        with patch("inventory.views._whatsapp_send_template",
+                   side_effect=lambda to, *a: sent.append(to) or True):
+            ai_office.urgent_stock_alert(now_items=items, only="21622333444")
+            self.assertEqual(sent, ["21622333444"])
+            ai_office.urgent_stock_alert(now_items=items)          # automatic alert unaffected
+            self.assertEqual(sent[1:], ["21622333444", "21697159750"])
+            ai_office.urgent_stock_alert(now_items=items, only="21622333444")   # repeat allowed
+            ai_office.urgent_stock_alert(now_items=items, only="21600000000")   # not in the list
+        self.assertEqual(sent[3:], ["21622333444"])
+
+    def test_delivery_receipt_is_logged(self):
+        from django.core.cache import cache
+        cache.clear()
+        payload = {"entry": [{"changes": [{"value": {"messaging_product": "whatsapp", "statuses": [
+            {"recipient_id": "21697159750", "status": "failed",
+             "errors": [{"code": 131049, "title": "not delivered"}]},
+            {"recipient_id": "21611111111", "status": "delivered"}]}}]}]}
+        self.client.post("/webhooks/whatsapp/", json.dumps(payload), content_type="application/json")
+        log = cache.get("salma_wa_log")
+        self.assertEqual([(x["type"], x["error"]) for x in log], [("receipt:failed", "131049 not delivered")])

@@ -1807,6 +1807,17 @@ def _wa_log(payload, status, detail):
         pass
 
 
+def wa_delivery_status(st):
+    """Meta's receipt for a message to one of Salma's numbers: sent, delivered,
+    read or failed (with the reason). Accepted by Meta is not delivered."""
+    to = str(st.get("recipient_id") or "")
+    if to not in salma_numbers():
+        return
+    err = (st.get("errors") or [{}])[0]
+    _wa_log({"type": "receipt:" + str(st.get("status")), "to": to}, 200,
+            f'{err.get("code", "")} {err.get("title", "")}'.strip()[:200])
+
+
 def wa_send_batch(wa_id, cards, title=""):
     """Send the next WhatsApp batch: one photo (caption = details) per card, then a
     footer telling how many are left. The rest waits for "plus". Returns the text
@@ -1910,10 +1921,12 @@ def _alert_line(product, colour, rows):
     return " ".join(line.split())[:180]
 
 
-def urgent_stock_alert(send=True, now_items=None):
+def urgent_stock_alert(send=True, now_items=None, only=None):
     """Find NEW urgent items (sold well + rupture/red, not alerted for the same
     status in the last 3 days); if any, send the template to Salma's numbers.
-    Pure code + a WhatsApp template: no AI cost. Returns a summary dict."""
+    Pure code + a WhatsApp template: no AI cost. Returns a summary dict.
+    only=<wa_id>: the owner asked to send the CURRENT urgent list to that one
+    number - repeats allowed, and the automatic alerts are not affected."""
     from django.core.cache import cache
     from .views import _cfg, _whatsapp_send_template
     items = now_items if now_items is not None else compute_stock()["items"]
@@ -1921,7 +1934,7 @@ def urgent_stock_alert(send=True, now_items=None):
 
     def ck(r):
         return "salma_alerted:" + _compact(f'{r["product"]}|{r["colour"]}|{r["size"]}|{r["status"]}')
-    new = [r for r in urgent if not cache.get(ck(r))]
+    new = urgent if only else [r for r in urgent if not cache.get(ck(r))]
     out = {"urgent": len(urgent), "new": len(new), "sent_to": []}
     if not new:
         return out
@@ -1937,7 +1950,7 @@ def urgent_stock_alert(send=True, now_items=None):
     out["lines"] = lines
     if not send:
         return out
-    numbers = sorted(salma_numbers())
+    numbers = sorted(n for n in salma_numbers() if not only or n == only)
     if not numbers:
         out["error"] = "SALMA_WHATSAPP_NUMBERS vide"
         return out
@@ -1953,7 +1966,7 @@ def urgent_stock_alert(send=True, now_items=None):
                     "role": "assistant", "at": timezone.now().isoformat(),
                     "text": "⚠️ Stock urgent - " + date + "\n" + "\n".join("🔴 " + x for x in lines)}]
                 conv.save()
-    if out["sent_to"]:
+    if out["sent_to"] and not only:
         for r in new:
             cache.set(ck(r), 1, SALMA_ALERT_REPEAT_DAYS * 86400)
     return out

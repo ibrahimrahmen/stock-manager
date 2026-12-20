@@ -327,6 +327,11 @@ def api_whatsapp_test(request):
                                                        if c.get("variant_id") and ai_office._wa_photo(c["variant_id"])), None)}
             if body.get("send"):
                 out["salma_demo"]["sent"] = ai_office.whatsapp_reply(demo_to, str(body.get("salma_demo")))
+    if body.get("alert_to"):
+        one = _wa_to(body["alert_to"])
+        if one not in ai_office.salma_numbers():
+            return JsonResponse({"error": "numéro absent de la liste de Salma"}, status=400)
+        out["alert_to"] = ai_office.urgent_stock_alert(only=one)
     if body.get("alert_dry_run"):
         out["alert_dry_run"] = ai_office.urgent_stock_alert(send=False)
     to = _wa_to(body.get("to") or "")
