@@ -27010,7 +27010,7 @@ def api_order_set_scheduled(request, pk):
 
 # ---- Ads dashboard: spend (from Meta, per campaign) linked to offers --------
 
-def _meta_fetch_spend_by_campaign(start_date, end_date):
+def _meta_fetch_spend_by_campaign(start_date, end_date, status=None):
     """Fetch ad spend PER CAMPAIGN from Meta between two dates (inclusive).
     Returns a dict {campaign_id: {"name": str, "spend": float}}. Empty on error.
 
@@ -27083,6 +27083,10 @@ def _meta_fetch_spend_by_campaign(start_date, end_date):
                 data = json.loads(resp.read().decode("utf-8", errors="replace"))
         except Exception:
             continue  # one account failing shouldn't block the others
+        if status is not None and "error" not in data:
+            # Meta DID answer for this account (maybe with no spend at all, e.g.
+            # just after midnight): an empty result is then real, not a failure.
+            status["answered"] = True
         for entry in data.get("data", []):
             cid = entry.get("campaign_id", "")
             name = entry.get("campaign_name", "") or cid
@@ -27183,9 +27187,13 @@ def _sync_ads_from_meta(start_date, end_date):
     from decimal import Decimal
     from django.utils import timezone
     from .models import Ad
-    spend_map = _meta_fetch_spend_by_campaign(start_date, end_date)
-    if not spend_map:
+    _answer = {}
+    spend_map = _meta_fetch_spend_by_campaign(start_date, end_date, status=_answer)
+    if not spend_map and not _answer.get("answered"):
+        # Meta did not answer: keep the last figures, the page says so.
         return False, "Aucune donnée Meta (vérifier le token / la période).", 0
+    # (Meta answered with no spend, e.g. just after midnight: everything goes to
+    # 0 below instead of showing the previous figures as today's.)
     now = timezone.now()
     n = 0
     for cid, info in spend_map.items():
@@ -28342,6 +28350,7 @@ def ads_offers_dashboard(request):
         "pages": pages,
         "start": start_str,
         "end": end_str,
+        "meta_ok": _meta_ok,          # False: Meta didn't answer, figures are the last ones
         "is_today": start == today and end == today,
         "single_day": start == end,
         "total_spend": total_spend,
