@@ -28155,18 +28155,31 @@ def ads_offers_dashboard(request):
 
     # --- NEW: direct per-campaign rows (attribution by captured ad) ---
     camp_rows = []
+    # Campaigns that SPENT NOTHING in these dates are not shown (owner
+    # 2026-12-20). Their orders (a customer who clicked the ad earlier) stay
+    # visible as ONE line in their page box: {box: {"n", "rev", "names"}}.
+    _idle = {}
+
+    def _box_of(_nm):
+        return "🧪 Tests" if _is_test_ad_name(_nm) else _campaign_box(_nm, _known_pages)
+
     for a in ads:
-        # Show ONLY active campaigns. Anything Meta reports as paused/deleted/etc.
-        # is hidden (owner's choice). Empty status = treat as active (unsynced).
-        _st = (a.effective_status or "").upper()
-        if _st and _st != "ACTIVE":
-            continue
         n = camp_orders.get(a.id, 0)
         rev = camp_rev.get(a.id, Decimal("0"))
         spend = a.spend or Decimal("0")
         _nl = camp_link_orders.get(a.id, 0)
-        if not (spend > 0 or n > 0 or _nl > 0):
-            continue  # hide campaigns with neither spend nor a captured order
+        # Show ONLY active campaigns that spent in the period. Anything Meta
+        # reports as paused/deleted/etc. is hidden too (owner's choice). Empty
+        # status = treat as active (unsynced).
+        _st = (a.effective_status or "").upper()
+        if (_st and _st != "ACTIVE") or not spend > 0:
+            if n > 0:
+                _ib = _idle.setdefault(_box_of(a.campaign_name),
+                                       {"n": 0, "rev": Decimal("0"), "names": []})
+                _ib["n"] += n
+                _ib["rev"] += rev
+                _ib["names"].append(a.campaign_name or "?")
+            continue
         camp_rows.append({
             "ad": a,
             "spend": spend,
@@ -28261,6 +28274,16 @@ def ads_offers_dashboard(request):
         _blk["org_orders"] = _rec["n"]
         _blk["org_revenue"] = _rec["rev"]
         _blk["org_articles"] = [{"name": k, "n": v} for k, v in _rec["art"].most_common(12)]
+    # orders of campaigns with no spend in these dates: one line in their box
+    for _bx, _ib in _idle.items():
+        _blk = next((b for bx, b in _pbd.items()
+                     if (bx or "").strip().lower() == (_bx or "").strip().lower()), None)
+        if _blk is None:
+            _blk = _pbd[_bx] = {"page_name": _bx, "spend": Decimal("0"), "orders": 0,
+                                "revenue": Decimal("0"), "campaigns": []}
+        _blk["idle_orders"] = _ib["n"]
+        _blk["idle_revenue"] = _ib["rev"]
+        _blk["idle_names"] = ", ".join(sorted(set(_ib["names"])))
     pageblocks_direct = []
     for box, blk in _pbd.items():
         blk["cpo"] = (blk["spend"] / blk["orders"]) if blk["orders"] else None

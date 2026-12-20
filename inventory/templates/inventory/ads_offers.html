@@ -221,6 +221,9 @@ select{background:var(--surface2);color:var(--text);border:0.5px solid var(--bor
       </div>
     </div>
     {% endif %}
+    {% if pb.idle_orders %}
+    <div class="muted" style="margin-top:8px;font-size:12px;" title="{{ pb.idle_names }}">📣 + <b>{{ pb.idle_orders }}</b> commande{{ pb.idle_orders|pluralize }} venue{{ pb.idle_orders|pluralize }} d'anciennes pubs, sans dépense ces jours-là ({{ pb.idle_revenue|floatformat:2 }} DT) — pas dans le coût / cmd</div>
+    {% endif %}
   </div>
   <div class="camp-wrap">
     <table class="camptable">
