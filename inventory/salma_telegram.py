@@ -114,14 +114,25 @@ def setup():
                                    for n in sorted(salma_numbers())}}
 
 
+def _seen(chat, text, outcome):
+    """Last 20 messages the bot received (chat end + outcome) for the owner's check."""
+    from django.core.cache import cache
+    log = cache.get("salma_tg_seen") or []
+    log.append({"chat": str(chat)[-4:], "text": text[:12], "outcome": outcome})
+    cache.set("salma_tg_seen", log[-20:], 3 * 86400)
+
+
 def _join(chat, code):
-    """Someone pressed Start. A link works once, for one person."""
+    """Someone opened their link. A link works once, for one person. Returns
+    what happened."""
     from .ai_office import salma_numbers, salma_photo_number
     from .models import set_setting
     number = next((n for n in salma_numbers() if hmac.compare_digest(_sign(n), code)), "")
     known = links()
-    if not number or known.get(number, chat) != chat:
-        return
+    if not number:
+        return "code inconnu"
+    if known.get(number, chat) != chat:
+        return "lien déjà utilisé"
     known[number] = chat
     set_setting(LINKS_KEY, json.dumps(known))
     lines = ["✅ *C'est connecté !* Je suis Salma.", "", "Vous n'avez rien à faire, je vous écris ici :",
@@ -130,6 +141,7 @@ def _join(chat, code):
         lines.append("📷 les photos clients non reconnues")
     lines += ["", "Et si vous voulez : écrivez *stock*, *pubs* ou le nom d'un produit."]
     send({"to": f"tg:{chat}", "type": "text", "text": {"body": "\n".join(lines)}})
+    return "connecté"
 
 
 @csrf_exempt
@@ -147,13 +159,21 @@ def webhook(request):
         chat, text = msg.get("chat") or {}, (msg.get("text") or "").strip()
         if chat.get("type") == "private" and text and cache.add(f"tg_seen:{update['update_id']}", 1, 86400):
             chat_id = str(chat["id"])
-            if text.startswith("/start"):
-                _join(chat_id, text[6:].strip())
-            elif person(f"tg:{chat_id}") in ai_office.salma_numbers():
+            code = re.search(r"\b[0-9a-f]{40}\b", text)      # "/start <code>", or the code pasted
+            if person(f"tg:{chat_id}") in ai_office.salma_numbers() and not code:
+                _seen(chat_id, text, "message")
                 quoted = (msg.get("reply_to_message") or {}).get("message_id")
                 threading.Thread(target=ai_office.whatsapp_reply, daemon=True,
                                  args=(f"tg:{chat_id}", text) + ((f"tg:{chat_id}:{quoted}",) if quoted else ())
                                  ).start()
+            else:
+                outcome = _join(chat_id, code.group(0)) if code else "sans code"
+                _seen(chat_id, text, outcome)
+                if outcome != "connecté":
+                    send({"to": f"tg:{chat_id}", "type": "text", "text": {"body": (
+                        "Ce lien a déjà été utilisé par quelqu'un d'autre." if outcome == "lien déjà utilisé"
+                        else "Bonjour ! Pour me connecter, ouvrez votre lien personnel reçu du patron, "
+                             "puis appuyez sur Démarrer (Start).")}})
     except (ValueError, KeyError, TypeError, AttributeError):
         pass
     return JsonResponse({"ok": True})

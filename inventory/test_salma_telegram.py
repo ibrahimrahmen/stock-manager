@@ -46,9 +46,10 @@ class SalmaTelegramTests(TestCase):
 
     def test_strangers_and_forged_calls_get_nothing(self):
         self.assertEqual(self.write(5, "stock", secret="wrong").status_code, 403)
-        self.write(5, "stock"); self.write(5, "/start"); self.write(5, "/start " + "0" * 40)
         self.write(5, "/start " + tg._sign(OWNER), kind="group")
-        self.assertEqual((self.calls, tg.links()), ([], {}))
+        self.write(5, "stock"); self.write(5, "/start"); self.write(5, "/start " + "0" * 40)
+        self.assertEqual(tg.links(), {})
+        self.assertTrue(all("lien personnel" in p["text"] for _m, p in self.calls))
 
     def test_link_is_single_use(self):
         self.join(OWNER, 11)
@@ -109,3 +110,13 @@ class SalmaTelegramTests(TestCase):
         with patch.object(tg, "api", side_effect=api):
             self.assertIn("error", tg.setup())
         self.assertNotIn("setWebhook", [m for m, _p in self.calls])
+
+    def test_pasted_code_and_strangers_get_a_hint(self):
+        self.write(7, "salut")
+        self.assertIn("lien personnel", self.to(7)[0]["text"])
+        self.write(8, "voilà " + tg._sign(OTHER))
+        self.assertEqual(tg.links(), {OTHER: "8"})
+        self.write(9, "/start " + tg._sign(OTHER))
+        self.assertIn("déjà été utilisé", self.to(9)[0]["text"])
+        self.assertEqual([x["outcome"] for x in cache.get("salma_tg_seen")],
+                         ["sans code", "connecté", "lien déjà utilisé"])

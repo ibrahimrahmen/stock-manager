@@ -330,6 +330,8 @@ def api_whatsapp_test(request):
     if body.get("telegram_setup"):
         from . import salma_telegram
         out["telegram"] = salma_telegram.setup()
+        from django.core.cache import cache
+        out["telegram_seen"] = cache.get("salma_tg_seen") or []
     if body.get("red_ads"):
         out["red_ads"] = ai_office.red_ads_message()
         out["window_open"] = {n[-4:]: ai_office.wa_window_open(n) for n in ai_office.salma_numbers()}
