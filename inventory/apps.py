@@ -18,9 +18,22 @@ class InventoryConfig(AppConfig):
         # REPLY_WATCHDOG=0 turns it off.
         self._maybe_start_reply_watchdog()
         # Salma's urgent stock alerts (9h, 13h, 17h). SALMA_ALERTS=0 turns it off.
-        self._maybe_start_salma_alerts()
+        def _salma():
+            from .ai_office import salma_scheduled_check
+            salma_scheduled_check()
 
-    def _maybe_start_salma_alerts(self):
+        self._start_background_job("salma-alerts", "SALMA_ALERTS", _salma)
+
+        # Instagram access renewal (daily) + Navex statuses (hourly).
+        # APP_JOBS=0 turns them off.
+        def _jobs():
+            from .scheduler import run_due_jobs
+            run_due_jobs()
+
+        self._start_background_job("app-jobs", "APP_JOBS", _jobs)
+
+    def _start_background_job(self, name, env_switch, check):
+        """Call check() every 5 minutes in a background thread."""
         import os
         import sys
         import threading
@@ -29,15 +42,14 @@ class InventoryConfig(AppConfig):
         # Only in the real web server, never in manage.py commands or tests.
         if "gunicorn" not in " ".join(sys.argv):
             return
-        if os.environ.get("SALMA_ALERTS", "1").strip() in ("0", "off", "false"):
+        if os.environ.get(env_switch, "1").strip() in ("0", "off", "false"):
             return
 
         def _loop():
             time.sleep(120)   # let the app finish booting
             while True:
                 try:
-                    from .ai_office import salma_scheduled_check
-                    salma_scheduled_check()
+                    check()
                 except Exception:
                     pass
                 try:   # long-lived thread: never keep a dead DB connection
@@ -47,7 +59,7 @@ class InventoryConfig(AppConfig):
                     pass
                 time.sleep(300)
 
-        threading.Thread(target=_loop, daemon=True, name="salma-alerts").start()
+        threading.Thread(target=_loop, daemon=True, name=name).start()
 
     def _maybe_start_reply_watchdog(self):
         import os

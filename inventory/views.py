@@ -2282,7 +2282,7 @@ def _refresh_meta_tokens():
     """Keep tokens alive. Instagram long-lived tokens expire (~60 days) and must
     be refreshed via graph.instagram.com/refresh_access_token; Facebook Page
     tokens derived from a long-lived user token don't expire. Refreshes IG
-    tokens whose expiry is unknown or within 7 days, re-checks every token's
+    tokens whose expiry is unknown or within 30 days, re-checks every token's
     validity, and records health. Returns a summary dict."""
     import urllib.request as _ureq
     import urllib.parse as _uparse
@@ -2292,9 +2292,11 @@ def _refresh_meta_tokens():
     from .models import MetaToken
 
     now = _tz.now()
-    soon = now + _td(days=7)
+    soon = now + _td(days=30)   # ~3 weeks of daily retries before a page goes silent
     refreshed = checked = errors = 0
     for t in MetaToken.objects.filter(is_active=True):
+        t.refresh_from_db()     # the owner may have just reconnected this page
+        refresh_error = ""
         tok = t.get_token()
         if not tok:
             continue
@@ -2323,13 +2325,13 @@ def _refresh_meta_tokens():
                         body = e.read().decode("utf-8", "replace")[:160]
                 except Exception:
                     pass
-                t.last_error = f"refresh: {str(e)[:80]} {body}".strip()[:300]
+                refresh_error = f"refresh: {str(e)[:80]} {body}".strip()[:300]
                 errors += 1
         # Re-check validity (with the possibly-refreshed token).
         platform, name, _mid, err = _meta_probe_token(tok)
         t.last_checked_at = now
         if platform:
-            t.last_error = ""
+            t.last_error = refresh_error   # still works, but renewal failed: keep it visible
             if name and not t.name:
                 t.name = name
         else:
@@ -34897,9 +34899,13 @@ def _sync_navex_for_v2_orders(only_pending=True):
     n_updated = 0
     now = timezone.now()
     raw_str = str(raw)[:5000]
+    # Someone may have changed an order while Navex was answering: leave those
+    # alone, the next sync picks them up.
+    status_now = dict(Order.objects.filter(pk__in=[o.pk for o in orders])
+                      .values_list("pk", "status"))
     for o in orders:
         parsed = items.get(o.bordereau_barcode)
-        if not parsed:
+        if not parsed or status_now.get(o.pk) != o.status:
             continue
         new_navex_status = (parsed.get("etat") or "")[:80]
         o.navex_last_status   = new_navex_status
