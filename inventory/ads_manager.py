@@ -140,6 +140,26 @@ def _rate(account):
     return 1.0
 
 
+CURRENCIES = {"USD": ("dollars", "$"), "EUR": ("euros", "€"), "TND": ("dinars", "DT")}
+
+
+def currency(account):
+    """The ad account's currency code (USD, EUR...), asked to Meta once a day."""
+    key = f"am_currency:{account}"
+    code = cache.get(key)
+    if not code:
+        code = str(_meta("GET", f"act_{account}?fields=currency", account).get("currency") or "")
+        if code:
+            cache.set(key, code, 86400)
+    return code or "USD"
+
+
+def _money(units, code):
+    """10 $ · 2,5 € · 30 DT (budgets are in the account's own currency)."""
+    txt = f"{units:.2f}".rstrip("0").rstrip(".").replace(".", ",")
+    return f"{txt} {CURRENCIES.get(code, (code, code))[1]}"
+
+
 def budget(campaign_id, account):
     """Where the daily budget sits: {"level", "items": [[object id, cents]], "cents",
     "dt", "error"}. level = campaign | adsets | lifetime | none."""
@@ -499,8 +519,10 @@ def act(aid, action, who, chat):
             if b["level"] not in ("campaign", "adsets"):
                 return ("Budget « à vie » : à changer dans Ads Manager." if b["level"] == "lifetime"
                         else _err({"error": {"message": b.get("error") or "budget introuvable"}}))
+            code = currency(acc)
             cache.set("am_wait:" + str(chat), {"aid": aid, "mode": action}, WAIT_TTL)
-            _send(chat, f"De combien de DT par jour ? (budget actuel : {_dt(b['dt'])}/jour)\n"
+            _send(chat, f"De combien de {CURRENCIES.get(code, (code,))[0]} par jour ? "
+                        f"(budget actuel : {_money(b['cents'] / 100, code)}/jour)\n"
                         f"*{alert['name']}*", force_reply=True)
             return "Écrivez le montant"
         if action == "undo" and alert["state"] in ("stopped", "lowered", "raised"):
@@ -524,8 +546,9 @@ def act(aid, action, who, chat):
         cache.delete("am_lock:" + aid)
 
 
-def lower(aid, amount_dt, who, raise_it=False):
-    """Lower (or, for a green ad, raise) the daily budget by amount_dt DT.
+def lower(aid, amount, who, raise_it=False):
+    """Lower (or, for a green ad, raise) the daily budget by `amount`, in the ad
+    account's own currency (owner: « if dollars say dollar, if euro say euro »).
     Returns the answer for the person."""
     alert = cache.get("am_alert:" + aid)
     if not alert or alert["state"] != "open":
@@ -534,11 +557,11 @@ def lower(aid, amount_dt, who, raise_it=False):
     b = budget(cid, acc)
     if b["level"] not in ("campaign", "adsets") or not b["cents"]:
         return "Je ne trouve pas son budget par jour : changez-le dans Ads Manager."
-    rate = _rate(acc)
-    new_total = b["cents"] + (1 if raise_it else -1) * round(amount_dt / rate * 100)
+    code = currency(acc)
+    new_total = b["cents"] + (1 if raise_it else -1) * round(amount * 100)
     if new_total < 100:
-        return (f"Trop bas : le budget est de {_dt(b['dt'])}/jour et Meta demande au moins "
-                f"{_dt(rate)}/jour. Arrêtez plutôt la pub.")
+        return (f"Trop bas : le budget est de {_money(b['cents'] / 100, code)}/jour et Meta demande au "
+                f"moins {_money(1, code)}/jour. Arrêtez plutôt la pub.")
     changes = ([[cid, new_total]] if b["level"] == "campaign"
                else [[obj, max(100, round(c * new_total / b["cents"]))] for obj, c in b["items"]])
     done = []
@@ -552,12 +575,11 @@ def lower(aid, amount_dt, who, raise_it=False):
         done.append(obj)
     alert.update(state="raised" if raise_it else "lowered", undo={"budgets": b["items"]})
     _answered(alert)
-    new_dt = sum(c for _o, c in changes) / 100 * rate
+    old, new = _money(b["cents"] / 100, code), _money(sum(c for _o, c in changes) / 100, code)
     _update_cards(aid, alert, f"{'➕ Budget augmenté' if raise_it else '➖ Budget baissé'} par {who} : "
-                              f"{_dt(b['dt'])} → {_dt(new_dt)}/jour "
-                              f"({timezone.localtime():%H:%M})")
-    _log(f"Ads Manager : « {alert['name']} » budget {_dt(b['dt'])} → {_dt(new_dt)}/jour par {who}")
-    return f"✅ Fait : {_dt(new_dt)}/jour."
+                              f"{old} → {new}/jour ({timezone.localtime():%H:%M})")
+    _log(f"Ads Manager : « {alert['name']} » budget {old} → {new}/jour par {who}")
+    return f"✅ Fait : {new}/jour."
 
 
 # ----------------------------------------------------------------- joining ---
@@ -597,7 +619,7 @@ def _join(chat, code):
 
 
 def _amount(text):
-    m = re.fullmatch(r"\s*-?\s*(\d+(?:[.,]\d+)?)\s*(dt|tnd|d)?\s*", text.lower())
+    m = re.fullmatch(r"\s*[-+]?\s*(\d+(?:[.,]\d+)?)\s*(\$|€|usd|eur|dollars?|euros?|dt|tnd|d)?\s*", text.lower())
     return float(m.group(1).replace(",", ".")) if m else None
 
 
@@ -611,7 +633,7 @@ def _on_message(chat, text, who):
         _send(chat, lower(wait["aid"], amount, who, raise_it=wait["mode"] == "raise")
               if amount > 0 else "Montant invalide.")
     elif wait:
-        _send(chat, "Écrivez juste le nombre de DT, par exemple : 5", force_reply=True)
+        _send(chat, "Écrivez juste le nombre, par exemple : 5", force_reply=True)
     elif text.strip().lower().strip("!?. ") in ADS_WORDS:
         number = _who(chat)
         if not send_cards([number]):

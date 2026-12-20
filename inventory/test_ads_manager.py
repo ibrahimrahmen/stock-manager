@@ -50,6 +50,8 @@ class AdsManagerTests(TestCase):
 
     def fake_meta(self, method, path, account, data=None):
         self.meta.append((method, path, data))
+        if method == "GET" and path.startswith("act_"):
+            return {"currency": getattr(self, "account_currency", "USD")}
         if method == "GET":
             return dict(self.budget)
         if "daily_budget" in (data or {}):
@@ -108,23 +110,23 @@ class AdsManagerTests(TestCase):
     def test_lower_asks_amount_converts_dt_and_undo_restores(self):
         self.send(); aid = self.card_id()
         self.tap("11", aid, "lower")
-        self.assertIn("De combien de DT", self.sent[-1]["text"])
+        self.assertIn("De combien de dollars par jour ? (budget actuel : 10 $/jour)", self.sent[-1]["text"])
         self.write("11", "beaucoup")
         self.assertIn("juste le nombre", self.sent[-1]["text"])
-        self.write("11", "6 dt")                     # 6 DT / 3 DT per USD = 2 USD -> 10 - 2 = 8 USD
+        self.write("11", "2 $")                      # in the account's currency: 10 - 2 = 8 USD
         self.assertIn(("POST", "C1", {"daily_budget": 800}), self.meta)
-        self.assertIn("30,0 DT → 24,0 DT/jour", self.edits[-1]["text"])
+        self.assertIn("10 $ → 8 $/jour", self.edits[-1]["text"])
         self.tap("22", aid, "undo")
         self.assertIn(("POST", "C1", {"daily_budget": 1000}), self.meta)
 
     def test_lower_too_far_refused_and_adsets_split(self):
         self.send(); aid = self.card_id()
-        self.tap("11", aid, "lower"); self.write("11", "29")
+        self.tap("11", aid, "lower"); self.write("11", "9,5")
         self.assertIn("Trop bas", self.sent[-1]["text"])
         self.assertFalse([m for m in self.meta if m[0] == "POST"])
         self.budget = {"adsets": {"data": [{"id": "S1", "daily_budget": "600", "effective_status": "ACTIVE"},
                                            {"id": "S2", "daily_budget": "400", "effective_status": "ACTIVE"}]}}
-        self.tap("11", aid, "lower"); self.write("11", "15")               # 5 USD off 10 USD -> half each
+        self.tap("11", aid, "lower"); self.write("11", "5")                # 5 USD off 10 USD -> half each
         self.assertIn(("POST", "S1", {"daily_budget": 300}), self.meta)
         self.assertIn(("POST", "S2", {"daily_budget": 200}), self.meta)
 
@@ -357,9 +359,9 @@ class GreenAdsTests(AdsManagerTests):
         self.assertEqual([b["text"] for b in card["reply_markup"]["inline_keyboard"][0]],
                          ["✅ Laisser", "➕ Augmenter"])
         aid = self.card_id()
-        self.tap("22", aid, "raise"); self.write("22", "6")                    # +2 USD on 10 USD
+        self.tap("22", aid, "raise"); self.write("22", "2")                    # +2 USD on 10 USD
         self.assertIn(("POST", "C5", {"daily_budget": 1200}), self.meta)
-        self.assertIn("➕ Budget augmenté par Ibrahim : 30,0 DT → 36,0 DT/jour", self.edits[-1]["text"])
+        self.assertIn("➕ Budget augmenté par Ibrahim : 10 $ → 12 $/jour", self.edits[-1]["text"])
         self.assertIn("🟢 <b>Good</b>", self.cards()[-1]["text"])               # 2 DT/cmd next
         self.tap("11", self.card_id(), "keep")
         self.assertTrue(any("C'est tout" in m["text"] for m in self.sent[-2:]))
@@ -372,6 +374,27 @@ class GreenAdsTests(AdsManagerTests):
             {"label": "Aujourd'hui", "spend": 9.0, "orders": 9}, {"label": "Hier", "spend": 8.0, "orders": 4},
             {"label": "Avant-hier", "spend": 7.0, "orders": 2}]}, timezone.localdate())
         self.assertGreater(len(png), 5000)
+
+    test_card_shows_three_days_and_buttons_to_both = None
+    test_stop_updates_both_phones_and_undo = None
+    test_lower_asks_amount_converts_dt_and_undo_restores = None
+    test_lower_too_far_refused_and_adsets_split = None
+    test_keep_and_strangers = None
+    test_meta_refusal_is_shown_not_hidden = None
+    test_19h_goes_through_the_ads_bot = None
+
+
+class EuroAccountTests(AdsManagerTests):
+    account_currency = "EUR"
+
+    def test_asks_and_answers_in_euros(self):
+        self.budget = {"daily_budget": "300"}
+        self.send(); aid = self.card_id()
+        self.tap("11", aid, "lower")
+        self.assertIn("De combien d" + "e euros par jour ? (budget actuel : 3 €/jour)", self.sent[-1]["text"])
+        self.write("11", "0,5")
+        self.assertIn(("POST", "C1", {"daily_budget": 250}), self.meta)
+        self.assertIn("3 € → 2,5 €/jour", self.edits[-1]["text"])
 
     test_card_shows_three_days_and_buttons_to_both = None
     test_stop_updates_both_phones_and_undo = None
