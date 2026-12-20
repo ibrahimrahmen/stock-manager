@@ -11069,6 +11069,65 @@ def _resolve_ad_campaign_name(ad_id):
         return ""
 
 
+def _ad_campaign_info(ad_id, allow_fetch=True):
+    """Meta ad id -> (campaign_id, campaign_name), ('', '') if unknown. An ad
+    never changes campaign, so the answer is remembered 60 days (a failure
+    10 min). allow_fetch=False = remembered answers only, no call to Meta.
+    Never raises."""
+    import urllib.request as _ureq
+    import json as _json
+    from django.core.cache import cache as _cc
+    ad_id = str(ad_id or "").strip()
+    if not (ad_id.isdigit() and len(ad_id) >= 8):
+        return "", ""
+    key = "ad_campaign:%s" % ad_id
+    try:
+        hit = _cc.get(key)
+        if hit is not None:
+            return tuple(hit)
+        if not allow_fetch:
+            return "", ""
+        tokens = [_cfg("META_ACCESS_TOKEN", "").strip()]
+        for pair in _cfg("META_AD_ACCOUNT_TOKENS", "").split(","):
+            if ":" in pair:
+                tokens.append(pair.partition(":")[2].strip())
+        for tok in dict.fromkeys(t for t in tokens if t):
+            try:
+                with _ureq.urlopen(
+                        "https://graph.facebook.com/v21.0/%s?fields=campaign{id,name}"
+                        "&access_token=%s" % (ad_id, tok), timeout=6) as resp:
+                    c = _json.loads(resp.read().decode("utf-8")).get("campaign") or {}
+            except Exception:
+                continue
+            if c.get("id"):
+                out = (str(c["id"]), c.get("name") or "")
+                _cc.set(key, out, 60 * 86400)
+                return out
+        _cc.set(key, ("", ""), 600)
+    except Exception:
+        pass
+    return "", ""
+
+
+def _ad_row_for_ad_id(ad_id, allow_fetch=True):
+    """The EXACT campaign (Ad row) an ad id belongs to, or None. Two campaigns
+    can share one name (owner 2026-12-20: « Arrow Sportwear | Ensemble
+    Tactique » in two ad accounts — orders landed on the one with no spend)."""
+    from .models import Ad
+    cid, name = _ad_campaign_info(ad_id, allow_fetch=allow_fetch)
+    if not cid:
+        return None
+    try:
+        a = Ad.objects.filter(campaign_id=cid).first()
+        if a is None and name and allow_fetch:
+            # brand-new campaign, not synced yet (the sync fills it by id)
+            a, _ = Ad.objects.get_or_create(
+                campaign_id=cid, defaults={"campaign_name": name[:200]})
+        return a
+    except Exception:
+        return None
+
+
 def _meta_token_for_account(account_id):
     """The Meta access token to use for a given ad account. Per-account tokens
     (META_AD_ACCOUNT_TOKENS = 'acc:tok,...') win; otherwise the global
@@ -25188,6 +25247,10 @@ def _conv_ad_campaign(conv):
     name resolved from the ad id). None = organic (no ad click: a story reply,
     a shared post, a comment, or he just wrote to the page)."""
     from .models import Ad
+    # The ad he clicked decides: names are not unique (owner 2026-12-20).
+    a = _ad_row_for_ad_id(getattr(conv, "source_ad_id", ""))
+    if a is not None:
+        return a
     try:
         if getattr(conv, "matched_ad_id", None):
             a = conv.matched_ad
@@ -27500,6 +27563,9 @@ def ads_offers_dashboard(request):
 
     def _captured_ad(order):
         for _cv in order.messenger_conversations.all():
+            _ex = _ad_row_for_ad_id(getattr(_cv, "source_ad_id", ""), allow_fetch=False)
+            if _ex is not None and _ex.id in ad_ids_visible:
+                return _ex.id
             for _nm in ((getattr(_cv, "source_campaign_name", "") or ""),
                         (getattr(_cv, "source_campaign", "") or "")):
                 _nm = _nm.strip().lower()
@@ -27578,8 +27644,13 @@ def ads_offers_dashboard(request):
             if _aid:
                 camp_orders[_aid] += 1
                 camp_rev[_aid] += _net
-                camp_link_orders[_aid] += 1
-                _tr(o, _ad_name.get(_aid, "?"), "site — lien pub 🔗")
+                if list(o.messenger_conversations.all()):
+                    # a CHAT order whose ad is stored on it -> 💬, not 🔗 (site)
+                    camp_captured[_aid] += 1
+                    _tr(o, _ad_name.get(_aid, "?"), "chat ouvert depuis la pub 💬")
+                else:
+                    camp_link_orders[_aid] += 1
+                    _tr(o, _ad_name.get(_aid, "?"), "site — lien pub 🔗")
             else:
                 organic_orders += 1
                 organic_rev += _net
@@ -27718,7 +27789,8 @@ def ads_offers_dashboard(request):
         _web_avg = (web_org_rev / Decimal(web_org_n)) if web_org_n else Decimal("0")
         _taken = 0
         for a in ads:
-            if a.id not in web_camp_ids or camp_link_orders.get(a.id, 0):
+            if (a.id not in web_camp_ids or camp_link_orders.get(a.id, 0)
+                    or camp_captured.get(a.id, 0)):
                 continue
             _acc = (a.account_id or "").strip()
             if not _acc or _acc in _link_accounts:
@@ -27954,6 +28026,14 @@ def ads_offers_dashboard(request):
             "default_page_id": a.auto_sales_page_id or "",
         })
     camp_rows.sort(key=lambda r: r["spend"], reverse=True)
+    # Two campaigns with the SAME name: show their Meta id to tell them apart.
+    _same = {}
+    for r in camp_rows:
+        _same.setdefault(" ".join((r["ad"].campaign_name or "").lower().split()),
+                         []).append(r)
+    for _grp in _same.values():
+        for r in _grp:
+            r["show_id"] = len(_grp) > 1
     if rows_only:
         return _meta_ok, camp_rows
     camp_total_spend = sum((r["spend"] for r in camp_rows), Decimal("0"))
@@ -29288,7 +29368,9 @@ def _shopify_ad_params(so):
 def api_backfill_dm_ads(request):
     """Superuser: link recent CHAT orders (Messenger / Instagram) to the ad
     campaign their chat came from, or mark them organic. ?days=30.
-    Never overwrites."""
+    Never overwrites.
+    ?fix=preview lists the orders stored on the WRONG campaign (same name,
+    other ad account — found with the exact ad id); ?fix=1 moves them."""
     if not request.user.is_superuser:
         return JsonResponse({"error": "forbidden"}, status=403)
     from datetime import timedelta as _td
@@ -29297,6 +29379,29 @@ def api_backfill_dm_ads(request):
         days = max(1, min(120, int(request.GET.get("days") or 30)))
     except Exception:
         days = 30
+    _fix = (request.GET.get("fix") or "").strip()
+    if _fix:
+        moved, unknown, checked = [], set(), 0
+        for o in (Order.objects.filter(created_at__gte=timezone.now() - _td(days=days),
+                                       messenger_conversations__isnull=False)
+                  .exclude(ad_campaign_id="").exclude(ad_ad_id="")
+                  .distinct().order_by("-id")):
+            checked += 1
+            a = _ad_row_for_ad_id(o.ad_ad_id)
+            if a is None:
+                unknown.add(o.ad_ad_id)
+                continue
+            if a.campaign_id != o.ad_campaign_id:
+                moved.append({"order": o.id, "campaign": a.campaign_name,
+                              "from": o.ad_campaign_id, "to": a.campaign_id})
+                if _fix == "1":
+                    o.ad_campaign_id = a.campaign_id
+                    o.save(update_fields=["ad_campaign_id"])
+        return JsonResponse({"status": "ok", "days": days, "applied": _fix == "1",
+                             "checked": checked, "moved": len(moved),
+                             "ads_meta_did_not_know": len(unknown),
+                             "orders": moved[:200]},
+                            json_dumps_params={"ensure_ascii": False})
     n_ad = n_org = n_skip = 0
     for o in (Order.objects.filter(created_at__gte=timezone.now() - _td(days=days),
                                    messenger_conversations__isnull=False)
@@ -40720,11 +40825,10 @@ def _try_extract_and_create_pending(conv, skip_gemini=False, pre_data=None):
     # Prefer the RESOLVED campaign name (source_campaign_name); the ad-title in
     # source_campaign only matches when it happens to equal the campaign name.
     if not conv.matched_ad_id:
-        _cn = (conv.source_campaign_name or "").strip() or (conv.source_campaign or "").strip()
-        if _cn:
-            ad = Ad.objects.filter(campaign_name__iexact=_cn).first()
-            if ad:
-                conv.matched_ad = ad
+        # by the exact ad id first, the campaign name only as a fallback
+        ad = _conv_ad_campaign(conv)
+        if ad:
+            conv.matched_ad = ad
 
     # Build the payload from whatever Gemini extracted (may have no line items).
     shaped = _build_shopify_shape_from_extraction(data, conv)
