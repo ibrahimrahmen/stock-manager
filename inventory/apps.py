@@ -19,8 +19,11 @@ class InventoryConfig(AppConfig):
         self._maybe_start_reply_watchdog()
         # Salma's urgent stock alerts (9h, 13h, 17h). SALMA_ALERTS=0 turns it off.
         def _salma():
-            from .ai_office import salma_scheduled_check
-            salma_scheduled_check()
+            from .ai_office import push_unrecognized_photos, salma_scheduled_check
+            try:
+                salma_scheduled_check()
+            finally:
+                push_unrecognized_photos()   # customer photos nobody recognised -> owner
 
         self._start_background_job("salma-alerts", "SALMA_ALERTS", _salma)
 

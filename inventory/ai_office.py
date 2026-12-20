@@ -1768,7 +1768,7 @@ def wa_stock_groups(items=None, query=""):
 
 
 def _wa_send(payload):
-    """Raw WhatsApp Cloud API send; True on 200. Never raises."""
+    """Raw WhatsApp Cloud API send; the message id (or True) on 200, else False."""
     import urllib.request
     from .views import _cfg
     token, pnid = _cfg("WHATSAPP_TOKEN", "").strip(), _cfg("WHATSAPP_PHONE_NUMBER_ID", "").strip()
@@ -1783,7 +1783,10 @@ def _wa_send(payload):
         with urllib.request.urlopen(req, timeout=20) as resp:
             ok = resp.status == 200
             _wa_log(payload, resp.status, "")
-            return ok
+            try:    # the message id, so a reply to this message can be recognised
+                return ok and (json.loads(resp.read())["messages"][0]["id"] or True)
+            except Exception:
+                return ok
     except Exception as e:
         detail = str(e)[:200]
         try:
@@ -1862,7 +1865,7 @@ def _wa_conversation(emp, wa_id):
     return conv or AIConversation.objects.create(employee=emp, wa_id=wa_id)
 
 
-def whatsapp_reply(wa_id, text):
+def whatsapp_reply(wa_id, text, reply_to=""):
     """The owner wrote to Salma on WhatsApp: get her answer and send it back.
     Runs in a background thread (luna can take ~30 s). Never raises."""
     from .views import _whatsapp_send_text
@@ -1870,9 +1873,18 @@ def whatsapp_reply(wa_id, text):
         emp = _salma()
         if emp is None:
             return False
-        conv = _wa_conversation(emp, wa_id)
         from django.core.cache import cache
+        cache.set("salma_wa_open:" + wa_id, 1, WA_WINDOW_S)
         t = text.strip().lower().strip("!?. ")
+        answer = wa_photo_answer(wa_id, text, reply_to)
+        if answer:
+            return bool(_wa_send({"to": wa_id, "type": "text", "text": {"body": answer}}))
+        if t in WA_PHOTO_WORDS and wa_id == salma_photo_number():
+            left = push_unrecognized_photos(asked=True)
+            return bool(_wa_send({"to": wa_id, "type": "text", "text": {"body": (
+                f"📷 Encore {left} photo{'s' if left > 1 else ''}. Écrivez *photos* pour la suite."
+                if left else "✅ Plus de photos à reconnaître.")}}))
+        conv = _wa_conversation(emp, wa_id)
         sent_text = None
         if t in WA_MORE_WORDS:
             rest = cache.get("salma_wa_page:" + wa_id)
@@ -1903,6 +1915,127 @@ def whatsapp_reply(wa_id, text):
         return _whatsapp_send_text(wa_id, reply or "سامحني، ما نجمتش نجاوب توة. عاود بعد شوية 🙏")
     except Exception:
         return False
+
+
+# --- Customer photos nobody recognised: Salma shows them to the OWNER only ---
+WA_WINDOW_S = int(23.5 * 3600)      # Meta: pictures only within 24h of their last message
+WA_PHOTO_WORDS = {"photo", "photos"}
+WA_PHOTO_BATCH = 5
+WA_NOT_OURS = {"non", "no", "pas nous", "pas chez nous", "لا", "mouch 3andna", "mch 3andna"}
+WA_YES = {"oui", "yes", "ey", "eyy", "ok", "اي"}
+
+
+def salma_photo_number():
+    """The one number that gets these photos; it must also be one of Salma's."""
+    from .views import _cfg, _wa_to
+    raw = (_cfg("SALMA_PHOTOS_NUMBER", "") or "").strip()
+    n = _wa_to(raw) if raw else ""
+    return n if n and n in salma_numbers() else ""
+
+
+def _photo_guess(r):
+    """(name, score) of the best idea the models had, or ("", None)."""
+    best = ("", None)
+    for a in r.attempts or []:
+        if a.get("guess") and (best[1] is None or (a.get("score") or 0) > best[1]):
+            best = (a["guess"], a.get("score") or 0)
+    return best
+
+
+def _photo_caption(r):
+    from .models import SalesPage
+    page = (SalesPage.objects.filter(pk=r.sales_page_id).values_list("name", flat=True).first()
+            if r.sales_page_id else "") or r.platform
+    name, score = _photo_guess(r)
+    lines = ["📷 *Photo non reconnue*", "👤 " + " – ".join(x for x in (r.sender_name or "client", page) if x)]
+    if name:
+        lines.append(f"🤔 Peut-être : {name}" + (f" ({round(score)} %)" if score else ""))
+    lines += ["", "↩️ *Répondez à cette photo* avec le nom du produit"
+              + (", *oui* si c'est bien ça," if name else "") + " ou *non* si ce n'est pas chez nous."]
+    return chr(10).join(lines)
+
+
+def push_unrecognized_photos(asked=False, now=None):
+    """Send the owner the customer photos still waiting for a name. Automatic
+    (every few minutes): last 24h only, 8h-23h, and only while WhatsApp lets us
+    send pictures. asked=True (he wrote "photos"): older ones too.
+    Returns how many are left."""
+    from django.core.cache import cache
+    from .models import UnrecognizedPhoto
+    to = salma_photo_number()
+    now = timezone.localtime(now) if now else timezone.localtime()
+    if not to or not cache.get("salma_wa_open:" + to) or not (asked or 8 <= now.hour < 23):
+        return 0
+    qs = UnrecognizedPhoto.objects.filter(status=UnrecognizedPhoto.PENDING, wa_message_id="")
+    if not asked:
+        qs = qs.filter(created_at__gte=now - timedelta(hours=24))
+    for r in list(qs.order_by("-created_at")[:WA_PHOTO_BATCH])[::-1]:
+        # claim it first: three server processes run this
+        if not UnrecognizedPhoto.objects.filter(pk=r.pk, wa_message_id="").update(wa_message_id="sending"):
+            continue
+        sent = _wa_send({"to": to, "type": "image", "image": {
+            "link": _wa_base_url() + r.image.url, "caption": _photo_caption(r)}})
+        UnrecognizedPhoto.objects.filter(pk=r.pk).update(
+            wa_message_id=sent if isinstance(sent, str) else ("sent" if sent else ""))
+        if not sent:
+            break       # Meta refuses right now: keep the others for later
+    return qs.count()
+
+
+def _photo_products(text):
+    """Products (offers + tests) matching what the owner typed: [(id, name)]."""
+    from .models import Offer
+    from .views import _active_tests_for_photos
+    every = ([(str(o.id), o.name) for o in Offer.objects.filter(is_active=True).order_by("name")]
+             + [(f"t{t.id}", f"🧪 {t.name} (test)") for t in _active_tests_for_photos()])
+    typed = _compact(text)
+    exact = [x for x in every if typed and _compact(x[1].replace("(test)", "")) == typed]
+    words = _words(text)
+    return exact if len(exact) == 1 else [x for x in every if words and words <= _words(x[1])]
+
+
+def wa_photo_answer(wa_id, text, reply_to=""):
+    """The owner answered a photo (or picked a number from Salma's list): save the
+    product like the « Photos non reconnues » page does. Returns Salma's answer,
+    or "" when the message is about something else."""
+    from django.core.cache import cache
+    from .models import UnrecognizedPhoto
+    from .views import _unrec_resolve
+    if wa_id != salma_photo_number():
+        return ""
+    t = text.strip().lower().strip("!?. ")
+    choice = cache.get("salma_photo_choice:" + wa_id) or {}
+    r = (UnrecognizedPhoto.objects.filter(wa_message_id=reply_to).first()
+         if reply_to and reply_to not in ("sent", "sending") else None)
+    picked = None
+    if t.isdigit() and choice and (r is None or r.pk == choice["photo"]):
+        r = UnrecognizedPhoto.objects.filter(pk=choice["photo"]).first()
+        if r and 1 <= int(t) <= len(choice["products"]):
+            picked = choice["products"][int(t) - 1]
+        elif r:
+            return f"Choisissez un numéro entre 1 et {len(choice['products'])}."
+    if r is None:
+        return ""
+    if r.status != UnrecognizedPhoto.PENDING:
+        return "👍 Cette photo est déjà triée."
+    if t in WA_NOT_OURS:
+        err, _ = _unrec_resolve(r, UnrecognizedPhoto.NOT_OURS, who="WhatsApp (Salma)")
+        return "⚠️ " + err if err else "👍 Noté : ce n'est pas chez nous."
+    if not picked:
+        found = _photo_products(_photo_guess(r)[0] if t in WA_YES else text)
+        if not found:
+            return "❓ Je ne trouve pas ce produit. Répondez à la photo avec son nom comme dans le stock manager."
+        if len(found) > 1:
+            found = found[:9]
+            cache.set("salma_photo_choice:" + wa_id, {"photo": r.pk, "products": found}, 3600)
+            return chr(10).join(["Lequel ? Répondez avec le numéro :"]
+                                + [f"{i}. {name}" for i, (_id, name) in enumerate(found, 1)])
+        picked = found[0]
+    err, _ = _unrec_resolve(r, "assign", offer_id=picked[0], who="WhatsApp (Salma)")
+    if err:
+        return "⚠️ " + err
+    cache.delete("salma_photo_choice:" + wa_id)
+    return f"✅ Enregistré : *{picked[1]}*. Cette photo sera reconnue la prochaine fois."
 
 
 def _alert_line(product, colour, rows):

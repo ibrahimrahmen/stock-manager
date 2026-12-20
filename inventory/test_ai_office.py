@@ -937,3 +937,97 @@ class SalmaOneNumberTests(SalmaWhatsAppTests):
         self.client.post("/webhooks/whatsapp/", json.dumps(payload), content_type="application/json")
         log = cache.get("salma_wa_log")
         self.assertEqual([(x["type"], x["error"]) for x in log], [("receipt:failed", "131049 not delivered")])
+
+
+class SalmaUnknownPhotoTests(TestCase):
+    """Unrecognised customer photos go to the owner only; his answer is saved."""
+    OWNER, OTHER = "21697159750", "21626773820"
+
+    def setUp(self):
+        from django.core.cache import cache
+        from .models import set_setting
+        cache.clear()
+        AIEmployee.objects.update(is_active=True)
+        set_setting("SALMA_WHATSAPP_NUMBERS", "97159750, 26773820")
+        set_setting("SALMA_PHOTOS_NUMBER", "97159750")
+        self.ferrari = Offer.objects.create(name="Veste Ferrari Double Face")
+        self.nk = Offer.objects.create(name="veste nk double face")
+        self.sent = []
+        p = patch("inventory.ai_office._wa_send",
+                  side_effect=lambda x: self.sent.append(x) or f"wamid.{len(self.sent)}")
+        p.start(); self.addCleanup(p.stop)
+        self.noon = datetime.combine(timezone.localdate(), datetime.min.time(),
+                                     tzinfo=timezone.get_current_timezone()) + timedelta(hours=12)
+
+    def photo(self, **kw):
+        from .models import UnrecognizedPhoto
+        return UnrecognizedPhoto.objects.create(conversation_id=1, sender_name="Bilel", image="unrecognized/x.jpg",
+                                                attempts=[{"guess": "Veste Ferrari Double Face", "score": 80}], **kw)
+
+    def open_window(self):
+        from django.core.cache import cache
+        cache.set("salma_wa_open:" + self.OWNER, 1, 60)
+
+    def push(self):
+        with patch("inventory.ai_office.timezone.localtime", return_value=self.noon):
+            return ai_office.push_unrecognized_photos()
+
+    def test_owner_only_once_and_only_when_window_open(self):
+        r = self.photo()
+        self.push()
+        self.assertEqual(self.sent, [])                     # he has not written in 24h: kept
+        self.open_window()
+        self.push(); self.push()
+        self.assertEqual([m["to"] for m in self.sent], [self.OWNER])
+        self.assertIn("Veste Ferrari Double Face (80 %)", self.sent[0]["image"]["caption"])
+        r.refresh_from_db()
+        self.assertEqual(r.wa_message_id, "wamid.1")
+
+    def test_night_and_refused_send_keep_the_photo(self):
+        r = self.photo(); self.open_window()
+        with patch("inventory.ai_office.timezone.localtime", return_value=self.noon.replace(hour=3)):
+            ai_office.push_unrecognized_photos()
+        self.assertEqual(self.sent, [])
+        with patch("inventory.ai_office._wa_send", return_value=False):
+            self.push()
+        r.refresh_from_db()
+        self.assertEqual(r.wa_message_id, "")
+
+    def test_reply_list_then_number_assigns(self):
+        r = self.photo(wa_message_id="wamid.P")
+        with patch("inventory.views._unrec_resolve", return_value=("", 200)) as save:
+            ai_office.whatsapp_reply(self.OWNER, "veste", "wamid.P")
+            self.assertIn("1. Veste Ferrari Double Face", self.sent[-1]["text"]["body"])
+            self.assertFalse(save.called)
+            ai_office.whatsapp_reply(self.OWNER, "2")
+            self.assertEqual(save.call_args.kwargs["offer_id"], str(self.nk.id))
+            ai_office.whatsapp_reply(self.OWNER, "oui", "wamid.P")      # = the guess
+            self.assertEqual(save.call_args.kwargs["offer_id"], str(self.ferrari.id))
+        self.assertIn("Enregistré", self.sent[-1]["text"]["body"])
+
+    def test_no_means_not_ours_and_colleague_cannot_sort(self):
+        r = self.photo(wa_message_id="wamid.P")
+        self.assertEqual(ai_office.wa_photo_answer(self.OTHER, "non", "wamid.P"), "")
+        ai_office.whatsapp_reply(self.OWNER, "Non", "wamid.P")
+        r.refresh_from_db()
+        self.assertEqual((r.status, r.resolved_by), ("not_ours", "WhatsApp (Salma)"))
+        self.assertIn("déjà triée", ai_office.wa_photo_answer(self.OWNER, "ferrari", "wamid.P"))
+
+    def test_normal_messages_untouched(self):
+        self.photo(wa_message_id="wamid.P")
+        self.assertEqual(ai_office.wa_photo_answer(self.OWNER, "ferrari"), "")
+        self.assertEqual(ai_office.wa_photo_answer(self.OWNER, "OK", "wamid.ALERT"), "")
+
+    def test_real_assign_saves_the_photo_for_the_offer(self):
+        import io, tempfile
+        from PIL import Image
+        from django.core.files.base import ContentFile
+        buf = io.BytesIO(); Image.new("RGB", (60, 60), "red").save(buf, "JPEG")
+        with tempfile.TemporaryDirectory() as d, self.settings(MEDIA_ROOT=d):
+            r = self.photo(wa_message_id="wamid.P")
+            r.image.save("t.jpg", ContentFile(buf.getvalue()), save=True)
+            out = ai_office.wa_photo_answer(self.OWNER, "ferrari", "wamid.P")
+            r.refresh_from_db()
+            self.assertIn("Enregistré", out)
+            self.assertEqual((r.status, r.offer_id), ("assigned", self.ferrari.id))
+            self.assertEqual(self.ferrari.fingerprint_images.count(), 1)

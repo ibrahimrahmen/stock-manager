@@ -1343,6 +1343,8 @@ class UnrecognizedPhoto(models.Model):
     sales_page_id = models.IntegerField(null=True, blank=True)
     image = models.ImageField(upload_to="unrecognized/")
     img_hash = models.CharField(max_length=40, blank=True, default="", db_index=True)
+    # WhatsApp message by which Salma showed it to the owner ("" = not shown yet)
+    wa_message_id = models.CharField(max_length=200, blank=True, default="", db_index=True)
     customer_view = models.CharField(max_length=10, blank=True, default="")
     seen = models.TextField(blank=True, default="")
     # [{model, mode, seen, guess, score, confident, candidates, no_match}]

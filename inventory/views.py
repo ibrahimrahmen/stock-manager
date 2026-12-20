@@ -2407,6 +2407,7 @@ _CONFIG_SECTIONS = [
         ("WHATSAPP_VERIFY_TOKEN", "Token de vérification du webhook (inventez-en un, puis collez le même dans Meta)", True),
         ("WHATSAPP_WABA_ID", "ID du compte WhatsApp Business (WABA — optionnel)", False),
         ("SALMA_WHATSAPP_NUMBERS", "Numéros qui parlent à Salma (stock) — séparés par des virgules, ex: 97159750", False),
+        ("SALMA_PHOTOS_NUMBER", "Numéro qui reçoit les photos non reconnues de Salma (un seul, déjà dans la liste ci-dessus)", False),
         ("SALMA_ALERT_TEMPLATE", "Modèle des alertes stock urgentes de Salma (déf. alerte_stock)", False),
         ("WHATSAPP_TEMPLATE_NAME", "Nom du modèle 'commande en route' approuvé par Meta (ex: commande_en_route)", False),
         ("WHATSAPP_TEMPLATE_LANG", "Langue du modèle (déf. fr)", False),
@@ -19678,6 +19679,60 @@ def _active_tests_for_photos():
         return []
 
 
+def _unrec_resolve(r, act, offer_id=None, view_asked="", who=""):
+    """Sort one « photo non reconnue » (page button or Salma on WhatsApp):
+    assign / not_ours / not_clothing / reopen. Returns (error, http_status);
+    error is "" when done."""
+    from django.utils import timezone as _tz
+    from django.core.files.base import ContentFile
+    from .models import UnrecognizedPhoto, Offer, OfferFingerprintImage
+    if act == "assign" and str(offer_id or "").startswith("t"):
+        # a TEST product: the photo stays here (kept, not purged) and its
+        # fingerprint is added under the test -> the same picture is
+        # recognised next time and luna answers with the test sheet's price.
+        from .models import ProductTest
+        try:
+            pt = ProductTest.objects.filter(pk=int(str(offer_id)[1:])).first()
+        except Exception:
+            pt = None
+        if pt is None:
+            return "Produit en test introuvable.", 400
+        try:
+            _add_test_hashes(pt, [r.image.path])
+        except Exception:
+            pass
+        r.product_test, r.offer, r.status = pt, None, UnrecognizedPhoto.ASSIGNED
+        r.view = str(view_asked or r.customer_view or "")[:10]
+    elif act == "assign":
+        o = Offer.objects.filter(pk=offer_id).first()
+        if o is None:
+            return "Choisissez le produit.", 400
+        view = str(view_asked or r.customer_view or "")
+        if view not in _OFFER_VIEW_KEYS:
+            view = "other"
+        try:
+            with r.image.open("rb") as f:
+                raw = f.read()
+            fp = OfferFingerprintImage(offer=o, view=view,
+                                       note="Photo client non reconnue",
+                                       sort=o.fingerprint_images.count())
+            fp.image.save("client_%s.jpg" % r.id, ContentFile(raw), save=True)
+            _add_offer_hashes(o, [fp.image.path])
+        except Exception as e:
+            return "Copie impossible : %s" % str(e)[:80], 500
+        r.offer, r.view, r.status = o, view, UnrecognizedPhoto.ASSIGNED
+    elif act in (UnrecognizedPhoto.NOT_OURS, UnrecognizedPhoto.NOT_CLOTHING):
+        r.status = act
+    elif act == "reopen":
+        r.status, r.offer = UnrecognizedPhoto.PENDING, None
+        r.product_test = None
+    else:
+        return "Action inconnue.", 400
+    r.resolved_by, r.resolved_at = who, _tz.now()
+    r.save()
+    return "", 200
+
+
 @csrf_exempt
 @login_required(login_url="/login/")
 def api_unrecognized_action(request, pk):
@@ -19687,9 +19742,7 @@ def api_unrecognized_action(request, pk):
         return JsonResponse({"status": "error", "message": "Accès refusé."}, status=403)
     if request.method != "POST":
         return JsonResponse({"status": "error", "message": "POST requis."}, status=405)
-    from django.utils import timezone as _tz
-    from django.core.files.base import ContentFile
-    from .models import UnrecognizedPhoto, Offer, OfferFingerprintImage, SalesPage
+    from .models import UnrecognizedPhoto, SalesPage
     r = UnrecognizedPhoto.objects.filter(pk=pk).first()
     if r is None:
         return JsonResponse({"status": "error", "message": "Introuvable."}, status=404)
@@ -19706,55 +19759,9 @@ def api_unrecognized_action(request, pk):
             pass
         r.delete()
         return JsonResponse({"status": "ok", "deleted": True})
-    if act == "assign" and str(d.get("offer_id") or "").startswith("t"):
-        # a TEST product: the photo stays here (kept, not purged) and its
-        # fingerprint is added under the test -> the same picture is
-        # recognised next time and luna answers with the test sheet's price.
-        from .models import ProductTest
-        try:
-            pt = ProductTest.objects.filter(pk=int(str(d["offer_id"])[1:])).first()
-        except Exception:
-            pt = None
-        if pt is None:
-            return JsonResponse({"status": "error", "message": "Produit en test introuvable."},
-                                status=400)
-        try:
-            _add_test_hashes(pt, [r.image.path])
-        except Exception:
-            pass
-        r.product_test, r.offer, r.status = pt, None, UnrecognizedPhoto.ASSIGNED
-        r.view = str(d.get("view") or r.customer_view or "")[:10]
-    elif act == "assign":
-        o = Offer.objects.filter(pk=d.get("offer_id")).first()
-        if o is None:
-            return JsonResponse({"status": "error", "message": "Choisissez le produit."},
-                                status=400)
-        view = str(d.get("view") or r.customer_view or "")
-        if view not in _OFFER_VIEW_KEYS:
-            view = "other"
-        try:
-            with r.image.open("rb") as f:
-                raw = f.read()
-            fp = OfferFingerprintImage(offer=o, view=view,
-                                       note="Photo client non reconnue",
-                                       sort=o.fingerprint_images.count())
-            fp.image.save("client_%s.jpg" % r.id, ContentFile(raw), save=True)
-            _add_offer_hashes(o, [fp.image.path])
-        except Exception as e:
-            return JsonResponse({"status": "error",
-                                 "message": "Copie impossible : %s" % str(e)[:80]},
-                                status=500)
-        r.offer, r.view, r.status = o, view, UnrecognizedPhoto.ASSIGNED
-    elif act in (UnrecognizedPhoto.NOT_OURS, UnrecognizedPhoto.NOT_CLOTHING):
-        r.status = act
-    elif act == "reopen":
-        r.status, r.offer = UnrecognizedPhoto.PENDING, None
-        r.product_test = None
-    else:
-        return JsonResponse({"status": "error", "message": "Action inconnue."},
-                            status=400)
-    r.resolved_by, r.resolved_at = who, _tz.now()
-    r.save()
+    err, code = _unrec_resolve(r, act, d.get("offer_id"), d.get("view"), who)
+    if err:
+        return JsonResponse({"status": "error", "message": err}, status=code)
     sp_names = dict(SalesPage.objects.values_list("id", "name"))
     return JsonResponse({"status": "ok", "photo": _unrec_payload(r, sp_names)})
 
@@ -36611,7 +36618,10 @@ def api_whatsapp_webhook(request):
                         from . import ai_office as _aio
                         if sender_id in _aio.salma_numbers() and not text.startswith("["):
                             import threading as _th
-                            _th.Thread(target=_aio.whatsapp_reply, args=(sender_id, text),
+                            # replying TO a message (e.g. an unrecognised photo)
+                            _ctx = str((msg.get("context") or {}).get("id") or "")
+                            _th.Thread(target=_aio.whatsapp_reply,
+                                       args=(sender_id, text) + ((_ctx,) if _ctx else ()),
                                        daemon=True).start()
                             continue
                     except Exception:
