@@ -1879,6 +1879,9 @@ def whatsapp_reply(wa_id, text, reply_to=""):
         answer = wa_photo_answer(wa_id, text, reply_to)
         if answer:
             return bool(_wa_send({"to": wa_id, "type": "text", "text": {"body": answer}}))
+        if t in WA_ADS_WORDS:
+            return bool(_wa_send({"to": wa_id, "type": "text", "text": {
+                "body": red_ads_message() or "⚠️ Meta ne répond pas. Réessayez dans quelques minutes."}}))
         if t in WA_PHOTO_WORDS and wa_id == salma_photo_number():
             left = push_unrecognized_photos(asked=True)
             return bool(_wa_send({"to": wa_id, "type": "text", "text": {"body": (
@@ -1915,6 +1918,81 @@ def whatsapp_reply(wa_id, text, reply_to=""):
         return _whatsapp_send_text(wa_id, reply or "سامحني، ما نجمتش نجاوب توة. عاود بعد شوية 🙏")
     except Exception:
         return False
+
+
+# --- Ads in the red zone, every evening at 19h to ALL of Salma's numbers ---
+ADS_RED_CPO = 6                 # DT per order: same limit as the red of /ads-offers/
+ADS_HOUR = 19
+ADS_LAST_HOUR = 23              # someone who writes later that evening still gets it
+WA_ADS_WORDS = {"pub", "pubs", "ads", "publicité", "publicités", "publicite", "publicites"}
+
+
+def wa_window_open(wa_id):
+    """Did this number write to Salma in the last 24h? (else Meta drops free messages)"""
+    from django.core.cache import cache
+    if cache.get("salma_wa_open:" + wa_id):
+        return True
+    since = timezone.now() - timedelta(seconds=WA_WINDOW_S)
+    for c in AIConversation.objects.filter(wa_id=wa_id, updated_at__gte=since):
+        if any(m.get("role") == "user" and (m.get("at") or "") >= since.isoformat()
+               for m in c.messages or []):
+            return True
+    return False
+
+
+def red_ads_message(day=None):
+    """Active campaigns whose cost per order is in the red on /ads-offers/, plus
+    those that spent more than that without a single order. None when Meta gave no
+    figures: never pretend that everything is fine."""
+    from .views import ads_day_rows
+    day = day or timezone.localdate()
+    meta_ok, rows = ads_day_rows(day)
+    if not meta_ok:
+        return None
+
+    def dt(x):
+        return f"{x:.1f}".replace(".", ",") + " DT"
+
+    red = sorted((r for r in rows if r["cpo"] and r["cpo"] > ADS_RED_CPO), key=lambda r: -r["spend"])
+    none = [r for r in rows if not r["orders"] and r["spend"] > ADS_RED_CPO]
+    when = f"{day:%d/%m}" + (f" à {timezone.localtime():%Hh%M}" if day == timezone.localdate() else "")
+    if not red and not none:
+        return f"📣 *Pubs – {when}*\n✅ Aucune pub en rouge (toutes à {ADS_RED_CPO} DT par commande ou moins)."
+    out = [f"📣 *Pubs en rouge – {when}*", f"(plus de {ADS_RED_CPO} DT par commande)"]
+    for r in red[:15]:
+        n = r["orders"]
+        out += ["", f"🔴 *{' '.join(r['ad'].campaign_name.split())}*",
+                f"   {dt(r['cpo'])} par commande ({dt(r['spend'])} ÷ {n} commande{'s' if n > 1 else ''})"]
+    if len(red) > 15:
+        out += ["", f"➕ {len(red) - 15} autres en rouge."]
+    if none:
+        out += ["", "⚫ *Aucune commande*"]
+        out += [f"   {' '.join(r['ad'].campaign_name.split())} : {dt(r['spend'])} dépensés" for r in none[:15]]
+        if len(none) > 15:
+            out.append(f"   ➕ {len(none) - 15} autres.")
+    return "\n".join(out)[:4000]
+
+
+def send_red_ads(now=None):
+    """Every evening from 19h, once per number and per day. Someone who has not
+    written to Salma for 24h gets it as soon as they do (until 23h)."""
+    from django.core.cache import cache
+    now = timezone.localtime(now) if now else timezone.localtime()
+    if not ADS_HOUR <= now.hour < ADS_LAST_HOUR:
+        return []
+
+    def key(n):
+        return f"salma_red_ads:{now:%Y-%m-%d}:{n}"
+    todo = [n for n in sorted(salma_numbers()) if not cache.get(key(n)) and wa_window_open(n)]
+    if not todo or not cache.add("salma_red_ads_lock", 1, 240):     # one server process
+        return []
+    text = red_ads_message(now.date())
+    sent = []
+    for n in todo if text else []:
+        if _wa_send({"to": n, "type": "text", "text": {"body": text}}):
+            cache.set(key(n), 1, 2 * 86400)
+            sent.append(n)
+    return sent
 
 
 # --- Customer photos nobody recognised: Salma shows them to the OWNER only ---

@@ -1031,3 +1031,78 @@ class SalmaUnknownPhotoTests(TestCase):
             self.assertIn("Enregistré", out)
             self.assertEqual((r.status, r.offer_id), ("assigned", self.ferrari.id))
             self.assertEqual(self.ferrari.fingerprint_images.count(), 1)
+
+
+class SalmaRedAdsTests(TestCase):
+    """19h: the campaigns in the red on /ads-offers/, to the owner AND his colleague."""
+
+    def setUp(self):
+        from django.core.cache import cache
+        from .models import set_setting
+        cache.clear()
+        AIEmployee.objects.update(is_active=True)
+        set_setting("SALMA_WHATSAPP_NUMBERS", "97159750, 26773820")
+        self.sent = []
+        p = patch("inventory.ai_office._wa_send", side_effect=lambda x: self.sent.append(x) or "wamid.1")
+        p.start(); self.addCleanup(p.stop)
+        self.day = timezone.localdate()
+
+    def at(self, h, m=2):
+        return datetime(self.day.year, self.day.month, self.day.day, h, m, tzinfo=timezone.get_current_timezone())
+
+    def row(self, name, spend, orders):
+        spend = Decimal(str(spend))
+        return {"ad": Ad(campaign_name=name), "spend": spend, "orders": orders,
+                "cpo": spend / orders if orders else None}
+
+    def rows(self, *rows, ok=True):
+        return patch("inventory.views.ads_day_rows", return_value=(ok, list(rows)))
+
+    def test_same_limit_as_the_dashboard(self):
+        with self.rows(self.row("Converty | Prime", "76.82", 3), self.row("Exactly six", 12, 2),
+                       self.row("Good", 10, 5), self.row("Arrow | tenue", "34.14", 0), self.row("Tiny", 2, 0)):
+            msg = ai_office.red_ads_message()
+        self.assertIn("🔴 *Converty | Prime*\n   25,6 DT par commande (76,8 DT ÷ 3 commandes)", msg)
+        self.assertIn("Arrow | tenue : 34,1 DT dépensés", msg)
+        for absent in ("Exactly six", "Good", "Tiny"):
+            self.assertNotIn(absent, msg)
+
+    def test_both_numbers_once_at_19h(self):
+        from django.core.cache import cache
+        for n in ("21697159750", "21626773820"):
+            cache.set("salma_wa_open:" + n, 1, 60)
+        with self.rows(self.row("Good", 10, 5)):
+            self.assertEqual(ai_office.send_red_ads(self.at(18, 59)), [])
+            self.assertEqual(len(ai_office.send_red_ads(self.at(19))), 2)
+            cache.delete("salma_red_ads_lock")
+            self.assertEqual(ai_office.send_red_ads(self.at(19, 7)), [])
+        self.assertIn("Aucune pub en rouge", self.sent[0]["text"]["body"])
+
+    def test_waits_for_closed_window_and_for_meta(self):
+        from django.core.cache import cache
+        with self.rows(self.row("Good", 10, 5)):
+            self.assertEqual(ai_office.send_red_ads(self.at(19)), [])          # nobody wrote in 24h
+        AIConversation.objects.create(employee=AIEmployee.objects.get(slug="stock"), wa_id="21626773820",
+                                      messages=[{"role": "user", "text": "stock", "at": timezone.now().isoformat()}])
+        with self.rows(ok=False):
+            self.assertEqual(ai_office.send_red_ads(self.at(20)), [])          # Meta silent: no false "all good"
+        cache.delete("salma_red_ads_lock")
+        with self.rows(self.row("Good", 10, 5)):
+            self.assertEqual(ai_office.send_red_ads(self.at(20, 10)), ["21626773820"])
+
+    def test_pubs_on_request(self):
+        with self.rows(self.row("Bad", 30, 2)):
+            ai_office.whatsapp_reply("21626773820", "Pubs")
+        self.assertIn("*Bad*", self.sent[-1]["text"]["body"])
+
+    def test_real_page_calculation_runs_without_a_browser(self):
+        from .views import ads_day_rows
+        Ad.objects.create(campaign_id="9", campaign_name="Barats | Alone", effective_status="ACTIVE")
+        with patch("inventory.views._meta_fetch_spend_by_campaign",
+                   return_value={"9": {"name": "Barats | Alone", "spend": 20.0}}), \
+                patch("inventory.views._meta_fetch_campaign_status", return_value={}):
+            ok, rows = ads_day_rows(self.day)
+        self.assertTrue(ok)
+        self.assertEqual([(r["ad"].campaign_name, float(r["spend"]), r["orders"]) for r in rows],
+                         [("Barats | Alone", 20.0, 0)])
+        self.assertEqual(self.client.get("/ads-offers/").status_code, 302)      # page still needs a login

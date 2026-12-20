@@ -327,6 +327,9 @@ def api_whatsapp_test(request):
                                                        if c.get("variant_id") and ai_office._wa_photo(c["variant_id"])), None)}
             if body.get("send"):
                 out["salma_demo"]["sent"] = ai_office.whatsapp_reply(demo_to, str(body.get("salma_demo")))
+    if body.get("red_ads"):
+        out["red_ads"] = ai_office.red_ads_message()
+        out["window_open"] = {n[-4:]: ai_office.wa_window_open(n) for n in ai_office.salma_numbers()}
     if body.get("alert_to"):
         one = _wa_to(body["alert_to"])
         if one not in ai_office.salma_numbers():

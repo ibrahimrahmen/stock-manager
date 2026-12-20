@@ -27252,7 +27252,10 @@ def ads_offers_dashboard(request):
     Qualifying order statuses = En cours (expédié) + Livrée + Payée. On today's
     date you'll mostly see 'en_cours'; livrée/payée fill in over the next days.
     """
-    if not _orders_role_check(request):
+    # Salma asks for the same figures from inside the server (ads_day_rows): a
+    # browser can never set this attribute.
+    rows_only = getattr(request, "ads_rows_only", False)
+    if not rows_only and not _orders_role_check(request):
         return redirect("home")
     from datetime import date, datetime
     from collections import defaultdict
@@ -27277,7 +27280,7 @@ def ads_offers_dashboard(request):
     start_str, end_str = start.strftime("%Y-%m-%d"), end.strftime("%Y-%m-%d")
 
     # Sync spend for the whole range from Meta.
-    _sync_ads_from_meta(start_str, end_str)
+    _meta_ok = _sync_ads_from_meta(start_str, end_str)[0]
 
     # Archived ads (cancelled/disabled in Meta) are hidden and excluded from
     # attribution — they no longer capture orders. Their past-date data still
@@ -27951,6 +27954,8 @@ def ads_offers_dashboard(request):
             "default_page_id": a.auto_sales_page_id or "",
         })
     camp_rows.sort(key=lambda r: r["spend"], reverse=True)
+    if rows_only:
+        return _meta_ok, camp_rows
     camp_total_spend = sum((r["spend"] for r in camp_rows), Decimal("0"))
     camp_total_orders = sum(r["orders"] for r in camp_rows)
     camp_total_rev = sum((r["revenue"] for r in camp_rows), Decimal("0"))
@@ -28047,6 +28052,17 @@ def ads_offers_dashboard(request):
         "total_profit": total_revenue - total_spend,
         "unlinked_count": sum(1 for a in ads if a.attribution == Ad.ATTR_OFFER and not a.links.exists()),
     })
+
+
+def ads_day_rows(day):
+    """(meta_ok, rows) of « Par campagne » on /ads-offers/ for one day - the very
+    same calculation as the page, so Salma and the screen never disagree."""
+    from django.http import HttpRequest, QueryDict
+    req = HttpRequest()
+    req.method = "GET"
+    req.GET = QueryDict("day=" + day.isoformat())
+    req.ads_rows_only = True
+    return ads_offers_dashboard.__wrapped__(req)    # behind @login_required
 
 
 @csrf_exempt
