@@ -27640,9 +27640,11 @@ def ads_offers_dashboard(request):
     _win_start = timezone.make_aware(_dtw.datetime.combine(start, _dtw.time(0, 0)), _tz)
     _win_end = timezone.make_aware(
         _dtw.datetime.combine(end + _dtw.timedelta(days=1), _dtw.time(0, 0)), _tz)
+    # Orders the team SENT TO A TEST count too (owner 2026-12-20: the team
+    # parks out-of-stock orders there — they are real orders of the ad), with
+    # their real price, marked 🧪 on the row. Statistics pages still skip them.
     st_orders = (Order.objects
-                 .filter(created_at__gte=_win_start, created_at__lt=_win_end,
-                         sent_to_test__isnull=True)
+                 .filter(created_at__gte=_win_start, created_at__lt=_win_end)
                  .select_related("sales_page", "customer")
                  .prefetch_related("order_offers", "messenger_conversations"))
 
@@ -27733,6 +27735,7 @@ def ads_offers_dashboard(request):
     # 1 order of that campaign, with 0 DT (owner 2026-12-20). Returns, exchanges
     # and cancelled orders without an ad stay out.
     camp_lost = defaultdict(int)                    # ad_id -> cancelled + deleted
+    camp_test = defaultdict(int)                    # ad_id -> parked in a test (shortage) 📦
     _live_buyers = set()                            # (ad_id, phone) really counted
     web_org_n, web_org_rev = 0, Decimal("0")   # website orders with NO ad link
     # ?trace=1 -> where EACH order of the period was counted (owner check)
@@ -27790,6 +27793,11 @@ def ads_offers_dashboard(request):
                     _live_buyers.add((_aid, (o.customer.phone or "") if o.customer_id else ""))
                 camp_orders[_aid] += 1
                 camp_rev[_aid] += _net
+                # sent to a test from a campaign WITHOUT « test » in its name =
+                # parked there for a stock shortage (owner 2026-12-20) -> 📦
+                if (getattr(o, "sent_to_test_id", None)
+                        and not _is_test_ad_name(_ad_name.get(_aid, ""))):
+                    camp_test[_aid] += 1
                 if list(o.messenger_conversations.all()):
                     # a CHAT order whose ad is stored on it -> 💬, not 🔗 (site)
                     camp_captured[_aid] += 1
@@ -27832,6 +27840,9 @@ def ads_offers_dashboard(request):
                 camp_orders[_cid] += 1
                 camp_rev[_cid] += _net
                 camp_captured[_cid] += 1
+                if (getattr(o, "sent_to_test_id", None)
+                        and not _is_test_ad_name(_ad_name.get(_cid, ""))):
+                    camp_test[_cid] += 1
                 _tr(o, _ad_name.get(_cid, "?"), "chat ouvert depuis la pub 💬")
             else:
                 organic_orders += 1
@@ -28195,6 +28206,10 @@ def ads_offers_dashboard(request):
             "captured_orders": camp_captured.get(a.id, 0),
             # of these orders, how many were cancelled / deleted (0 DT)
             "lost_orders": camp_lost.get(a.id, 0),
+            # of these orders, how many the team parked in a test for a
+            # stock shortage (📦) — a « test » campaign's own test orders are
+            # normal orders of the 🧪 Tests box
+            "test_orders": camp_test.get(a.id, 0),
             # Website orders that came WITH this campaign's ad link (utm).
             "link_orders": _nl,
             # Meta's own purchase count for this campaign (pixel). The 📌 website
