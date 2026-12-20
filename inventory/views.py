@@ -1530,6 +1530,15 @@ def _price_agent_trace_raw(conv, page, allow_vision=True, allow_photo_tiers=True
                     status__in=(_PTf.TESTING, _PTf.PRODUCTION)).first()
             except Exception:
                 _ptf = None
+            _real = _test_real_offer(_ptf) if _ptf is not None else None
+            if _real is not None:
+                # the test is a REAL product now (« Produit lié ») -> its price
+                offer, by = _real, "fingerprint"
+                s2["found"] = True
+                s2["offer"] = _real.name
+                s2["why"] = "photo du test « %s » = produit « %s »" % (_ptf.name, _real.name)
+                trace["steps"].append(s2)
+                return
             if _ptf is not None:
                 s2["found"] = True
                 s2["offer"] = "🧪 %s (test)" % _ptf.name
@@ -1607,7 +1616,16 @@ def _price_agent_trace_raw(conv, page, allow_vision=True, allow_photo_tiers=True
                                 status__in=(_PTv.TESTING, _PTv.PRODUCTION)).first()
                         except Exception:
                             _ptv = None
-                        if _ptv is not None:
+                        _realv = _test_real_offer(_ptv) if _ptv is not None else None
+                        if _realv is not None:
+                            # test now sold as a real product -> its price
+                            offer, by = _realv, "vision"
+                            trace.pop("test_product", None)
+                            s3["offer"] = _realv.name
+                            s3["is_test"] = False
+                            s3["why"] = ("correspondance %s%% — test « %s » = produit « %s »"
+                                         % (_vscore, _ptv.name, _realv.name))
+                        elif _ptv is not None:
                             trace["_fp_test_id"] = _ptv.id
                 elif _res and _res.get("confident") and _res.get("offer"):
                     offer, by = _res["offer"], "vision"
@@ -5683,14 +5701,55 @@ _PREORDER_MARKERS = ("نحضّرو فيه", "نحضرو فيه", "n7adhrou fih",
                      "en cours de préparation", "en préparation")
 
 
+_TEST_STOCK_MEMO = {}
+
+
+def _test_real_offer(pt):
+    """The in-stock Offer a test product BECAME, or None: the product picked in
+    the test's « Produit lié (Mes produits) » box (owner 2026-12-20: test
+    « VESTE FODAIN » is now sold as « Veste Cachemire ZR »). Prefers an offer
+    of the test's page that sells that product alone. Never raises."""
+    from .models import Offer
+    try:
+        pids = list(pt.catalog_products.values_list("id", flat=True))
+        if not pids:
+            return None
+        best, key = None, None
+        for o in (Offer.objects.filter(products__product_id__in=pids, is_active=True)
+                  .distinct().prefetch_related("products", "sales_pages")):
+            if not _offer_stock_facts(o):
+                continue
+            k = (0 if (getattr(pt, "sales_page_id", None)
+                       and any(p.id == pt.sales_page_id for p in o.sales_pages.all())) else 1,
+                 len(o.products.all()), o.id)
+            if key is None or k < key:
+                best, key = o, k
+        return best
+    except Exception:
+        return None
+
+
 def _test_name_in_stock(name):
     """True when an active Offer with this test's name has units IN STOCK — the
     test has become a real product (stock arrived) even if the team hasn't moved
-    it to « history » yet. Then it's sold and shown normally, not as a pre-order."""
-    from .models import Offer
+    it to « history » yet. Then it's sold and shown normally, not as a pre-order.
+    Also true when the test's « Produit lié » is in stock (renamed product).
+    Remembered 60 s per process (it runs for every test on every message)."""
+    import time as _tmm
     nm = (name or "").strip()
     if not nm:
         return False
+    k = nm.lower()
+    hit = _TEST_STOCK_MEMO.get(k)
+    if hit and _tmm.time() - hit[0] < 60:
+        return hit[1]
+    res = _test_name_in_stock_now(nm)
+    _TEST_STOCK_MEMO[k] = (_tmm.time(), res)
+    return res
+
+
+def _test_name_in_stock_now(nm):
+    from .models import Offer
     try:
         if any(_offer_stock_facts(o)
                for o in Offer.objects.filter(name__iexact=nm, is_active=True)):
@@ -5705,6 +5764,13 @@ def _test_name_in_stock(name):
         if twin:
             return any(_offer_stock_facts(o)
                        for o in Offer.objects.filter(name__iexact=twin, is_active=True))
+    except Exception:
+        pass
+    try:
+        from .models import ProductTest
+        for pt in ProductTest.objects.filter(name__iexact=nm):
+            if _test_real_offer(pt) is not None:
+                return True
     except Exception:
         pass
     return False
