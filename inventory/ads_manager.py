@@ -383,6 +383,12 @@ def render_card(c, day):
     maxv = max([v for v in vals if v] + [RED_CPO]) * 1.12
     x0, bw, gap = 110, 190, 90
     y6 = base - RED_CPO / maxv * (base - top)
+    # limit line first: the bar values are written on top of it
+    end = x0 + 3 * bw + 2 * gap
+    for xs in range(x0 - 20, end + 20, 28):
+        d.line((xs, y6, min(xs + 14, end + 20), y6), fill=AMBER, width=4)
+    text((end + 34, y6 - 34), "limite", 28, AMBER)
+    text((end + 34, y6 - 2), f"{RED_CPO} DT", 30, AMBER, True)
     for i, (x, v) in enumerate(zip(reversed(c["days"]), vals)):
         bx = x0 + i * (bw + gap)
         if v is None:                                  # no order that day
@@ -393,13 +399,10 @@ def render_card(c, day):
         if i < 2:
             col = tuple(int(k * .55) for k in col)
         d.rounded_rectangle((bx, base - h, bx + bw, base), 18, fill=col)
+        box = d.textbbox((bx + bw / 2, base - h - 30), _plain(val), font=_font(40), anchor="mm")
+        d.rounded_rectangle((box[0] - 10, box[1] - 6, box[2] + 10, box[3] + 6), 10, fill=CARD)
         text((bx + bw / 2, base - h - 30), val, 40, TXT, True, "mm")
         text((bx + bw / 2, base + 32), x["label"], 32, MUTED, anchor="mm")
-    end = x0 + 3 * bw + 2 * gap
-    for xs in range(x0 - 20, end + 20, 28):
-        d.line((xs, y6, min(xs + 14, end + 20), y6), fill=AMBER, width=4)
-    text((end + 34, y6 - 34), "limite", 28, AMBER)
-    text((end + 34, y6 - 2), f"{RED_CPO} DT", 30, AMBER, True)
     out = io.BytesIO()
     im.save(out, "PNG", optimize=True)
     return out.getvalue()
