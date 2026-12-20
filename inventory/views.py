@@ -25267,23 +25267,61 @@ def _conv_ad_campaign(conv):
     return None
 
 
+_OLDER_AD_DAYS = 7   # owner 2026-12-20
+
+
+def _older_ad_chat(conv, when):
+    """(chat, Ad row) of the LAST ad this same customer clicked in ANOTHER chat
+    of the same page, at most 7 days before `when` (the order). (None, None)
+    if none. A shared post / story is not an ad click."""
+    from datetime import datetime as _dt, timezone as _utc
+    from .models import MessengerConversation as _MC
+    sid = (getattr(conv, "sender_id", "") or "").strip()
+    if not sid or when is None:
+        return None, None
+    best = None
+    for c in (_MC.objects.filter(sender_id=sid, page_id=getattr(conv, "page_id", "") or "")
+              .exclude(pk=conv.pk).exclude(source_ad_id="", source_campaign_name="")
+              .order_by("-updated_at")[:10]):
+        clicked = c.created_at
+        for m in (c.messages or []):
+            if isinstance(m, dict) and m.get("kind") == "ad_referral":
+                ts = _parse_msg_ts(m.get("ts"))
+                if ts:
+                    clicked = _dt.fromtimestamp(ts, _utc.utc)
+                break
+        age = (when - clicked).total_seconds()
+        if 0 <= age <= _OLDER_AD_DAYS * 86400 and (best is None or clicked > best[0]):
+            a = _conv_ad_campaign(c)
+            if a is not None:
+                best = (clicked, c, a)
+    return (best[1], best[2]) if best else (None, None)
+
+
 def _apply_dm_ad_attribution(order, conv, save=True):
     """Store on a CHAT order the campaign / ad it came from (or mark it
-    organic). Never overwrites an ad already stored. Returns 'ad', 'organic'
+    organic). No ad on this chat -> the last ad the same customer clicked in an
+    older chat, 7 days at most before the order (owner 2026-12-20). Never overwrites an ad already stored. Returns 'ad', 'organic'
     or ''."""
     if order is None or conv is None:
         return ""
     if (getattr(order, "ad_campaign_id", "") or "").strip():
         return ""
     plat = "instagram" if getattr(conv, "platform", "") == "instagram" else "messenger"
-    a = _conv_ad_campaign(conv)
+    a, _src, _how = _conv_ad_campaign(conv), conv, "chat"
+    if a is None:
+        try:
+            _src, a = _older_ad_chat(conv, order.created_at or timezone.now())
+            _how = "older_chat"
+        except Exception:
+            a = None
     if a is not None and (a.campaign_id or a.campaign_name):
         _apply_order_ad_attribution(order, {
             "utm_campaign": (a.campaign_id or a.campaign_name),
-            "utm_content": (getattr(conv, "source_ad_id", "") or ""),
+            "utm_content": (getattr(_src, "source_ad_id", "") or ""),
             "utm_source": plat,
-        }, extra={"from": "chat", "campaign_name": a.campaign_name,
-                  "conv": getattr(conv, "pk", None)}, save=save)
+        }, extra={"from": _how, "campaign_name": a.campaign_name,
+                  "conv": getattr(_src, "pk", None)}, save=save)
         return "ad"
     if not (getattr(order, "ad_source", "") or "").strip():
         order.ad_source = "%s_organic" % plat
@@ -26341,6 +26379,9 @@ def api_order_draft_discard(request, pk):
             "locked": True,
         }, status=400)
     oid = order.id
+    # Keep what it was (ad, products, price) before the lines are removed.
+    from .models import remember_deleted_order
+    _rec = remember_deleted_order(order, request.user)
     # Clean up any attached lines/offers first.
     try:
         order.lines.all().delete()
@@ -26351,7 +26392,12 @@ def api_order_draft_discard(request, pk):
     try:
         log_action(
             request.user, AuditLog.DELETE,
-            description=f"Brouillon commande #{oid} supprimé (abandonné)",
+            description=(f"Brouillon commande #{oid} supprimé (abandonné)"
+                         + ((" — %s · %s DT · %s%s" % (
+                             (_rec.articles or "—")[:120], _rec.total,
+                             _rec.page_name or "sans page",
+                             " · venue d'une pub" if _rec.ad_campaign_id else ""))
+                            if _rec is not None else "")),
             request=request, target_model="Order", target_id=oid,
         )
     except Exception:
@@ -27508,7 +27554,7 @@ def ads_offers_dashboard(request):
     st_orders = (Order.objects
                  .filter(created_at__gte=_win_start, created_at__lt=_win_end,
                          sent_to_test__isnull=True)
-                 .select_related("sales_page")
+                 .select_related("sales_page", "customer")
                  .prefetch_related("order_offers", "messenger_conversations"))
 
     page_by_lname = {(p.name or "").strip().lower(): p.id for p in pages}
@@ -27594,6 +27640,11 @@ def ads_offers_dashboard(request):
     barats_pool_n = 0
     barats_pool_rev = Decimal("0")
     _RET_LIKE = (Order.RETURNING, Order.RETURNED, Order.ANNULEE)
+    # An order that CAME FROM AN AD and was cancelled or deleted still counts as
+    # 1 order of that campaign, with 0 DT (owner 2026-12-20). Returns, exchanges
+    # and cancelled orders without an ad stay out.
+    camp_lost = defaultdict(int)                    # ad_id -> cancelled + deleted
+    _live_buyers = set()                            # (ad_id, phone) really counted
     web_org_n, web_org_rev = 0, Decimal("0")   # website orders with NO ad link
     # ?trace=1 -> where EACH order of the period was counted (owner check)
     _trace = [] if request.GET.get("trace") else None
@@ -27638,10 +27689,16 @@ def ads_offers_dashboard(request):
         _is_web = bool(_aid) or (pid in web_page_ids) or bool(
             (getattr(o, "converty_order_id", "") or "").strip())
         if _is_web:
-            if o.status in _RET_LIKE or getattr(o, "exchange_of_id", None):
+            _lost = bool(_aid) and o.status == Order.ANNULEE
+            if (o.status in _RET_LIKE and not _lost) or getattr(o, "exchange_of_id", None):
                 continue
             _net = (o.total or Decimal("0")) - (o.delivery_fee or Decimal("0"))
             if _aid:
+                if _lost:
+                    _net = Decimal("0")
+                    camp_lost[_aid] += 1
+                else:
+                    _live_buyers.add((_aid, (o.customer.phone or "") if o.customer_id else ""))
                 camp_orders[_aid] += 1
                 camp_rev[_aid] += _net
                 if list(o.messenger_conversations.all()):
@@ -27665,7 +27722,8 @@ def ads_offers_dashboard(request):
         # offer-based estimate below.
         _chats = list(o.messenger_conversations.all())
         if _chats:
-            if o.status in _RET_LIKE or getattr(o, "exchange_of_id", None):
+            if ((o.status in _RET_LIKE and o.status != Order.ANNULEE)
+                    or getattr(o, "exchange_of_id", None)):
                 continue
             _net = (o.total or Decimal("0")) - (o.delivery_fee or Decimal("0"))
             _cid = _aid
@@ -27674,6 +27732,13 @@ def ads_offers_dashboard(request):
                     _cid = _captured_ad(o)
                 except Exception:
                     _cid = None
+            if o.status == Order.ANNULEE:
+                if not (_cid and _cid in ad_ids_visible):
+                    continue
+                _net = Decimal("0")
+                camp_lost[_cid] += 1
+            elif _cid:
+                _live_buyers.add((_cid, (o.customer.phone or "") if o.customer_id else ""))
             if _cid and _cid in ad_ids_visible:
                 camp_orders[_cid] += 1
                 camp_rev[_cid] += _net
@@ -27712,6 +27777,29 @@ def ads_offers_dashboard(request):
         organic_orders += 1
         organic_rev += _net
         _tr(o, "Organique", "sans chat, aucun produit lié à une pub")
+
+    # DELETED orders that came from an ad (kept in DeletedOrder since
+    # 2026-12-20). A deleted DUPLICATE — the same phone still has a real order
+    # on that campaign, or was already counted — is one customer, counted once.
+    from .models import DeletedOrder
+    for d in (DeletedOrder.objects.filter(
+            order_created_at__gte=_win_start, order_created_at__lt=_win_end,
+            is_exchange=False).exclude(ad_campaign_id="").order_by("order_id")):
+        _k = d.ad_campaign_id.strip()
+        _did = _camp_by_id.get(_k) or _camp_by_id.get(_k.lower())
+        if not _did or (d.phone and (_did, d.phone) in _live_buyers):
+            continue
+        _live_buyers.add((_did, d.phone))
+        camp_orders[_did] += 1
+        camp_lost[_did] += 1
+        if d.ad_source in ("messenger", "instagram"):
+            camp_captured[_did] += 1
+        else:
+            camp_link_orders[_did] += 1
+        if _trace is not None:
+            _trace.append({"order": d.order_id, "page": d.page_name, "status": "supprimée",
+                           "counted_in": _ad_name.get(_did, "?"),
+                           "how": "supprimée — venue de la pub"})
 
     if _trace is not None:
         from collections import Counter as _Ct
@@ -28003,6 +28091,8 @@ def ads_offers_dashboard(request):
             "status": a.effective_status or "",
             # Units counted from Messenger capture (campaign not linked yet).
             "captured_orders": camp_captured.get(a.id, 0),
+            # of these orders, how many were cancelled / deleted (0 DT)
+            "lost_orders": camp_lost.get(a.id, 0),
             # Website orders that came WITH this campaign's ad link (utm).
             "link_orders": _nl,
             # Meta's own purchase count for this campaign (pixel). The 📌 website

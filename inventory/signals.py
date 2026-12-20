@@ -7,10 +7,16 @@ through views (when possible).
 from django.contrib.auth.signals import user_logged_in, user_logged_out, user_login_failed
 from django.contrib.auth.models import User
 from django.contrib.admin.models import LogEntry, ADDITION, CHANGE, DELETION
-from django.db.models.signals import post_save
+from django.db.models.signals import post_save, pre_delete
 from django.dispatch import receiver
 
-from .models import AuditLog, UserProfile, log_action
+from .models import AuditLog, Order, UserProfile, log_action, remember_deleted_order
+
+
+@receiver(pre_delete, sender=Order)
+def _remember_deleted_order(sender, instance, **kwargs):
+    """An order deleted anywhere (button, admin) stays known to the ads page."""
+    remember_deleted_order(instance)
 
 
 @receiver(post_save, sender=User)

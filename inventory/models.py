@@ -1810,6 +1810,57 @@ class MessengerConversation(models.Model):
         return ""
 
 
+class DeletedOrder(models.Model):
+    """What an order was when it got DELETED (staff « abandonner le brouillon »,
+    admin). The order row is gone, but the ads page still counts an order that
+    came from an ad (owner 2026-12-20), and we can see what was removed."""
+    order_id = models.IntegerField(unique=True)
+    order_created_at = models.DateTimeField(db_index=True)
+    deleted_at = models.DateTimeField(auto_now_add=True)
+    deleted_by = models.CharField(max_length=150, blank=True, default="")
+    status = models.CharField(max_length=30, blank=True, default="")
+    phone = models.CharField(max_length=30, blank=True, default="")
+    page_name = models.CharField(max_length=150, blank=True, default="")
+    articles = models.TextField(blank=True, default="")
+    total = models.DecimalField(max_digits=12, decimal_places=3, default=0)
+    is_exchange = models.BooleanField(default=False)
+    ad_campaign_id = models.CharField(max_length=64, blank=True, default="", db_index=True)
+    ad_ad_id = models.CharField(max_length=64, blank=True, default="")
+    ad_source = models.CharField(max_length=20, blank=True, default="")
+
+    class Meta:
+        ordering = ["-deleted_at"]
+
+    def __str__(self):
+        return "#%s %s (%s DT)" % (self.order_id, self.articles[:60], self.total)
+
+
+def remember_deleted_order(order, user=None):
+    """Keep a DeletedOrder for an Order about to be deleted. The first call wins
+    (the view calls it before removing the lines). Never blocks the deletion."""
+    from django.db import transaction
+    try:
+        with transaction.atomic():
+            rec, _ = DeletedOrder.objects.get_or_create(
+                order_id=order.pk,
+                defaults={
+                    "order_created_at": order.created_at,
+                    "deleted_by": (getattr(user, "username", "") or "")[:150],
+                    "status": order.status or "",
+                    "phone": ((order.customer.phone or "") if order.customer_id else "")[:30],
+                    "page_name": (order.sales_page.name if order.sales_page_id else "")[:150],
+                    "articles": (order.article_summary or "")[:2000],
+                    "total": order.total or 0,
+                    "is_exchange": bool(order.exchange_of_id),
+                    "ad_campaign_id": order.ad_campaign_id or "",
+                    "ad_ad_id": order.ad_ad_id or "",
+                    "ad_source": order.ad_source or "",
+                })
+            return rec
+    except Exception:
+        return None
+
+
 class Expense(models.Model):
     """A manually-recorded business expense, deducted from the month's net
     profit on the revenue page. Categories mirror the company's cash journal.
