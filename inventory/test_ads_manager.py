@@ -1,0 +1,145 @@
+"""Ads Manager bot: 3-day cards, the 3 buttons, typed budget decrease, undo, safety."""
+import json
+from datetime import timedelta
+from decimal import Decimal
+from unittest.mock import patch
+
+from django.core.cache import cache
+from django.test import TestCase
+from django.utils import timezone
+
+from . import ads_manager as am, ai_office
+from .models import Ad, AuditLog, set_setting
+
+OWNER, OTHER = "21697159750", "21626773820"
+
+
+class AdsManagerTests(TestCase):
+    def setUp(self):
+        cache.clear()
+        set_setting("SALMA_WHATSAPP_NUMBERS", "97159750, 26773820")
+        set_setting(am.TOKEN_KEY, "123:abc")
+        set_setting(am.LINKS_KEY, json.dumps({OWNER: "11", OTHER: "22"}))
+        self.sent, self.edits, self.meta = [], [], []
+        self.budget = {"daily_budget": "1000"}          # 10 USD, campaign level
+        p = [patch.object(am, "_api", side_effect=self.api), patch.object(am, "_meta", side_effect=self.fake_meta),
+             patch.object(am, "_rate", return_value=3.0),
+             patch.object(am.threading, "Thread", side_effect=lambda target, args, daemon:
+                          type("T", (), {"start": lambda s: target(*args)})())]
+        for x in p:
+            x.start(); self.addCleanup(x.stop)
+        self.ad = Ad.objects.create(campaign_id="C1", campaign_name="Converty  | Prime", account_id="0959",
+                                    effective_status="ACTIVE")
+        self.good = Ad.objects.create(campaign_id="C2", campaign_name="Good", account_id="0959")
+        self.today = timezone.localdate()
+
+    def api(self, method, params):
+        if method == "sendMessage":
+            self.sent.append(params)
+            return {"ok": True, "result": {"message_id": len(self.sent)}}
+        if method == "editMessageText":
+            self.edits.append(params)
+        return {"ok": True, "result": {}}
+
+    def fake_meta(self, method, path, account, data=None):
+        self.meta.append((method, path, data))
+        if method == "GET":
+            return dict(self.budget)
+        if "daily_budget" in (data or {}):
+            self.budget = {"daily_budget": str(data["daily_budget"])}
+        return {"success": True}
+
+    def rows(self, day):
+        n = {0: 3, 1: 8, 2: 0}[(self.today - day).days]
+        return True, [{"ad": self.ad, "spend": Decimal("75"), "orders": n, "cpo": Decimal("75") / n if n else None},
+                      {"ad": self.good, "spend": Decimal("10"), "orders": 5, "cpo": Decimal("2")}]
+
+    def send(self):
+        with patch("inventory.views.ads_day_rows", side_effect=self.rows):
+            return am.send_cards([OWNER, OTHER])
+
+    def card_id(self):
+        return self.sent[-1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"].split(":")[1]
+
+    def tap(self, chat, aid, action, name="Ibrahim"):
+        self.n = getattr(self, "n", 0) + 1
+        return self.client.post("/webhooks/telegram-ads/", json.dumps({"update_id": self.n, "callback_query": {
+            "id": "q", "data": f"am:{aid}:{action}", "from": {"first_name": name},
+            "message": {"chat": {"id": int(chat)}}}}), content_type="application/json",
+            headers={"X-Telegram-Bot-Api-Secret-Token": am._sign("webhook")})
+
+    def write(self, chat, text):
+        self.n = getattr(self, "n", 0) + 1
+        return self.client.post("/webhooks/telegram-ads/", json.dumps({"update_id": self.n, "message": {
+            "chat": {"id": int(chat), "type": "private"}, "text": text, "from": {"first_name": "Ibrahim"}}}),
+            content_type="application/json", headers={"X-Telegram-Bot-Api-Secret-Token": am._sign("webhook")})
+
+    def test_card_shows_three_days_and_buttons_to_both(self):
+        self.assertEqual(sorted(self.send()), sorted([OWNER, OTHER]))
+        cards = [m for m in self.sent if m.get("reply_markup")]
+        self.assertEqual([m["chat_id"] for m in cards], ["11", "22"])      # only the red ad, to both
+        self.assertEqual(cards[0]["text"], "🔴 <b>Converty | Prime</b>\nAujourd'hui : 75,0 DT · 3 cmd · 25,0 DT/cmd\n"
+                                           "Hier : 75,0 DT · 8 cmd · 9,4 DT/cmd\nAvant-hier : 75,0 DT · 0 cmd\n"
+                                           "Budget : 30,0 DT/jour")
+        self.assertEqual([b["text"] for b in cards[0]["reply_markup"]["inline_keyboard"][0]],
+                         ["⛔ Arrêter", "✅ Laisser", "➖ Baisser"])
+
+    def test_stop_updates_both_phones_and_undo(self):
+        self.send(); aid = self.card_id()
+        self.tap("22", aid, "stop")
+        self.assertIn(("POST", "C1", {"status": "PAUSED"}), self.meta)
+        self.assertEqual({e["chat_id"] for e in self.edits}, {"11", "22"})
+        self.assertIn("⛔ Arrêtée par Ibrahim", self.edits[-1]["text"])
+        self.tap("11", aid, "stop")                                        # already stopped
+        self.assertEqual(sum(1 for m in self.meta if m[2] == {"status": "PAUSED"}), 1)
+        self.tap("11", aid, "undo", name="Patron")
+        self.assertIn(("POST", "C1", {"status": "ACTIVE"}), self.meta)
+        self.assertIn("↩️ Annulé par Patron", self.edits[-1]["text"])
+        self.assertTrue(AuditLog.objects.filter(username="ads_manager", description__contains="arrêtée").exists())
+
+    def test_lower_asks_amount_converts_dt_and_undo_restores(self):
+        self.send(); aid = self.card_id()
+        self.tap("11", aid, "lower")
+        self.assertIn("De combien de DT", self.sent[-1]["text"])
+        self.write("11", "beaucoup")
+        self.assertIn("juste le nombre", self.sent[-1]["text"])
+        self.write("11", "6 dt")                     # 6 DT / 3 DT per USD = 2 USD -> 10 - 2 = 8 USD
+        self.assertIn(("POST", "C1", {"daily_budget": 800}), self.meta)
+        self.assertIn("30,0 DT → 24,0 DT/jour", self.edits[-1]["text"])
+        self.tap("22", aid, "undo")
+        self.assertIn(("POST", "C1", {"daily_budget": 1000}), self.meta)
+
+    def test_lower_too_far_refused_and_adsets_split(self):
+        self.send(); aid = self.card_id()
+        self.tap("11", aid, "lower"); self.write("11", "29")
+        self.assertIn("Trop bas", self.sent[-1]["text"])
+        self.assertFalse([m for m in self.meta if m[0] == "POST"])
+        self.budget = {"adsets": {"data": [{"id": "S1", "daily_budget": "600", "effective_status": "ACTIVE"},
+                                           {"id": "S2", "daily_budget": "400", "effective_status": "ACTIVE"}]}}
+        self.tap("11", aid, "lower"); self.write("11", "15")               # 5 USD off 10 USD -> half each
+        self.assertIn(("POST", "S1", {"daily_budget": 300}), self.meta)
+        self.assertIn(("POST", "S2", {"daily_budget": 200}), self.meta)
+
+    def test_keep_and_strangers(self):
+        self.send(); aid = self.card_id()
+        self.assertEqual(self.tap("99", aid, "stop").status_code, 200)
+        self.assertFalse([m for m in self.meta if m[0] == "POST"])          # not connected: nothing
+        self.tap("11", aid, "keep")
+        self.assertIn("✅ Laissée par", self.edits[-1]["text"])
+        self.assertEqual(self.edits[-1]["reply_markup"], {"inline_keyboard": []})
+        r = self.client.post("/webhooks/telegram-ads/", "{}", content_type="application/json")
+        self.assertEqual(r.status_code, 403)
+
+    def test_meta_refusal_is_shown_not_hidden(self):
+        self.send(); aid = self.card_id()
+        with patch.object(am, "_meta", return_value={"error": {"message": "Account disabled"}}):
+            self.assertIn("Account disabled", am.act(aid, "stop", "X", "11"))
+        self.assertEqual(cache.get("am_alert:" + aid)["state"], "open")
+
+    def test_19h_goes_through_the_ads_bot(self):
+        at = timezone.localtime().replace(hour=19, minute=1)
+        with patch("inventory.views.ads_day_rows", side_effect=self.rows), \
+                patch("inventory.ai_office.red_ads_message") as salma_text:
+            self.assertEqual(sorted(ai_office.send_red_ads(at)), sorted([OWNER, OTHER]))
+        self.assertFalse(salma_text.called)
+        self.assertTrue(any(m.get("reply_markup") for m in self.sent))

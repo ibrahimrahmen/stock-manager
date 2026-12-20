@@ -2001,11 +2001,18 @@ def send_red_ads(now=None):
 
     def key(n):
         return f"salma_red_ads:{now:%Y-%m-%d}:{n}"
-    todo = [n for n in sorted(salma_numbers()) if not cache.get(key(n)) and wa_window_open(salma_dest(n))]
+    from . import ads_manager
+    todo = [n for n in sorted(salma_numbers()) if not cache.get(key(n))
+            and (ads_manager.linked(n) or wa_window_open(salma_dest(n)))]
     if not todo or not cache.add("salma_red_ads_lock", 1, 240):     # one server process
         return []
-    text = red_ads_message(now.date())
     sent = []
+    # people on the Ads Manager bot get one card per red ad, with its buttons
+    for n in ads_manager.send_cards([n for n in todo if ads_manager.linked(n)], now.date()):
+        cache.set(key(n), 1, 2 * 86400)
+        sent.append(n)
+    todo = [n for n in todo if not ads_manager.linked(n)]
+    text = red_ads_message(now.date()) if todo else None
     for n in todo if text else []:
         if _wa_send({"to": salma_dest(n), "type": "text", "text": {"body": text}}):
             cache.set(key(n), 1, 2 * 86400)

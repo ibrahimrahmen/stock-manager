@@ -3,7 +3,7 @@ from . import views
 from . import converty
 from . import unifunl_commerce
 from . import ai_office_views
-from . import salma_telegram
+from . import ads_manager, salma_telegram
 
 urlpatterns = [
     # --- Unifunl Commerce API (Unifunl "Connect your own store" backend) ---
@@ -309,6 +309,7 @@ urlpatterns = [
     path("webhooks/messenger/", views.api_messenger_webhook, name="api_messenger_webhook"),
     # WhatsApp Cloud API webhook: receives inbound messages into the same inbox.
     path("webhooks/telegram/", salma_telegram.webhook, name="salma_telegram_webhook"),
+    path("webhooks/telegram-ads/", ads_manager.webhook, name="ads_manager_webhook"),
     path("webhooks/whatsapp/", views.api_whatsapp_webhook, name="api_whatsapp_webhook"),
     path("api/messenger/poll/", views.api_messenger_poll, name="api_messenger_poll"),
     path("api/messenger/poll-cron/", views.api_messenger_poll_cron, name="api_messenger_poll_cron"),

@@ -367,6 +367,9 @@ def api_whatsapp_test(request):
                            for c in camps.get("data", [])],
                 "camp_error": (camps.get("error") or {}).get("message", "")[:120]}
         out["meta_write_check"] = report
+    if body.get("ads_setup"):
+        from . import ads_manager
+        out["ads_manager"] = ads_manager.setup()
     if body.get("telegram_setup"):
         from . import salma_telegram
         out["telegram"] = salma_telegram.setup()

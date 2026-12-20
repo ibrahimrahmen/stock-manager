@@ -51,12 +51,13 @@ def person(address):
     return next((n for n, c in links().items() if c == chat), "")
 
 
-def api(method, params):
-    """Call the Telegram Bot API. Returns its JSON; never raises or shows the token."""
+def api(method, params, token_key="TELEGRAM_BOT_TOKEN"):
+    """Call the Telegram Bot API. Returns its JSON; never raises or shows the token.
+    token_key picks the bot (Salma, or the Ads Manager)."""
     from .views import _cfg
-    token = _cfg("TELEGRAM_BOT_TOKEN", "").strip()
+    token = _cfg(token_key, "").strip()
     if not token:
-        return {"ok": False, "description": "TELEGRAM_BOT_TOKEN manquant"}
+        return {"ok": False, "description": token_key + " manquant"}
     req = urllib.request.Request(f"https://api.telegram.org/bot{token}/{method}",
                                  data=json.dumps(params).encode("utf-8"), method="POST")
     req.add_header("Content-Type", "application/json")
