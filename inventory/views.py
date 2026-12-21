@@ -28292,11 +28292,11 @@ def ads_offers_dashboard(request):
             _bt[0] += _l
             _bt[1] += _g
 
-    def _retour(a, n, spend, meta_exact):
+    def _retour(a, n, spend, meta_exact, rev=Decimal("0")):
         """The expected-loss figures of one campaign row."""
         out = {"ret_rate": None, "ret_src": "", "ret_expected": None,
                "ret_known": camp_ret.get(a.id, 0), "cost_delivered": None,
-               "ret_ref_n": 0}
+               "ret_ref_n": 0, "rev_expected": None, "rev_avg": None}
         _l, _g = _ref.get(a.id, (0, 0))
         if _l + _g >= 10:
             out["ret_src"], out["ret_ref_n"] = "pub", _l + _g
@@ -28324,6 +28324,14 @@ def ads_offers_dashboard(request):
         _deliv = n - exp
         if _deliv > 0.05 and spend > 0:
             out["cost_delivered"] = spend / Decimal(str(round(_deliv, 3)))
+        # REVENU ANTICIPÉ (owner 2026-12-21): expected delivered orders × the
+        # average value of this ad's orders that still have one (cancelled /
+        # deleted = 0 DT, left out of the average).
+        _valued = n if meta_exact else n - min(n, camp_lost.get(a.id, 0))
+        if _valued > 0 and rev > 0:
+            _avg = rev / Decimal(_valued)
+            out["rev_avg"] = _avg
+            out["rev_expected"] = _avg * Decimal(str(round(max(_deliv, 0.0), 3)))
         return out
 
     for a in ads:
@@ -28384,7 +28392,7 @@ def ads_offers_dashboard(request):
             "default_page_id": a.auto_sales_page_id or "",
             **_retour(a, n, spend,
                       (a.id in barats_camp_ids and a.id not in web_camp_ids)
-                      or a.id in meta_fallback),
+                      or a.id in meta_fallback, rev),
         })
     camp_rows.sort(key=lambda r: r["spend"], reverse=True)
     # Two campaigns with the SAME name: show their Meta id to tell them apart.
