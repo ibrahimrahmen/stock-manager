@@ -27437,6 +27437,74 @@ def _meta_spend_by_page(start_date, end_date):
     return dict(spend_by_name), dict(count_by_name)
 
 
+def _ad_loss_reference(start, tz, camp_by_id, captured_fn, visible_ids):
+    """RETOUR ANTICIPÉ reference (owner 2026-12-21): for each campaign (Ad pk),
+    (lost, good) over its orders created 5 → 12 days before `start`.
+
+    Only orders that really carry the ad (stored ad on the order, or the chat
+    it came from) are used. Lost = annulée (except « rupture de stock »),
+    deleted, injoignable, pas sérieux, supprimé Navex, en retour, retourné.
+    Good = livrée / payée. Still-open orders and exchanges are ignored."""
+    import datetime as _dt
+    from django.core.cache import cache as _cc
+    from .models import Order, DeletedOrder
+    key = "ad_loss_ref:v1:%s" % start.isoformat()
+    try:
+        hit = _cc.get(key)
+    except Exception:
+        hit = None
+    if isinstance(hit, dict):
+        return {int(k): tuple(v) for k, v in hit.items()}
+    _from = timezone.make_aware(
+        _dt.datetime.combine(start - _dt.timedelta(days=12), _dt.time(0, 0)), tz)
+    _to = timezone.make_aware(
+        _dt.datetime.combine(start - _dt.timedelta(days=4), _dt.time(0, 0)), tz)
+    LOST = (Order.ANNULEE, Order.INJOIGNABLE, Order.PAS_SERIEUX,
+            Order.SUPPRIME_NAVEX, Order.RETURNING, Order.RETURNED)
+    GOOD = (Order.LIVREE, Order.PAYEE)
+    res = {}
+    seen = set()   # (ad pk, phone) of real orders: a deleted copy = same customer
+    qs = (Order.objects
+          .filter(created_at__gte=_from, created_at__lt=_to,
+                  exchange_of__isnull=True, status__in=LOST + GOOD)
+          .select_related("customer")
+          .prefetch_related("messenger_conversations"))
+    for o in qs:
+        if o.status == Order.ANNULEE and o.cancel_reason == Order.CANCEL_RUPTURE:
+            continue
+        aid = None
+        _oc = (o.ad_campaign_id or "").strip()
+        if _oc:
+            aid = camp_by_id.get(_oc) or camp_by_id.get(_oc.lower())
+        if not aid:
+            try:
+                aid = captured_fn(o) if list(o.messenger_conversations.all()) else None
+            except Exception:
+                aid = None
+        if not aid or aid not in visible_ids:
+            continue
+        lg = res.setdefault(aid, [0, 0])
+        if o.status in GOOD:
+            lg[1] += 1
+        else:
+            lg[0] += 1
+        seen.add((aid, (o.customer.phone or "") if o.customer_id else ""))
+    for d in (DeletedOrder.objects
+              .filter(order_created_at__gte=_from, order_created_at__lt=_to,
+                      is_exchange=False).exclude(ad_campaign_id="")):
+        _k = d.ad_campaign_id.strip()
+        aid = camp_by_id.get(_k) or camp_by_id.get(_k.lower())
+        if not aid or aid not in visible_ids or (d.phone and (aid, d.phone) in seen):
+            continue
+        seen.add((aid, d.phone))
+        res.setdefault(aid, [0, 0])[0] += 1
+    try:
+        _cc.set(key, {str(k): list(v) for k, v in res.items()}, 600)
+    except Exception:
+        pass
+    return {k: tuple(v) for k, v in res.items()}
+
+
 @login_required(login_url="/login/")
 def ads_offers_dashboard(request):
     """Ads / cost-per-order dashboard over a date range (default: today).
@@ -27744,6 +27812,19 @@ def ads_offers_dashboard(request):
     # and cancelled orders without an ad stay out.
     camp_lost = defaultdict(int)                    # ad_id -> cancelled + deleted
     camp_test = defaultdict(int)                    # ad_id -> parked in a test (shortage) 📦
+    # RETOUR ANTICIPÉ (owner 2026-12-21) — status of each counted order:
+    camp_bad = defaultdict(int)     # injoignable / pas sérieux / supprimé Navex (sure lost)
+    camp_good = defaultdict(int)    # livrée / payée (sure good)
+    camp_ret = defaultdict(int)     # refused parcels (en retour / retourné), not in « Commandes »
+    _BAD_ST = (Order.INJOIGNABLE, Order.PAS_SERIEUX, Order.SUPPRIME_NAVEX)
+    _GOOD_ST = (Order.LIVREE, Order.PAYEE)
+    _REFUSED_ST = (Order.RETURNING, Order.RETURNED)
+
+    def _mark_day(aid, st):
+        if st in _BAD_ST:
+            camp_bad[aid] += 1
+        elif st in _GOOD_ST:
+            camp_good[aid] += 1
     _live_buyers = set()                            # (ad_id, phone) really counted
     web_org_n, web_org_rev = 0, Decimal("0")   # website orders with NO ad link
     # ?trace=1 -> where EACH order of the period was counted (owner check)
@@ -27791,6 +27872,9 @@ def ads_offers_dashboard(request):
         if _is_web:
             _lost = bool(_aid) and o.status == Order.ANNULEE
             if (o.status in _RET_LIKE and not _lost) or getattr(o, "exchange_of_id", None):
+                if (_aid and o.status in _REFUSED_ST
+                        and not getattr(o, "exchange_of_id", None)):
+                    camp_ret[_aid] += 1
                 continue
             _net = (o.total or Decimal("0")) - (o.delivery_fee or Decimal("0"))
             if _aid:
@@ -27799,6 +27883,7 @@ def ads_offers_dashboard(request):
                     camp_lost[_aid] += 1
                 else:
                     _live_buyers.add((_aid, (o.customer.phone or "") if o.customer_id else ""))
+                    _mark_day(_aid, o.status)
                 camp_orders[_aid] += 1
                 camp_rev[_aid] += _net
                 # sent to a test from a campaign WITHOUT « test » in its name =
@@ -27829,6 +27914,13 @@ def ads_offers_dashboard(request):
         if _chats:
             if ((o.status in _RET_LIKE and o.status != Order.ANNULEE)
                     or getattr(o, "exchange_of_id", None)):
+                if o.status in _REFUSED_ST and not getattr(o, "exchange_of_id", None):
+                    try:
+                        _rc = _aid or _captured_ad(o)
+                    except Exception:
+                        _rc = None
+                    if _rc and _rc in ad_ids_visible:
+                        camp_ret[_rc] += 1
                 continue
             _net = (o.total or Decimal("0")) - (o.delivery_fee or Decimal("0"))
             _cid = _aid
@@ -27845,6 +27937,8 @@ def ads_offers_dashboard(request):
             elif _cid:
                 _live_buyers.add((_cid, (o.customer.phone or "") if o.customer_id else ""))
             if _cid and _cid in ad_ids_visible:
+                if o.status != Order.ANNULEE:
+                    _mark_day(_cid, o.status)
                 camp_orders[_cid] += 1
                 camp_rev[_cid] += _net
                 camp_captured[_cid] += 1
@@ -28183,6 +28277,52 @@ def ads_offers_dashboard(request):
     def _box_of(_nm):
         return "🧪 Tests" if _is_test_ad_name(_nm) else _campaign_box(_nm, _known_pages)
 
+    # ===== RETOUR ANTICIPÉ (owner 2026-12-21) =====
+    # Rate = lost ÷ (lost + good) over the ad's orders created 5 → 12 days
+    # before the first day shown (old enough to be finished). Lost = annulée
+    # (not « rupture de stock »), supprimée, injoignable, pas sérieux, supprimé
+    # Navex, en retour, retourné. Good = livrée, payée. Still open = ignored.
+    # Under 10 finished orders -> the average of the ads of the same page box.
+    _ref = _ad_loss_reference(start, _tz, _camp_by_id, _captured_ad, ad_ids_visible)
+    _box_ref = {}
+    for a in ads:
+        _l, _g = _ref.get(a.id, (0, 0))
+        if _l or _g:
+            _bt = _box_ref.setdefault(_box_of(a.campaign_name), [0, 0])
+            _bt[0] += _l
+            _bt[1] += _g
+
+    def _retour(a, n, spend, meta_exact):
+        """The expected-loss figures of one campaign row."""
+        out = {"ret_rate": None, "ret_src": "", "ret_expected": None,
+               "ret_known": camp_ret.get(a.id, 0), "cost_delivered": None,
+               "ret_ref_n": 0}
+        _l, _g = _ref.get(a.id, (0, 0))
+        if _l + _g >= 10:
+            out["ret_src"], out["ret_ref_n"] = "pub", _l + _g
+        else:
+            _l, _g = _box_ref.get(_box_of(a.campaign_name), (0, 0))
+            if _l + _g >= 10:
+                out["ret_src"], out["ret_ref_n"] = "page", _l + _g
+            else:
+                return out
+        rate = _l / (_l + _g)
+        out["ret_rate"] = round(rate * 100)
+        if n <= 0:
+            return out
+        if meta_exact:   # Meta's own count: no order status known -> all open
+            sure, good = 0, 0
+        else:
+            sure = min(n, camp_lost.get(a.id, 0) + camp_bad.get(a.id, 0))
+            good = min(n - sure, camp_good.get(a.id, 0))
+        _open = n - sure - good
+        exp = sure + _open * rate
+        out["ret_expected"] = round(exp + out["ret_known"], 1)
+        _deliv = n - exp
+        if _deliv > 0.05 and spend > 0:
+            out["cost_delivered"] = spend / Decimal(str(round(_deliv, 3)))
+        return out
+
     for a in ads:
         n = camp_orders.get(a.id, 0)
         rev = camp_rev.get(a.id, Decimal("0"))
@@ -28239,6 +28379,9 @@ def ads_offers_dashboard(request):
             ],
             # Page pre-selected when the owner clicks "à lier" to add a link.
             "default_page_id": a.auto_sales_page_id or "",
+            **_retour(a, n, spend,
+                      (a.id in barats_camp_ids and a.id not in web_camp_ids)
+                      or a.id in meta_fallback),
         })
     camp_rows.sort(key=lambda r: r["spend"], reverse=True)
     # Two campaigns with the SAME name: show their Meta id to tell them apart.

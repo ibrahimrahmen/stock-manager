@@ -47,6 +47,9 @@ body{background:var(--bg);font-family:'DM Sans',sans-serif;color:var(--text);min
 .cpo{color:var(--amber);font-weight:700;}
 /* Coût / cmd colour (owner 2026-12-15): < 4 DT green, 4–6 DT yellow, > 6 DT red */
 .cpo.cpo-good{color:var(--green);}
+.ret-cell{white-space:nowrap;}
+.ret-cpl{font-weight:600;font-size:12px;margin-top:2px;}
+.ret-src{font-size:11px;}
 .cpo.cpo-mid{color:#e6b800;}
 .cpo.cpo-bad{color:var(--red);}
 .campaign{background:var(--surface);border:0.5px solid var(--border);border-radius:14px;padding:16px 18px;margin-bottom:10px;display:flex;align-items:center;gap:16px;flex-wrap:wrap;}
@@ -164,7 +167,7 @@ select{background:var(--surface2);color:var(--text);border:0.5px solid var(--bor
   <div class="camp-wrap">
     <table class="camptable">
       <thead><tr>
-        <th>Campagne</th><th>Offre liée</th><th>Dépense</th><th>Commandes</th><th>Revenu</th><th>Coût / cmd</th><th>Profit</th>
+        <th>Campagne</th><th>Offre liée</th><th>Dépense</th><th>Commandes</th><th>Revenu</th><th>Coût / cmd</th><th>Profit</th><th title="Commandes perdues prévues (annulées, injoignables, retours…) d'après les commandes de la pub d'il y a 5 à 12 jours, et le coût par commande qui sera vraiment livrée">↩ Retour anticipé</th>
       </tr></thead>
       <tbody>
       {% for r in camp_rows %}
@@ -176,6 +179,7 @@ select{background:var(--surface2);color:var(--text);border:0.5px solid var(--bor
           <td class="num">{{ r.revenue|floatformat:2 }} DT</td>
           <td class="num cpo{% if r.cpo %}{% if r.cpo < 4 %} cpo-good{% elif r.cpo <= 6 %} cpo-mid{% else %} cpo-bad{% endif %}{% endif %}">{% if r.cpo %}{{ r.cpo|floatformat:3 }} DT{% else %}—{% endif %}</td>
           <td class="num {% if r.profit < 0 %}neg{% else %}pos{% endif %}">{{ r.profit|floatformat:2 }} DT</td>
+          <td class="num ret-cell" title="{% if r.ret_rate is not None %}Taux de perte de {% if r.ret_src == 'page' %}la page (pas assez de commandes de cette pub){% else %}cette pub{% endif %} : {{ r.ret_rate }}% sur {{ r.ret_ref_n }} commandes terminées, créées il y a 5 à 12 jours. Perdues = annulées (sauf rupture), supprimées, injoignables, pas sérieux, retours. Prévu = déjà perdues + commandes encore ouvertes × taux{% if r.ret_known %} + {{ r.ret_known }} retour{{ r.ret_known|pluralize }} déjà connu{{ r.ret_known|pluralize }}{% endif %}.{% else %}Pas assez de commandes terminées (moins de 10) il y a 5 à 12 jours, ni pour cette pub ni pour sa page.{% endif %}">{% if r.ret_rate is not None %}{% if r.ret_expected is not None %}↩ ~{{ r.ret_expected|floatformat:"0" }} <span class="muted">({{ r.ret_rate }}%)</span>{% if r.cost_delivered %}<div class="ret-cpl">≈ {{ r.cost_delivered|floatformat:2 }} DT / livrée</div>{% endif %}{% else %}<span class="muted">{{ r.ret_rate }}%</span>{% endif %}{% if r.ret_src == 'page' %}<div class="muted ret-src">moyenne page</div>{% endif %}{% else %}<span class="muted">—</span>{% endif %}</td>
         </tr>
       {% endfor %}
       </tbody>
@@ -187,6 +191,7 @@ select{background:var(--surface2);color:var(--text);border:0.5px solid var(--bor
         <td class="num">{{ camp_total_rev|floatformat:2 }} DT</td>
         <td class="num">—</td>
         <td class="num {% if camp_total_profit < 0 %}neg{% else %}pos{% endif %}">{{ camp_total_profit|floatformat:2 }} DT</td>
+        <td class="num"></td>
       </tr></tfoot>
     </table>
   </div>
@@ -228,7 +233,7 @@ select{background:var(--surface2);color:var(--text);border:0.5px solid var(--bor
   </div>
   <div class="camp-wrap">
     <table class="camptable">
-      <thead><tr><th>Campagne</th><th>Offre liée</th><th>Dépense</th><th>Commandes</th><th>Revenu</th><th>Coût / cmd</th><th>Profit</th></tr></thead>
+      <thead><tr><th>Campagne</th><th>Offre liée</th><th>Dépense</th><th>Commandes</th><th>Revenu</th><th>Coût / cmd</th><th>Profit</th><th title="Commandes perdues prévues d'après les commandes de la pub d'il y a 5 à 12 jours">↩ Retour anticipé</th></tr></thead>
       <tbody>
       {% for r in pb.campaigns %}
         <tr>
@@ -239,6 +244,7 @@ select{background:var(--surface2);color:var(--text);border:0.5px solid var(--bor
           <td class="num">{{ r.revenue|floatformat:2 }} DT</td>
           <td class="num cpo{% if r.cpo %}{% if r.cpo < 4 %} cpo-good{% elif r.cpo <= 6 %} cpo-mid{% else %} cpo-bad{% endif %}{% endif %}">{% if r.cpo %}{{ r.cpo|floatformat:3 }} DT{% else %}—{% endif %}</td>
           <td class="num {% if r.profit < 0 %}neg{% else %}pos{% endif %}">{{ r.profit|floatformat:2 }} DT</td>
+          <td class="num ret-cell" title="{% if r.ret_rate is not None %}Taux de perte de {% if r.ret_src == 'page' %}la page (pas assez de commandes de cette pub){% else %}cette pub{% endif %} : {{ r.ret_rate }}% sur {{ r.ret_ref_n }} commandes terminées, créées il y a 5 à 12 jours. Perdues = annulées (sauf rupture), supprimées, injoignables, pas sérieux, retours. Prévu = déjà perdues + commandes encore ouvertes × taux{% if r.ret_known %} + {{ r.ret_known }} retour{{ r.ret_known|pluralize }} déjà connu{{ r.ret_known|pluralize }}{% endif %}.{% else %}Pas assez de commandes terminées (moins de 10) il y a 5 à 12 jours, ni pour cette pub ni pour sa page.{% endif %}">{% if r.ret_rate is not None %}{% if r.ret_expected is not None %}↩ ~{{ r.ret_expected|floatformat:"0" }} <span class="muted">({{ r.ret_rate }}%)</span>{% if r.cost_delivered %}<div class="ret-cpl">≈ {{ r.cost_delivered|floatformat:2 }} DT / livrée</div>{% endif %}{% else %}<span class="muted">{{ r.ret_rate }}%</span>{% endif %}{% if r.ret_src == 'page' %}<div class="muted ret-src">moyenne page</div>{% endif %}{% else %}<span class="muted">—</span>{% endif %}</td>
         </tr>
       {% endfor %}
       </tbody>
