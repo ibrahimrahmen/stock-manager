@@ -28315,8 +28315,11 @@ def ads_offers_dashboard(request):
         else:
             sure = min(n, camp_lost.get(a.id, 0) + camp_bad.get(a.id, 0))
             good = min(n - sure, camp_good.get(a.id, 0))
-        _open = n - sure - good
-        exp = sure + _open * rate
+        # The rate covers an order's WHOLE life (early cancels included), so it
+        # applies to ALL the day's orders — not again to the ones still open
+        # (owner 2026-12-21: 22 cmd × 69 % ≈ 15 lost, not 8 + 14 × 69 %). If
+        # more are already lost, the real count wins; delivered ones stay good.
+        exp = min(max(float(sure), n * rate), float(n - good))
         out["ret_expected"] = round(exp + out["ret_known"], 1)
         _deliv = n - exp
         if _deliv > 0.05 and spend > 0:
