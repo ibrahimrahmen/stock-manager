@@ -27493,13 +27493,15 @@ def _ad_loss_reference(start, tz, camp_by_id, captured_fn, visible_ids):
     import datetime as _dt
     from django.core.cache import cache as _cc
     from .models import Order, DeletedOrder
-    key = "ad_loss_ref:v1:%s" % start.isoformat()
+    key = "ad_loss_ref:v2:%s" % start.isoformat()
     try:
         hit = _cc.get(key)
     except Exception:
         hit = None
-    if isinstance(hit, dict):
-        return {int(k): tuple(v) for k, v in hit.items()}
+    if isinstance(hit, dict) and "ads" in hit:
+        return ({int(k): tuple(v) for k, v in hit["ads"].items()},
+                {(int(k) if k != "None" else None): tuple(v) for k, v in hit["org"].items()})
+    org = {}       # sales_page_id -> [lost, good] of orders WITHOUT an ad (organic)
     _from = timezone.make_aware(
         _dt.datetime.combine(start - _dt.timedelta(days=12), _dt.time(0, 0)), tz)
     _to = timezone.make_aware(
@@ -27527,6 +27529,10 @@ def _ad_loss_reference(start, tz, camp_by_id, captured_fn, visible_ids):
             except Exception:
                 aid = None
         if not aid or aid not in visible_ids:
+            # no ad -> organic, by page (owner 2026-12-21: organic orders
+            # get their OWN return rate in the estimated total profit)
+            _og = org.setdefault(o.sales_page_id, [0, 0])
+            _og[1 if o.status in GOOD else 0] += 1
             continue
         lg = res.setdefault(aid, [0, 0])
         if o.status in GOOD:
@@ -27544,10 +27550,12 @@ def _ad_loss_reference(start, tz, camp_by_id, captured_fn, visible_ids):
         seen.add((aid, d.phone))
         res.setdefault(aid, [0, 0])[0] += 1
     try:
-        _cc.set(key, {str(k): list(v) for k, v in res.items()}, 600)
+        _cc.set(key, {"ads": {str(k): list(v) for k, v in res.items()},
+                      "org": {str(k): list(v) for k, v in org.items()}}, 600)
     except Exception:
         pass
-    return {k: tuple(v) for k, v in res.items()}
+    return ({k: tuple(v) for k, v in res.items()},
+            {k: tuple(v) for k, v in org.items()})
 
 
 @login_required(login_url="/login/")
@@ -27866,6 +27874,7 @@ def ads_offers_dashboard(request):
     _REFUSED_ST = (Order.RETURNING, Order.RETURNED)
 
     camp_valued = defaultdict(list)   # ad_id -> [(order id, net DT)] orders with a value
+    _ad_oids = set()                  # orders that went to a campaign (the rest = organic)
 
     def _mark_day(aid, st):
         if st in _BAD_ST:
@@ -27922,9 +27931,11 @@ def ads_offers_dashboard(request):
                 if (_aid and o.status in _REFUSED_ST
                         and not getattr(o, "exchange_of_id", None)):
                     camp_ret[_aid] += 1
+                    _ad_oids.add(o.id)
                 continue
             _net = (o.total or Decimal("0")) - (o.delivery_fee or Decimal("0"))
             if _aid:
+                _ad_oids.add(o.id)
                 if _lost:
                     _net = Decimal("0")
                     camp_lost[_aid] += 1
@@ -27970,6 +27981,7 @@ def ads_offers_dashboard(request):
                         _rc = None
                     if _rc and _rc in ad_ids_visible:
                         camp_ret[_rc] += 1
+                        _ad_oids.add(o.id)
                 continue
             _net = (o.total or Decimal("0")) - (o.delivery_fee or Decimal("0"))
             _cid = _aid
@@ -27986,6 +27998,7 @@ def ads_offers_dashboard(request):
             elif _cid:
                 _live_buyers.add((_cid, (o.customer.phone or "") if o.customer_id else ""))
             if _cid and _cid in ad_ids_visible:
+                _ad_oids.add(o.id)
                 if o.status != Order.ANNULEE:
                     _mark_day(_cid, o.status)
                     if _net > 0:
@@ -28020,6 +28033,7 @@ def ads_offers_dashboard(request):
             if _cand:
                 break
         if _cand:
+            _ad_oids.add(o.id)
             key = tuple(a.id for a in _cand)
             b = buckets.setdefault(key, {"ads": _cand, "n": 0, "rev": Decimal("0")})
             b["n"] += 1
@@ -28334,7 +28348,7 @@ def ads_offers_dashboard(request):
     # (not « rupture de stock »), supprimée, injoignable, pas sérieux, supprimé
     # Navex, en retour, retourné. Good = livrée, payée. Still open = ignored.
     # Under 10 finished orders -> the average of the ads of the same page box.
-    _ref = _ad_loss_reference(start, _tz, _camp_by_id, _captured_ad, ad_ids_visible)
+    _ref, _org_ref = _ad_loss_reference(start, _tz, _camp_by_id, _captured_ad, ad_ids_visible)
     _box_ref = {}
     for a in ads:
         _l, _g = _ref.get(a.id, (0, 0))
@@ -28475,6 +28489,101 @@ def ads_offers_dashboard(request):
             r["show_id"] = len(_grp) > 1
     if rows_only:
         return _meta_ok, camp_rows
+
+    # ===== PROFIT TOTAL ESTIMÉ (owner 2026-12-21) =====
+    # = Σ every ad (shown or not, 🧪 test campaigns left out): expected
+    #   delivered × (avg sale − avg product cost) − its spend
+    # + organic orders: expected delivered × (avg sale − avg product cost),
+    #   with the ORGANIC return rate of their page.
+    # No rate -> page box, then the whole shop's ad average. A missing buy
+    # price counts as 0 (the card says how many orders).
+    _GOOD_T = (Order.LIVREE, Order.PAYEE)
+    _LOST_T = (Order.ANNULEE, Order.INJOIGNABLE, Order.PAS_SERIEUX,
+               Order.SUPPRIME_NAVEX, Order.RETURNING, Order.RETURNED)
+
+    def _rate_of(lg):
+        return (lg[0] / (lg[0] + lg[1])) if (lg[0] + lg[1]) >= 10 else None
+
+    _sum_l = sum(v[0] for v in _ref.values())
+    _sum_g = sum(v[1] for v in _ref.values())
+    _shop_rate = (_sum_l / (_sum_l + _sum_g)) if (_sum_l + _sum_g) else 0.0
+
+    def _margin(vals, costs):
+        k = Decimal(len(vals))
+        return (sum((v for _, v in vals), Decimal("0"))
+                - sum((costs.get(i, Decimal("0")) for i, _ in vals), Decimal("0"))) / k
+
+    def _deliv(n, sure, good, rate):
+        sure = min(n, sure)
+        good = min(n - sure, good)
+        exp = min(max(float(sure), n * rate), float(n - good))
+        return Decimal(str(round(n - exp, 3)))
+
+    _all_vals = [x for _v in camp_valued.values() for x in _v]
+    _ad_m_avg = _margin(_all_vals, _pcost) if _all_vals else Decimal("0")
+    est_missing = 0
+    est_ads = Decimal("0")
+    for a in ads:
+        if _is_test_ad_name(a.campaign_name):
+            continue
+        n = camp_orders.get(a.id, 0)
+        spend = a.spend or Decimal("0")
+        if n <= 0 and not spend > 0:
+            continue
+        if (n <= 0 or (a.id in barats_camp_ids and a.id not in web_camp_ids)
+                or a.id in meta_fallback):
+            # Meta's own count: those orders are real website orders already
+            # in the organic part below -> only the spend here
+            est_ads -= spend
+            continue
+        rate = _rate_of(_ref.get(a.id, (0, 0)))
+        if rate is None:
+            rate = _rate_of(_box_ref.get(_box_of(a.campaign_name), (0, 0)))
+        if rate is None:
+            rate = _shop_rate
+        d = _deliv(n, camp_lost.get(a.id, 0) + camp_bad.get(a.id, 0),
+                   camp_good.get(a.id, 0), rate)
+        vals = camp_valued.get(a.id) or []
+        est_missing += sum(1 for i, _ in vals if i in _pmissing)
+        est_ads += (_margin(vals, _pcost) if vals else _ad_m_avg) * d - spend
+
+    _org_pages = {}
+    for o in st_orders:
+        if o.id in _ad_oids or getattr(o, "exchange_of_id", None):
+            continue
+        rec = _org_pages.setdefault(o.sales_page_id,
+                                    {"n": 0, "sure": 0, "good": 0, "vals": []})
+        rec["n"] += 1
+        if o.status in _LOST_T:
+            rec["sure"] += 1
+            continue
+        if o.status in _GOOD_T:
+            rec["good"] += 1
+        _nt = (o.total or Decimal("0")) - (o.delivery_fee or Decimal("0"))
+        if _nt > 0:
+            rec["vals"].append((o.id, _nt))
+    try:
+        _ocost, _omissing = _orders_product_cost(
+            {i for r in _org_pages.values() for i, _ in r["vals"]})
+    except Exception:
+        _ocost, _omissing = {}, set()
+    _org_all = [x for r in _org_pages.values() for x in r["vals"]]
+    _org_m_avg = _margin(_org_all, _ocost) if _org_all else _ad_m_avg
+    _org_tot = [sum(v[0] for v in _org_ref.values()), sum(v[1] for v in _org_ref.values())]
+    est_org = Decimal("0")
+    est_org_n = 0
+    for pid, rec in _org_pages.items():
+        rate = _rate_of(_org_ref.get(pid, (0, 0)))
+        if rate is None:
+            rate = _rate_of(_org_tot)
+        if rate is None:
+            rate = _shop_rate
+        d = _deliv(rec["n"], rec["sure"], rec["good"], rate)
+        est_missing += sum(1 for i, _ in rec["vals"] if i in _omissing)
+        est_org += (_margin(rec["vals"], _ocost) if rec["vals"] else _org_m_avg) * d
+        est_org_n += rec["n"]
+    est_total = est_ads + est_org
+
     camp_total_spend = sum((r["spend"] for r in camp_rows), Decimal("0"))
     camp_total_orders = sum(r["orders"] for r in camp_rows)
     camp_total_rev = sum((r["revenue"] for r in camp_rows), Decimal("0"))
@@ -28555,6 +28664,11 @@ def ads_offers_dashboard(request):
     return render(request, "inventory/ads_offers.html", {
         "delivered_count": delivered_count,
         "cost_per_delivered": cost_per_delivered,
+        "est_total": est_total,       # profit total estimé (ads + organic)
+        "est_ads": est_ads,
+        "est_org": est_org,
+        "est_org_n": est_org_n,
+        "est_missing": est_missing,
         "camp_rows": camp_rows,       # NEW: direct per-campaign attribution
         "camp_total_spend": camp_total_spend,
         "camp_total_orders": camp_total_orders,

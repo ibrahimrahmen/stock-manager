@@ -149,6 +149,11 @@ select{background:var(--surface2);color:var(--text);border:0.5px solid var(--bor
       <div class="hvalue cpo">{% if cost_per_delivered %}{{ cost_per_delivered|floatformat:3 }} DT{% else %}—{% endif %}</div>
       <div class="hsub">Dépense pub ÷ commandes livrées + payées</div>
     </div>
+    <div class="hcard" title="Pubs (sauf campagnes test) : commandes livrées prévues × (vente moyenne − coût produit) − dépense pub. Organique : commandes livrées prévues × (vente moyenne − coût produit), avec le taux de retour des commandes sans pub de la page (il y a 5 à 12 jours).">
+      <div class="hlabel">💰 Profit total estimé</div>
+      <div class="hvalue {% if est_total < 0 %}neg{% else %}pos{% endif %}">{{ est_total|floatformat:2 }} DT</div>
+      <div class="hsub">Pubs {{ est_ads|floatformat:0 }} DT + organique {{ est_org|floatformat:0 }} DT ({{ est_org_n }} cmd) · retours déduits · sans tests{% if est_missing %} · <span style="color:var(--amber);">⚠ {{ est_missing }} cmd sans prix d'achat (compté 0)</span>{% endif %}</div>
+    </div>
   </div>
 
   {% if not meta_ok %}<div style="background:var(--red-dim);color:var(--red);border-radius:10px;padding:10px 14px;margin:0 0 12px;font-weight:600;">⚠️ Meta n'a pas répondu : les dépenses ci-dessous sont celles de la dernière mise à jour, pas forcément de cette période. Rechargez dans quelques minutes.</div>{% endif %}
