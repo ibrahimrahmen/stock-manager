@@ -27437,6 +27437,51 @@ def _meta_spend_by_page(start_date, end_date):
     return dict(spend_by_name), dict(count_by_name)
 
 
+def _orders_product_cost(order_ids):
+    """Product cost (buy_price × pieces) of each order, the same way as the
+    Bénéfices page: the order's lines, else the products of its offers.
+    Returns ({order_id: Decimal}, {order_ids with an unknown buy price})."""
+    from collections import defaultdict as _dd
+    from .models import OrderLine as _OL, OrderOffer as _OO, OfferProduct as _OP
+    cost = _dd(lambda: Decimal("0"))
+    missing = set()
+    ids = list(order_ids)
+    if not ids:
+        return {}, set()
+    covered = set()
+    with_lines = set()
+    for l in _OL.objects.filter(order_id__in=ids, product__isnull=False).values(
+            "order_id", "product__buy_price", "quantity",
+            "order_offer_id", "order_offer__quantity"):
+        mult = (l["order_offer__quantity"] or 1) if l["order_offer_id"] else 1
+        bp = l["product__buy_price"] or 0
+        if not bp:
+            missing.add(l["order_id"])
+        cost[l["order_id"]] += Decimal(str(bp)) * ((l["quantity"] or 1) * mult)
+        covered.add(l["order_id"])
+        if l["order_offer_id"]:
+            with_lines.add(l["order_offer_id"])
+    _offers = [o for o in _OO.objects.filter(order_id__in=ids).values(
+        "id", "order_id", "offer_id", "quantity")
+        if o["offer_id"] and o["id"] not in with_lines]
+    if _offers:
+        _opp = _dd(list)
+        for r in _OP.objects.filter(offer_id__in={o["offer_id"] for o in _offers}).values(
+                "offer_id", "product__buy_price", "quantity"):
+            _opp[r["offer_id"]].append((r["product__buy_price"] or 0, r["quantity"] or 1))
+        for o in _offers:
+            pieces = _opp.get(o["offer_id"], [])
+            if not pieces:
+                missing.add(o["order_id"])
+            for bp, q in pieces:
+                if not bp:
+                    missing.add(o["order_id"])
+                cost[o["order_id"]] += Decimal(str(bp)) * (q * (o["quantity"] or 1))
+            covered.add(o["order_id"])
+    missing |= set(ids) - covered      # a value but no product we can price
+    return dict(cost), missing
+
+
 def _ad_loss_reference(start, tz, camp_by_id, captured_fn, visible_ids):
     """RETOUR ANTICIPÉ reference (owner 2026-12-21): for each campaign (Ad pk),
     (lost, good) over its orders created 5 → 12 days before `start`.
@@ -27820,6 +27865,8 @@ def ads_offers_dashboard(request):
     _GOOD_ST = (Order.LIVREE, Order.PAYEE)
     _REFUSED_ST = (Order.RETURNING, Order.RETURNED)
 
+    camp_valued = defaultdict(list)   # ad_id -> [(order id, net DT)] orders with a value
+
     def _mark_day(aid, st):
         if st in _BAD_ST:
             camp_bad[aid] += 1
@@ -27884,6 +27931,8 @@ def ads_offers_dashboard(request):
                 else:
                     _live_buyers.add((_aid, (o.customer.phone or "") if o.customer_id else ""))
                     _mark_day(_aid, o.status)
+                    if _net > 0:
+                        camp_valued[_aid].append((o.id, _net))
                 camp_orders[_aid] += 1
                 camp_rev[_aid] += _net
                 # sent to a test from a campaign WITHOUT « test » in its name =
@@ -27939,6 +27988,8 @@ def ads_offers_dashboard(request):
             if _cid and _cid in ad_ids_visible:
                 if o.status != Order.ANNULEE:
                     _mark_day(_cid, o.status)
+                    if _net > 0:
+                        camp_valued[_cid].append((o.id, _net))
                 camp_orders[_cid] += 1
                 camp_rev[_cid] += _net
                 camp_captured[_cid] += 1
@@ -28292,6 +28343,12 @@ def ads_offers_dashboard(request):
             _bt[0] += _l
             _bt[1] += _g
 
+    try:
+        _pcost, _pmissing = _orders_product_cost(
+            {i for _v in camp_valued.values() for i, _ in _v})
+    except Exception:
+        _pcost, _pmissing = {}, {i for _v in camp_valued.values() for i, _ in _v}
+
     def _retour(a, n, spend, meta_exact, rev=Decimal("0")):
         """The expected-loss figures of one campaign row."""
         out = {"ret_rate": None, "ret_src": "", "ret_expected": None,
@@ -28324,14 +28381,24 @@ def ads_offers_dashboard(request):
         _deliv = n - exp
         if _deliv > 0.05 and spend > 0:
             out["cost_delivered"] = spend / Decimal(str(round(_deliv, 3)))
-        # REVENU ANTICIPÉ (owner 2026-12-21): expected delivered orders × the
-        # average value of this ad's orders that still have one (cancelled /
-        # deleted = 0 DT, left out of the average).
-        _valued = n if meta_exact else n - min(n, camp_lost.get(a.id, 0))
-        if _valued > 0 and rev > 0:
-            _avg = rev / Decimal(_valued)
+        # REVENU ANTICIPÉ (owner 2026-12-21): expected delivered orders ×
+        # (average sale − average product cost), averaged over the ad's orders
+        # whose product is filled in (value > 0). An unknown buy price -> ⚠.
+        _vals = camp_valued.get(a.id, [])
+        if _vals:
+            _k = Decimal(len(_vals))
+            _avg = sum((v for _, v in _vals), Decimal("0")) / _k
+            _cst = sum((_pcost.get(i, Decimal("0")) for i, _ in _vals), Decimal("0")) / _k
+            _d = Decimal(str(round(max(_deliv, 0.0), 3)))
             out["rev_avg"] = _avg
-            out["rev_expected"] = _avg * Decimal(str(round(max(_deliv, 0.0), 3)))
+            out["rev_cost_avg"] = _cst
+            out["rev_gross"] = _avg * _d
+            out["rev_cost"] = _cst * _d
+            out["rev_valued_n"] = len(_vals)
+            if any(i in _pmissing for i, _ in _vals):
+                out["rev_missing_cost"] = True
+            else:
+                out["rev_expected"] = (_avg - _cst) * _d
         return out
 
     for a in ads:
