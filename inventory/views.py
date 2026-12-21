@@ -28395,10 +28395,13 @@ def ads_offers_dashboard(request):
             out["rev_gross"] = _avg * _d
             out["rev_cost"] = _cst * _d
             out["rev_valued_n"] = len(_vals)
+            # ...minus the ad's own spend (owner 2026-12-21: what is LEFT
+            # after the products AND the ad)
+            out["rev_spend"] = spend
             if any(i in _pmissing for i, _ in _vals):
                 out["rev_missing_cost"] = True
             else:
-                out["rev_expected"] = (_avg - _cst) * _d
+                out["rev_expected"] = (_avg - _cst) * _d - spend
         return out
 
     for a in ads:
