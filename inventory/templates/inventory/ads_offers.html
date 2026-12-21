@@ -228,7 +228,7 @@ select{background:var(--surface2);color:var(--text);border:0.5px solid var(--bor
     </div>
     {% if pb.org_orders %}
     <div style="margin-top:12px;padding-top:10px;border-top:0.5px solid var(--border);font-size:13px;">
-      <b>🌱 Organique</b> (sans pub) : <b>{{ pb.org_orders }}</b> commande{{ pb.org_orders|pluralize }} · <b>{{ pb.org_revenue|floatformat:2 }} DT</b>
+      <b>🌱 Organique</b> (sans pub) : <b>{{ pb.org_orders }}</b> commande{{ pb.org_orders|pluralize }} · <b>{{ pb.org_revenue|floatformat:2 }} DT</b>{% if pb.org_est %} · <span title="Commandes livrées prévues ({{ pb.org_est.deliv|floatformat:1 }}, taux de retour des commandes sans pub de cette page : {{ pb.org_est.rate }}%) × (vente moyenne − coût produit). Les annulées et retours du jour comptent comme perdus.">≈ <b class="{% if pb.org_est.est < 0 %}neg{% else %}pos{% endif %}">{{ pb.org_est.est|floatformat:2 }} DT</b> après retours ({{ pb.org_est.rate }}%) et produit ({{ pb.org_est.cost|floatformat:0 }} DT)</span>{% if pb.org_est.missing %} <span style="color:var(--amber);">⚠ {{ pb.org_est.missing }} sans prix d'achat</span>{% endif %}{% endif %}
       <div class="muted" style="margin-top:4px;font-size:12px;line-height:1.6;">
         {% for a in pb.org_articles %}<span class="pill pill-muted" style="margin:2px 4px 2px 0;display:inline-block;">{{ a.name }} ×{{ a.n }}</span>{% endfor %}
       </div>

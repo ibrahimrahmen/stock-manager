@@ -28551,8 +28551,9 @@ def ads_offers_dashboard(request):
     for o in st_orders:
         if o.id in _ad_oids or getattr(o, "exchange_of_id", None):
             continue
-        rec = _org_pages.setdefault(o.sales_page_id,
-                                    {"n": 0, "sure": 0, "good": 0, "vals": []})
+        rec = _org_pages.setdefault(o.sales_page_id, {
+            "n": 0, "sure": 0, "good": 0, "vals": [],
+            "name": ((o.sales_page.name if o.sales_page_id else "") or "Sans page")})
         rec["n"] += 1
         if o.status in _LOST_T:
             rec["sure"] += 1
@@ -28572,6 +28573,7 @@ def ads_offers_dashboard(request):
     _org_tot = [sum(v[0] for v in _org_ref.values()), sum(v[1] for v in _org_ref.values())]
     est_org = Decimal("0")
     est_org_n = 0
+    _org_est_by_name = {}   # page name (lower) -> organic estimate of that page
     for pid, rec in _org_pages.items():
         rate = _rate_of(_org_ref.get(pid, (0, 0)))
         if rate is None:
@@ -28579,9 +28581,22 @@ def ads_offers_dashboard(request):
         if rate is None:
             rate = _shop_rate
         d = _deliv(rec["n"], rec["sure"], rec["good"], rate)
-        est_missing += sum(1 for i, _ in rec["vals"] if i in _omissing)
-        est_org += (_margin(rec["vals"], _ocost) if rec["vals"] else _org_m_avg) * d
+        _miss = sum(1 for i, _ in rec["vals"] if i in _omissing)
+        est_missing += _miss
+        _part = (_margin(rec["vals"], _ocost) if rec["vals"] else _org_m_avg) * d
+        est_org += _part
         est_org_n += rec["n"]
+        # shown on the page box's « 🌱 Organique » line too (owner 2026-12-21)
+        _oe = _org_est_by_name.setdefault(rec["name"].strip().lower(), {
+            "est": Decimal("0"), "rate": None, "deliv": Decimal("0"),
+            "cost": Decimal("0"), "missing": 0})
+        _oe["est"] += _part
+        _oe["deliv"] += d
+        _oe["rate"] = round(rate * 100)
+        _oe["missing"] += _miss
+        if rec["vals"]:
+            _oe["cost"] += (sum((_ocost.get(i, Decimal("0")) for i, _ in rec["vals"]),
+                                Decimal("0")) / Decimal(len(rec["vals"]))) * d
     est_total = est_ads + est_org
 
     camp_total_spend = sum((r["spend"] for r in camp_rows), Decimal("0"))
@@ -28630,6 +28645,7 @@ def ads_offers_dashboard(request):
                 "revenue": Decimal("0"), "campaigns": []}
         _blk["org_orders"] = _rec["n"]
         _blk["org_revenue"] = _rec["rev"]
+        _blk["org_est"] = _org_est_by_name.get(_pk)
         _blk["org_articles"] = [{"name": k, "n": v} for k, v in _rec["art"].most_common(12)]
     # orders of campaigns with no spend in these dates: one line in their box
     for _bx, _ib in _idle.items():
