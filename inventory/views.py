@@ -30850,6 +30850,191 @@ def _rupture_groups(orders, idx):
     return out, plan
 
 
+# ===================== 📍 SUIVI COMMANDE (owner 2026-12-25) =====================
+# Type a customer's number -> every order of that number in our system, with
+# where each product is (still with us / at Navex / delivered / coming back),
+# and the LIVE Navex status of each parcel. Read-only: nothing is changed.
+
+def _track_access(request):
+    if not request.user.is_authenticated:
+        return False
+    if request.user.is_superuser:
+        return True
+    try:
+        return request.user.profile.role != "producer"
+    except Exception:
+        return True
+
+
+_TRACK_UNIT_WHERE = {
+    "in_stock": "🏬 Chez nous (en stock)",
+    "shipped": "🚚 Chez Navex / en livraison",
+    "paid": "✅ Livré et payé",
+    "returned": "🏬 Revenu chez nous",
+    "early_return": "↩ Refusé — en route vers nous",
+    "at_depot": "↩ Au dépôt Navex — à récupérer",
+    "missing": "⚠ Manquant",
+}
+
+
+def _track_where(o):
+    """Where an order's products are, in plain words, from its status."""
+    from .models import Order
+    st = o.status
+    if getattr(o, "waiting_stock_at", None):
+        return "📦 En attente de stock (rupture)"
+    if getattr(o, "sent_to_test_id", None) and st in _RUPTURE_STATUSES:
+        return "🧪 Envoyée au test / production"
+    return {
+        Order.NON_CONFIRMEE: "🏬 Chez nous — pas encore confirmée",
+        Order.CONFIRMEE: "🏬 Chez nous — confirmée, pas encore expédiée",
+        Order.RAPPELER: "🏬 Chez nous — client à rappeler",
+        Order.INJOIGNABLE: "🏬 Chez nous — client injoignable",
+        Order.PAS_SERIEUX: "🏬 Chez nous — pas sérieux",
+        Order.EN_COURS: "🚚 Chez Navex — en livraison",
+        Order.AU_MAGASIN: "🏪 Au magasin / dépôt Navex",
+        Order.RETURNING: "↩ Refusé — en route vers nous",
+        Order.RETURNED: "🏬 Retour reçu chez nous",
+        Order.LIVREE: "✅ Livrée au client",
+        Order.PAYEE: "✅ Livrée et payée",
+        Order.ANNULEE: "✖ Annulée",
+        Order.SUPPRIME_NAVEX: "⚠ Supprimée chez Navex",
+    }.get(st, o.get_status_display())
+
+
+def _track_phone_digits(raw):
+    d = "".join(ch for ch in (raw or "") if ch.isdigit())
+    if d.startswith("216") and len(d) > 8:
+        d = d[3:]
+    return d[-8:] if len(d) >= 8 else d
+
+
+@login_required(login_url="/login/")
+def track_order_page(request):
+    if not _track_access(request):
+        return redirect("home")
+    return render(request, "inventory/track_order.html", {
+        "phone": (request.GET.get("phone") or "").strip()})
+
+
+@login_required(login_url="/login/")
+def api_track_order(request):
+    """GET ?phone= -> the number's orders + scanned pieces + live Navex."""
+    from django.db.models import Q
+    from .models import Order, ShippingOrder, Customer, CustomerHistory
+    if not _track_access(request):
+        return JsonResponse({"status": "error", "message": "Accès refusé."}, status=403)
+    d = _track_phone_digits(request.GET.get("phone"))
+    if len(d) < 8:
+        return JsonResponse({"status": "error",
+                             "message": "Tapez le numéro du client (8 chiffres)."}, status=400)
+    custs = list(Customer.objects.filter(Q(phone__endswith=d) | Q(phone2__endswith=d)))
+    orders = list(Order.objects
+                  .filter(customer__in=custs)
+                  .select_related("customer", "sales_page", "region")
+                  .prefetch_related("lines__product", "lines__variant", "order_offers",
+                                    "shipping_orders__items__unit__variant__product")
+                  .order_by("-created_at")[:30])
+    # parcels Navex knows for this number that are NOT linked to an order here
+    # (older shipments, scanned before the order system)
+    so_extra = list(ShippingOrder.objects
+                    .filter(client_phone__contains=d, order__isnull=True)
+                    .prefetch_related("items__unit__variant__product")
+                    .order_by("-opened_at")[:15])
+
+    # ---- live Navex, ONE call for every parcel ----
+    codes = []
+    for o in orders:
+        for c in (o.bordereau_barcode, getattr(o, "navex_return_barcode", "")):
+            if c and c not in codes:
+                codes.append(c)
+    for so in so_extra:
+        if so.bordereau_barcode and so.bordereau_barcode not in codes:
+            codes.append(so.bordereau_barcode)
+    navex, navex_ok = {}, None
+    if codes:
+        try:
+            navex_ok, navex, _raw = _navex_fetch_many(codes[:60])
+        except Exception:
+            navex_ok, navex = False, {}
+
+    def _nx(code):
+        if not code:
+            return None
+        it = navex.get(code) or {}
+        return {"code": code, "etat": it.get("etat", ""), "motif": it.get("motif", ""),
+                "pre_etat": it.get("pre_etat", ""), "livreur": it.get("livreur", ""),
+                "livreur_tel": it.get("livreur_tel", ""), "found": bool(it),
+                "code_echange": it.get("code_echange", "")}
+
+    def _pieces(so_list):
+        out = []
+        for so in so_list:
+            for it in so.items.all():
+                u = it.unit
+                v = u.variant if u else None
+                out.append({
+                    "barcode": u.barcode if u else "",
+                    "product": (v.product.name if v and v.product_id else ""),
+                    "colour": (v.color_label or v.color_name) if v else "",
+                    "size": u.size if u else "",
+                    "where": _TRACK_UNIT_WHERE.get(u.status if u else "", u.get_status_display() if u else ""),
+                    "bordereau": so.bordereau_barcode,
+                })
+        return out
+
+    res = []
+    for o in orders:
+        arts = []
+        for l in o.lines.all():
+            v = l.variant
+            arts.append({"product": l.product.name if l.product_id else "?",
+                         "colour": (v.color_label or v.color_name) if v else "",
+                         "size": l.size or "", "qty": l.quantity or 1})
+        if not arts:
+            for oo in o.order_offers.all():
+                arts.append({"product": oo.offer_name or "?", "colour": "", "size": "",
+                             "qty": oo.quantity or 1})
+        res.append({
+            "id": o.id,
+            "created": timezone.localtime(o.created_at).strftime("%d/%m/%Y %H:%M") if o.created_at else "",
+            "page": o.sales_page.name if o.sales_page_id else "",
+            "status": o.get_status_display(),
+            "status_code": o.status,
+            "where": _track_where(o),
+            "name": (o.customer.name if o.customer_id else "") or "",
+            "address": ", ".join(x for x in [(o.address or "").strip(), (o.ville or "").strip(),
+                                             (o.region.name if o.region_id else "")] if x),
+            "total": str(o.total or 0),
+            "articles": arts,
+            "pieces": _pieces(o.shipping_orders.all()),
+            "navex": _nx(o.bordereau_barcode),
+            "navex_return": _nx(getattr(o, "navex_return_barcode", "")),
+            "navex_cached": o.navex_last_status or "",
+            "is_exchange": bool(o.exchange_of_id),
+            "note": o.status_note or "",
+            "url": "/sales-orders/%d/" % o.id,
+        })
+    extra = [{"bordereau": so.bordereau_barcode, "status": so.get_status_display(),
+              "opened": timezone.localtime(so.opened_at).strftime("%d/%m/%Y") if so.opened_at else "",
+              "name": so.client_name, "designation": so.navex_designation,
+              "pieces": _pieces([so]), "navex": _nx(so.bordereau_barcode)} for so in so_extra]
+    hist = None
+    try:
+        h = CustomerHistory.objects.filter(phone__endswith=d).first()
+        if h:
+            hist = {"total": h.historic_total, "delivered": h.historic_delivered,
+                    "returned": h.historic_returned}
+    except Exception:
+        hist = None
+    return JsonResponse({
+        "status": "ok", "phone": d,
+        "customer": [{"name": c.name, "phone": c.phone, "phone2": c.phone2} for c in custs],
+        "orders": res, "navex_only": extra, "history": hist,
+        "navex_ok": navex_ok, "navex_asked": len(codes),
+    }, json_dumps_params={"ensure_ascii": False})
+
+
 @login_required(login_url="/login/")
 def rupture_page(request):
     """📦 Rupture: orders waiting for stock, grouped by what to produce again."""

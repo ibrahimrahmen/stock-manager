@@ -240,6 +240,13 @@
       </a>
       {% endif %}
 
+      <!-- SUIVI COMMANDE (all members): number -> orders + live Navex -->
+      <a href="{% url 'track_order_page' %}" class="bubble shipping" style="text-decoration:none;color:inherit;display:block;">
+        <div class="bubble-icon">📍</div>
+        <h2>Suivi commande</h2>
+        <div class="subtitle">Numéro du client → ses commandes et Navex en direct</div>
+      </a>
+
       <!-- TESTING & PRODUCTION (all members) -->
       <a href="{% url 'testing_production_page' %}" class="bubble testprod" style="text-decoration:none;color:inherit;display:block;">
         <div class="bubble-icon">🧪</div>

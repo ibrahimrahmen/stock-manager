@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="fr" data-theme="{{ user_theme }}">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>📍 Suivi commande</title>
+<link href="https://fonts.googleapis.com/css2?family=DM+Serif+Display&family=DM+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0;}
+:root{--bg:#0f0f0d;--surface:#1a1a17;--surface2:#222220;--border:rgba(255,255,255,0.08);--text:#f0ede6;--muted:#8a887f;--green:#4ade9a;--red:#f87171;--blue:#5b9dff;--amber:#f5a623;}
+body{background:var(--bg);font-family:'DM Sans',sans-serif;color:var(--text);min-height:100vh;}
+.topbar{display:flex;justify-content:space-between;align-items:center;padding:18px 24px;border-bottom:0.5px solid var(--border);}
+.brand{font-family:'DM Serif Display',serif;font-size:22px;}
+.userbar a{color:var(--muted);text-decoration:none;font-size:13px;margin-left:12px;}
+.wrap{max-width:980px;margin:0 auto;padding:28px 24px;}
+h1{font-family:'DM Serif Display',serif;font-size:26px;font-weight:400;margin-bottom:4px;}
+.sub{color:var(--muted);font-size:13px;margin-bottom:18px;line-height:1.5;}
+.search{display:flex;gap:10px;margin-bottom:22px;flex-wrap:wrap;}
+.search input{flex:1;min-width:200px;background:var(--surface);border:0.5px solid var(--border);border-radius:10px;color:var(--text);font-family:inherit;font-size:18px;padding:12px 14px;letter-spacing:.06em;}
+.search button{background:rgba(74,222,154,0.14);color:var(--green);border:0.5px solid rgba(74,222,154,0.45);border-radius:10px;padding:0 22px;font-size:15px;font-weight:600;cursor:pointer;font-family:inherit;}
+.card{background:var(--surface);border:0.5px solid var(--border);border-radius:14px;padding:16px 18px;margin-bottom:14px;}
+.head{display:flex;gap:10px;align-items:baseline;flex-wrap:wrap;}
+.oid{font-family:monospace;color:var(--muted);font-size:13px;}
+.oid a{color:var(--blue);text-decoration:none;}
+.st{font-size:12px;font-weight:600;border-radius:8px;padding:2px 8px;background:var(--surface2);}
+.where{font-size:16px;font-weight:600;margin:10px 0 6px;}
+.muted{color:var(--muted);font-size:12px;}
+.total{margin-left:auto;font-weight:600;white-space:nowrap;}
+.arts{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px;}
+.pill{background:var(--surface2);border:0.5px solid var(--border);border-radius:8px;padding:3px 9px;font-size:12px;}
+.nx{margin-top:12px;padding:10px 12px;border-radius:10px;background:rgba(91,157,255,0.08);border:0.5px solid rgba(91,157,255,0.3);font-size:13px;line-height:1.6;}
+.nx b{color:var(--blue);}
+.nx.miss{background:rgba(245,166,35,0.08);border-color:rgba(245,166,35,0.35);}
+table{width:100%;border-collapse:collapse;font-size:12px;margin-top:10px;}
+td,th{padding:6px 8px;border-bottom:0.5px solid var(--border);text-align:left;}
+th{color:var(--muted);font-weight:500;}
+.empty{padding:40px 20px;text-align:center;color:var(--muted);}
+.err{background:rgba(248,113,113,0.12);color:var(--red);border-radius:10px;padding:10px 12px;font-size:13px;margin-bottom:14px;}
+.sum{background:var(--surface);border:0.5px solid var(--border);border-radius:14px;padding:14px 18px;margin-bottom:16px;font-size:14px;line-height:1.6;}
+h2{font-size:15px;margin:22px 0 10px;}
+</style>
+{% include "inventory/_tp_chrome.html" %}
+</head>
+<body>
+<div class="topbar">
+  <div class="brand">Barats</div>
+  <div class="userbar">
+    <a href="/">🏠 Accueil</a>
+    <a href="{% url 'orders_list' %}">Commandes</a>
+  </div>
+</div>
+<div class="wrap">
+  <h1>📍 Suivi commande</h1>
+  <div class="sub">Tapez le numéro du client : vous voyez toutes ses commandes, où se trouve chaque produit, et le statut Navex en direct de chaque colis.</div>
+  <form class="search" id="f">
+    <input id="ph" inputmode="numeric" autocomplete="off" placeholder="ex. 22 123 456" value="{{ phone }}" autofocus>
+    <button type="submit">Chercher</button>
+  </form>
+  <div id="out"></div>
+</div>
+<script>
+const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+function navexBox(nx, cached, label) {
+  if (!nx) return '';
+  if (!nx.found) {
+    return `<div class="nx miss">🚚 <b>Navex</b> · colis ${esc(nx.code)}${label ? ' (' + esc(label) + ')' : ''} — Navex n'a pas répondu pour ce colis${cached ? ' · dernier statut connu : <b>' + esc(cached) + '</b>' : ''}</div>`;
+  }
+  return `<div class="nx">🚚 <b>Navex en direct</b> · colis ${esc(nx.code)}${label ? ' (' + esc(label) + ')' : ''}<br>
+    Statut : <b>${esc(nx.etat || '—')}</b>${nx.motif ? ' · motif : ' + esc(nx.motif) : ''}${nx.pre_etat ? ' · avant : ' + esc(nx.pre_etat) : ''}
+    ${nx.livreur ? '<br>Livreur : ' + esc(nx.livreur) + (nx.livreur_tel ? ' · ' + esc(nx.livreur_tel) : '') : ''}
+    ${nx.code_echange ? '<br>Colis d\'échange : ' + esc(nx.code_echange) : ''}</div>`;
+}
+
+function piecesTable(pieces) {
+  if (!pieces || !pieces.length) return '';
+  return `<table><tr><th>Pièce scannée</th><th>Produit</th><th>Couleur</th><th>Taille</th><th>Où elle est</th></tr>` +
+    pieces.map(p => `<tr><td style="font-family:monospace">${esc(p.barcode)}</td><td>${esc(p.product)}</td><td>${esc(p.colour)}</td><td>${esc(p.size)}</td><td><b>${esc(p.where)}</b></td></tr>`).join('') +
+    `</table>`;
+}
+
+function render(d) {
+  let h = '';
+  const c = d.customer || [];
+  if (c.length || d.history) {
+    h += `<div class="sum">👤 <b>${esc(c.map(x => x.name).filter(Boolean).join(' / ') || 'Client')}</b> · ${esc(c.map(x => x.phone + (x.phone2 ? ' / ' + x.phone2 : '')).join(' · ') || d.phone)}
+      <br><span class="muted">${d.orders.length} commande${d.orders.length > 1 ? 's' : ''} chez nous${d.history ? ' · avant le système : ' + d.history.delivered + ' livrée(s), ' + d.history.returned + ' retour(s)' : ''}</span></div>`;
+  }
+  if (d.navex_asked && d.navex_ok === false) {
+    h += `<div class="err">⚠ Navex ne répond pas en ce moment : le statut affiché est le dernier enregistré.</div>`;
+  }
+  if (!d.orders.length && !d.navex_only.length) {
+    h += `<div class="empty">Aucune commande pour ce numéro.</div>`;
+  }
+  for (const o of d.orders) {
+    h += `<div class="card">
+      <div class="head"><span class="oid"><a href="${esc(o.url)}">#${o.id}</a> · ${esc(o.created)}</span>
+        <span class="st">${esc(o.status)}</span>${o.is_exchange ? '<span class="st">🔁 échange</span>' : ''}
+        <span class="muted">${esc(o.page)}</span><span class="total">${esc(o.total)} DT</span></div>
+      <div class="where">${esc(o.where)}</div>
+      <div class="muted">${esc(o.name)}${o.address ? ' · ' + esc(o.address) : ''}</div>
+      <div class="arts">${o.articles.length ? o.articles.map(a => `<span class="pill">${esc(a.product)}${a.colour ? ' · ' + esc(a.colour) : ''}${a.size ? ' · ' + esc(a.size) : ''}${a.qty > 1 ? ' ×' + a.qty : ''}</span>`).join('') : '<span class="muted">articles pas encore choisis</span>'}</div>
+      ${o.note ? `<div class="muted" style="margin-top:6px;">📝 ${esc(o.note)}</div>` : ''}
+      ${piecesTable(o.pieces)}
+      ${navexBox(o.navex, o.navex_cached, '')}
+      ${navexBox(o.navex_return, '', 'retour échange')}
+    </div>`;
+  }
+  if (d.navex_only.length) {
+    h += `<h2>Colis Navex plus anciens (avant les commandes du système)</h2>`;
+    for (const s of d.navex_only) {
+      h += `<div class="card"><div class="head"><span class="oid">Colis ${esc(s.bordereau)} · ${esc(s.opened)}</span><span class="st">${esc(s.status)}</span><span class="muted">${esc(s.name)}</span></div>
+        ${s.designation ? `<div class="muted" style="margin-top:6px;">${esc(s.designation)}</div>` : ''}
+        ${piecesTable(s.pieces)}${navexBox(s.navex, '', '')}</div>`;
+    }
+  }
+  document.getElementById('out').innerHTML = h;
+}
+
+async function go(e) {
+  if (e) e.preventDefault();
+  const v = document.getElementById('ph').value.trim();
+  if (!v) return;
+  const out = document.getElementById('out');
+  out.innerHTML = '<div class="empty">Recherche… (Navex en direct)</div>';
+  try {
+    const r = await fetch('/api/track-order/?phone=' + encodeURIComponent(v));
+    const d = await r.json();
+    if (d.status !== 'ok') { out.innerHTML = `<div class="err">${esc(d.message || 'Erreur')}</div>`; return; }
+    render(d);
+    history.replaceState(null, '', '?phone=' + encodeURIComponent(d.phone));
+  } catch (err) {
+    out.innerHTML = '<div class="err">Erreur de connexion, réessayez.</div>';
+  }
+}
+document.getElementById('f').addEventListener('submit', go);
+if (document.getElementById('ph').value) go();
+</script>
+</body>
+</html>
