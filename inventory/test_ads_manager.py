@@ -110,10 +110,10 @@ class AdsManagerTests(TestCase):
     def test_lower_asks_amount_converts_dt_and_undo_restores(self):
         self.send(); aid = self.card_id()
         self.tap("11", aid, "lower")
-        self.assertIn("De combien de dollars par jour ? (budget actuel : 10 $/jour)", self.sent[-1]["text"])
+        self.assertIn("Nouveau budget par jour, en dollars ? (actuel : 10 $/jour)", self.sent[-1]["text"])
         self.write("11", "beaucoup")
-        self.assertIn("juste le nombre", self.sent[-1]["text"])
-        self.write("11", "2 $")                      # in the account's currency: 10 - 2 = 8 USD
+        self.assertIn("juste le nouveau budget", self.sent[-1]["text"])
+        self.write("11", "8 $")                      # the NEW budget, in the account's currency
         self.assertIn(("POST", "C1", {"daily_budget": 800}), self.meta)
         self.assertIn("10 $ → 8 $/jour", self.edits[-1]["text"])
         self.tap("22", aid, "undo")
@@ -121,12 +121,12 @@ class AdsManagerTests(TestCase):
 
     def test_lower_too_far_refused_and_adsets_split(self):
         self.send(); aid = self.card_id()
-        self.tap("11", aid, "lower"); self.write("11", "9,5")
+        self.tap("11", aid, "lower"); self.write("11", "0,5")
         self.assertIn("Trop bas", self.sent[-1]["text"])
         self.assertFalse([m for m in self.meta if m[0] == "POST"])
         self.budget = {"adsets": {"data": [{"id": "S1", "daily_budget": "600", "effective_status": "ACTIVE"},
                                            {"id": "S2", "daily_budget": "400", "effective_status": "ACTIVE"}]}}
-        self.tap("11", aid, "lower"); self.write("11", "5")                # 5 USD off 10 USD -> half each
+        self.tap("11", aid, "lower"); self.write("11", "5")                # new 5 USD out of 10 -> half each
         self.assertIn(("POST", "S1", {"daily_budget": 300}), self.meta)
         self.assertIn(("POST", "S2", {"daily_budget": 200}), self.meta)
 
@@ -231,7 +231,7 @@ class AdsManagerQueueTests(AdsManagerTests):
         self.tap("22", self.card_id(), "stop")
         self.assertIn("Converty | Prime", self.cards()[-1]["text"])                  # 25 DT/cmd
         aid = self.card_id()
-        self.tap("11", aid, "lower"); self.write("11", "3")
+        self.tap("11", aid, "lower"); self.write("11", "7")
         self.assertIn("🟢 <b>Fine</b>", self.cards()[-1]["text"])                  # 2 DT/cmd: green, after
         self.tap("22", self.card_id(), "keep")
         self.assertTrue(any("C'est tout" in m["text"] for m in self.sent[-2:]))
@@ -359,7 +359,7 @@ class GreenAdsTests(AdsManagerTests):
         self.assertEqual([b["text"] for b in card["reply_markup"]["inline_keyboard"][0]],
                          ["✅ Laisser", "➕ Augmenter"])
         aid = self.card_id()
-        self.tap("22", aid, "raise"); self.write("22", "2")                    # +2 USD on 10 USD
+        self.tap("22", aid, "raise"); self.write("22", "12")                   # new budget 12 USD
         self.assertIn(("POST", "C5", {"daily_budget": 1200}), self.meta)
         self.assertIn("➕ Budget augmenté par Ibrahim : 10 $ → 12 $/jour", self.edits[-1]["text"])
         self.assertIn("🟢 <b>Good</b>", self.cards()[-1]["text"])               # 2 DT/cmd next
@@ -391,8 +391,8 @@ class EuroAccountTests(AdsManagerTests):
         self.budget = {"daily_budget": "300"}
         self.send(); aid = self.card_id()
         self.tap("11", aid, "lower")
-        self.assertIn("De combien d" + "e euros par jour ? (budget actuel : 3 €/jour)", self.sent[-1]["text"])
-        self.write("11", "0,5")
+        self.assertIn("Nouveau budget par jour, en euros ? (actuel : 3 €/jour)", self.sent[-1]["text"])
+        self.write("11", "2,5")
         self.assertIn(("POST", "C1", {"daily_budget": 250}), self.meta)
         self.assertIn("3 € → 2,5 €/jour", self.edits[-1]["text"])
 
@@ -403,3 +403,36 @@ class EuroAccountTests(AdsManagerTests):
     test_keep_and_strangers = None
     test_meta_refusal_is_shown_not_hidden = None
     test_19h_goes_through_the_ads_bot = None
+
+
+class HandoverTests(AdsManagerQueueTests):
+    """The other person hears who started the day's ads and who finished them."""
+
+    def test_start_and_finish_told_to_the_other(self):
+        self.send()
+        self.tap("22", self.card_id(), "keep", name="Ibrahim")
+        to_owner = [m["text"] for m in self.sent if m["chat_id"] == "11"]
+        self.assertIn("👤 Ibrahim a commencé les pubs du jour.", to_owner)
+        self.assertFalse(any("commencé" in m["text"] for m in self.sent if m["chat_id"] == "22"))
+        self.tap("22", self.card_id(), "stop", name="Ibrahim")
+        self.tap("22", self.card_id(), "keep", name="Ibrahim")
+        self.tap("22", self.card_id(), "keep", name="Ibrahim")
+        self.assertIn("✅ Ibrahim a terminé les pubs du jour.", [m["text"] for m in self.sent if m["chat_id"] == "11"])
+        self.assertIn("✅ C'est tout pour aujourd'hui.", [m["text"] for m in self.sent if m["chat_id"] == "22"])
+        self.assertEqual(sum("commencé" in m["text"] for m in self.sent), 1)      # told once
+
+    def test_wrong_direction_is_refused(self):
+        self.send(); aid = self.card_id()
+        self.tap("11", aid, "lower"); self.write("11", "15")
+        self.assertIn("Pour baisser, écrivez moins que 10 $", self.sent[-1]["text"])
+        self.assertFalse([m for m in self.meta if m[0] == "POST"])
+
+    test_card_shows_three_days_and_buttons_to_both = None
+    test_stop_updates_both_phones_and_undo = None
+    test_lower_asks_amount_converts_dt_and_undo_restores = None
+    test_lower_too_far_refused_and_adsets_split = None
+    test_keep_and_strangers = None
+    test_meta_refusal_is_shown_not_hidden = None
+    test_19h_goes_through_the_ads_bot = None
+    test_one_at_a_time_worst_first = None
+    test_no_next_card_before_an_answer = None

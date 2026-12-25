@@ -279,8 +279,12 @@ def _send_next(qid):
     if not q:
         return
     if not q["cards"]:
+        last = q.get("last_by") or {}
         for chat in q["chats"]:
-            _send(chat, "✅ C'est tout pour aujourd'hui.")
+            if last and str(chat) != last["chat"]:
+                _send(chat, f"✅ {last['who']} a terminé les pubs du jour.")
+            else:
+                _send(chat, "✅ C'est tout pour aujourd'hui.")
         cache.delete("am_queue:" + qid)
         return
     c = q["cards"].pop(0)
@@ -319,11 +323,24 @@ def _send_next(qid):
         _send_next(qid)                             # could not be sent at all: go on
 
 
-def _answered(alert):
-    """This card got its answer: send the next one, once."""
-    if alert.get("queue") and not alert.get("next_sent"):
-        alert["next_sent"] = True
-        threading.Thread(target=_send_next, args=(alert["queue"],), daemon=True).start()
+def _answered(alert, chat="", who=""):
+    """This card got its answer: send the next one, once. The first answer of the
+    day's batch tells the other person who started (owner: « if Ibrahim starts,
+    send me a message »); the last one is reported when the batch ends."""
+    if not alert.get("queue") or alert.get("next_sent"):
+        return
+    alert["next_sent"] = True
+    key = "am_queue:" + alert["queue"]
+    q = cache.get(key)
+    if q and chat:
+        if not q.get("started_by"):
+            q["started_by"] = {"chat": str(chat), "who": who}
+            for other in q["chats"]:
+                if str(other) != str(chat):
+                    _send(other, f"👤 {who} a commencé les pubs du jour.")
+        q["last_by"] = {"chat": str(chat), "who": who}
+        cache.set(key, q, ALERT_TTL)
+    threading.Thread(target=_send_next, args=(alert["queue"],), daemon=True).start()
 
 
 # ------------------------------------------------------------- photo card ---
@@ -505,13 +522,13 @@ def act(aid, action, who, chat):
             if not _ok(r):
                 return _err(r)
             alert.update(state="stopped", undo={"status": "ACTIVE"})
-            _answered(alert)
+            _answered(alert, chat, who)
             _update_cards(aid, alert, f"⛔ Arrêtée par {who} à {now}")
             _log(f"Ads Manager : « {alert['name']} » arrêtée par {who}")
             return "Pub arrêtée"
         if action == "keep" and alert["state"] == "open":
             alert["state"] = "kept"
-            _answered(alert)
+            _answered(alert, chat, who)
             _update_cards(aid, alert, f"✅ Laissée par {who} à {now}")
             return "OK"
         if action in ("lower", "raise") and alert["state"] == "open":
@@ -521,10 +538,10 @@ def act(aid, action, who, chat):
                         else _err({"error": {"message": b.get("error") or "budget introuvable"}}))
             code = currency(acc)
             cache.set("am_wait:" + str(chat), {"aid": aid, "mode": action}, WAIT_TTL)
-            _send(chat, f"De combien de {CURRENCIES.get(code, (code,))[0]} par jour ? "
-                        f"(budget actuel : {_money(b['cents'] / 100, code)}/jour)\n"
+            _send(chat, f"Nouveau budget par jour, en {CURRENCIES.get(code, (code,))[0]} ? "
+                        f"(actuel : {_money(b['cents'] / 100, code)}/jour)\n"
                         f"*{alert['name']}*", force_reply=True)
-            return "Écrivez le montant"
+            return "Écrivez le nouveau budget"
         if action == "undo" and alert["state"] in ("stopped", "lowered", "raised"):
             undo = alert["undo"] or {}
             if "status" in undo:
@@ -546,10 +563,10 @@ def act(aid, action, who, chat):
         cache.delete("am_lock:" + aid)
 
 
-def lower(aid, amount, who, raise_it=False):
-    """Lower (or, for a green ad, raise) the daily budget by `amount`, in the ad
-    account's own currency (owner: « if dollars say dollar, if euro say euro »).
-    Returns the answer for the person."""
+def lower(aid, amount, who, raise_it=False, chat=""):
+    """Set the daily budget TO `amount` (owner: « how much it will become », not
+    by how much), in the ad account's own currency. Lower for a red ad, raise for
+    a green one. Returns the answer for the person."""
     alert = cache.get("am_alert:" + aid)
     if not alert or alert["state"] != "open":
         return "Cette pub a déjà été traitée."
@@ -558,7 +575,12 @@ def lower(aid, amount, who, raise_it=False):
     if b["level"] not in ("campaign", "adsets") or not b["cents"]:
         return "Je ne trouve pas son budget par jour : changez-le dans Ads Manager."
     code = currency(acc)
-    new_total = b["cents"] + (1 if raise_it else -1) * round(amount * 100)
+    new_total = round(amount * 100)
+    now_money = _money(b["cents"] / 100, code)
+    if raise_it and new_total <= b["cents"]:
+        return f"Pour augmenter, écrivez plus que {now_money} (le budget actuel)."
+    if not raise_it and new_total >= b["cents"]:
+        return f"Pour baisser, écrivez moins que {now_money} (le budget actuel)."
     if new_total < 100:
         return (f"Trop bas : le budget est de {_money(b['cents'] / 100, code)}/jour et Meta demande au "
                 f"moins {_money(1, code)}/jour. Arrêtez plutôt la pub.")
@@ -574,7 +596,7 @@ def lower(aid, amount, who, raise_it=False):
             return _err(r)
         done.append(obj)
     alert.update(state="raised" if raise_it else "lowered", undo={"budgets": b["items"]})
-    _answered(alert)
+    _answered(alert, chat, who)
     old, new = _money(b["cents"] / 100, code), _money(sum(c for _o, c in changes) / 100, code)
     _update_cards(aid, alert, f"{'➕ Budget augmenté' if raise_it else '➖ Budget baissé'} par {who} : "
                               f"{old} → {new}/jour ({timezone.localtime():%H:%M})")
@@ -630,10 +652,10 @@ def _on_message(chat, text, who):
     amount = _amount(text)
     if wait and amount:
         cache.delete("am_wait:" + chat)
-        _send(chat, lower(wait["aid"], amount, who, raise_it=wait["mode"] == "raise")
+        _send(chat, lower(wait["aid"], amount, who, raise_it=wait["mode"] == "raise", chat=chat)
               if amount > 0 else "Montant invalide.")
     elif wait:
-        _send(chat, "Écrivez juste le nombre, par exemple : 5", force_reply=True)
+        _send(chat, "Écrivez juste le nouveau budget, par exemple : 8", force_reply=True)
     elif text.strip().lower().strip("!?. ") in ADS_WORDS:
         number = _who(chat)
         if not send_cards([number]):
