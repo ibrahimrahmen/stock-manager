@@ -1500,12 +1500,15 @@ class UserProfile(models.Model):
     OFFICE   = "office"
     MESSAGES = "messages"
     PRODUCER = "producer"
+    # Sees ONLY the products (read-only) + 📍 Suivi commande (owner 2026-12-25)
+    PRODUCTS_TRACK = "products_track"
 
     ROLE_CHOICES = [
         (SHIPPING, "Shipping"),
         (OFFICE,   "Office"),
         (MESSAGES, "Messages Team"),
         (PRODUCER, "Producteur (Testing & Production)"),
+        (PRODUCTS_TRACK, "Produits + Suivi commande"),
     ]
 
     # UI theme preferences

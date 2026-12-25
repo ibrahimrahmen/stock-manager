@@ -57,6 +57,33 @@ PRODUCER_ALLOWED_PREFIXES = (
 )
 
 
+# « Produits + Suivi commande » (owner 2026-12-25): the products pages (view
+# only — stock corrections, flags, labels are /api/... and stay blocked) and
+# 📍 Suivi commande. Everything else -> the bubble page.
+PRODUCTS_TRACK_ALLOWED_PREFIXES = (
+    "/products/",             # mes produits + product detail
+    "/unit/",                 # a piece's history (barcode click)
+    "/search/",
+    "/api/search/",
+    "/suivi-commande/",
+    "/api/track-order/",
+    "/api/user/theme/",
+    "/force-password/",
+    "/login/",
+    "/logout/",
+    "/static/",
+    "/media/",
+    "/favicon.ico",
+)
+
+
+def _products_track_allowed(path):
+    """Return True if a « Produits + Suivi commande » user may visit this path."""
+    if path == "/":
+        return True
+    return any(path.startswith(p) for p in PRODUCTS_TRACK_ALLOWED_PREFIXES)
+
+
 def _producer_allowed(path):
     """Return True if a Producteur may visit this path."""
     for prefix in PRODUCER_ALLOWED_PREFIXES:
@@ -150,5 +177,9 @@ class RoleAccessMiddleware:
         if role == "producer":
             if not _producer_allowed(request.path):
                 return redirect("testing_production_page")
+
+        if role == "products_track":
+            if not _products_track_allowed(request.path):
+                return redirect("home")
 
         return self.get_response(request)

@@ -208,6 +208,20 @@
 
     <div class="bubbles">
 
+      {% if role == "products_track" %}
+      <!-- « Produits + Suivi commande » role: only these two -->
+      <a href="{% url 'products_list' %}" class="bubble office" style="text-decoration:none;color:inherit;display:block;">
+        <div class="bubble-icon">👕</div>
+        <h2>Produits</h2>
+        <div class="subtitle">Stock par couleur et taille</div>
+      </a>
+      <a href="{% url 'track_order_page' %}" class="bubble shipping" style="text-decoration:none;color:inherit;display:block;">
+        <div class="bubble-icon">📍</div>
+        <h2>Suivi commande</h2>
+        <div class="subtitle">Numéro du client → ses commandes et Navex en direct</div>
+      </a>
+      {% else %}
+
       {% if not is_messages_team %}
       <!-- SHIPPING -->
       <a href="{% url 'dashboard' %}?view=shipping" class="bubble shipping" style="text-decoration:none;color:inherit;display:block;">
@@ -274,6 +288,7 @@
         <div class="subtitle">Clés, tokens &amp; intégrations</div>
       </a>
       {% endif %}
+      {% endif %}{# end of: not « Produits + Suivi commande » #}
 
     </div>
   </div>
