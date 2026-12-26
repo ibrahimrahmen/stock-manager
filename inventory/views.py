@@ -4631,13 +4631,48 @@ _REAL_PHOTO_RE = _re_wc.compile(
     r"7a9i9i\w*|haqi9i\w*|haqiqi\w*|vrai\w*)|vraie?s?\s+photos?|"
     r"(ab3a?th?|b3a?th?|tab3a?th?|ab3a?t|tab3al)\w*\s+(\w+\s+)?(photo|taswir\w*|tswir\w*|"
     r"video|vd)|ابعث\S*\s+(\S+\s+)?(تصو|صور|فيديو)|"
-    r"(صور|تصوير|تصويرة|تصورة)\S*\s+حقيقي|خليني\s+نشوف|ورّ?يني|ورّ?يلي")
+    r"(صور|تصوير|تصويرة|تصورة)\S*\s+حقيقي|خليني\s+نشوف|ورّ?يني|ورّ?يلي|"
+    # Nâssrre Dine 2026-12-27: « Blhi wrini tswirtha fe réel », « Tnjm twriheli fe
+    # réelle » -> words between photo and « réel », and « fe réel(le) » (a bare
+    # « warini » stays a browse request: « warini des pulls » -> carousel)
+    r"(photo|foto|taswir\w*|tswir\w*|swir\w*|video|vd)\s+(\S+\s+){0,2}"
+    r"(r[ée]e?ll?e?s?|riell?|real|7a9i9i\w*|haqi9i\w*|vrai\w*)(?![a-z])|"
+    r"(?<![a-z])fe?\s*r[ée]e?ll?e?s?(?![a-z])")
 
 
 def _asks_real_photo(text):
     """« Brabi n7eb 3la photo réel », « ابعثلي تصورا… خليني نشوفه » (Noussa,
     Rayen 2026-12-16) -> he wants a REAL photo: the team sends one."""
     return bool(_REAL_PHOTO_RE.search(" ".join((text or "").lower().split())))
+
+
+def _real_photo_insist_reply(lang):
+    """Owner's words (2026-12-27): when he insists on a real photo."""
+    if lang == "fr":
+        return "La photo est déjà réelle 🤍 et vous pouvez vérifier le colis avant de payer."
+    if lang == "ar":
+        return "التصويرة ديجا حقيقية 🤍 وتنجم تشوف الكولي قبل ما تخلص."
+    return "El taswira déjà réelle 🤍 w tnajem tchouf el colis 9bal ma t5alles."
+
+
+def _real_photo_insists(conv, current_text=""):
+    """He already asked a real photo earlier, or we already answered one
+    (« tawa nab3athoulek taswira » / « el quality mte3na top »)."""
+    try:
+        cur = " ".join((current_text or "").split())
+        asked = 0
+        for m in (getattr(conv, "messages", None) or []):
+            t = " ".join((m.get("text") or "").split())
+            if m.get("from") == "user" and t and t != cur and _asks_real_photo(t):
+                asked += 1
+            elif m.get("from") == "page":
+                lo = t.lower()
+                if ("nab3athoulek taswira" in lo or "vraie photo tout de suite" in lo
+                        or "نبعثولك تصويرة" in t or "quality mte3na top" in lo):
+                    asked += 1
+        return asked > 0
+    except Exception:
+        return False
 
 
 def _real_photo_reply(lang):
@@ -39654,6 +39689,14 @@ def api_messenger_webhook(request):
                                                 "« %s » — envoyez-lui une photo réelle."
                                                 % _wt[:160])
                                     _wc_ans = _real_photo_reply(_lang)
+                                    # he INSISTS (asked before / we already
+                                    # promised a photo) -> the owner's line
+                                    # (2026-12-27): « déjà réelle w tnajem
+                                    # tchouf 9bal ma t5alles » — once, never twice
+                                    if _real_photo_insists(conv, _wt):
+                                        _rpi = _real_photo_insist_reply(_lang)
+                                        _wc_ans = ("" if _already_sent_reply(
+                                            conv.messages or [], _rpi) else _rpi)
                                     _wc_done = True
                                 elif (getattr(conv, "pending_order_id", None)
                                       and conv.auto_replied
