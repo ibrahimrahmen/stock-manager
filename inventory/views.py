@@ -5640,6 +5640,26 @@ _OPEN_BEFORE_PAY_REPLY = ("Bettabi3a 🤍 tnajem the7el w tchouf colis mte3ek 9b
                           "ma tkhalles, w ken ma3jbekch ma tekhdhouch.")
 
 
+_TRY_ON_RE = _re_wc.compile(
+    r"(?<![a-z])(ne?kis+(?:eha|ha|ou|o|ih|ah)?|n9is+(?:eha|ha|ou)?|nqis+(?:ha)?|"
+    r"njar+a?b+(?:ha|ou)?|essa[iy]\w*)(?![a-z])")
+_TRY_ON_AR = ("نقيس", "نقيسها", "نقيسو", "نجرب", "نجربها", "نجربو")
+_TRY_ON_REPLY = {
+    "tn": ("Tnajem t7el el colis w tchouf el produit 9bal ma tkhalles 🤍 ama ma "
+           "tnajemch tkisou 9odem el livreur. W ken el taille ma jatekch, nbadloulek 🤍"),
+    "fr": ("Vous pouvez ouvrir le colis et vérifier l'article avant de payer 🤍 mais pas "
+           "l'essayer devant le livreur. Si la taille ne va pas, on vous l'échange 🤍"),
+    "ar": ("تنجم تحل الكولي وتشوف المنتوج قبل ما تخلص 🤍 أما ما تنجمش تقيسو قدام "
+           "الليفرور. وكان القياس ما جاكش نبدلولك 🤍"),
+}
+
+
+def _is_try_on(low):
+    """« Nejem nekiseha ? », « n9isha 9bal ? », « je peux l'essayer ? », « نقيسها »."""
+    low = (low or "").lower()
+    return bool(_TRY_ON_RE.search(low)) or any(k in low for k in _TRY_ON_AR)
+
+
 def _faq_answer(text, conv=None):
     """Return a canned answer for a common question, or '' if none matches.
 
@@ -5650,6 +5670,13 @@ def _faq_answer(text, conv=None):
     low = (text or "").lower()
     if not low:
         return ""
+    # TRY IT ON? (owner's rule 2026-12-27, Sabri Ben Mrad « Nejem nekiseha ? »):
+    # open + look before paying, NOT try it on in front of the delivery man;
+    # wrong size -> exchange. Before the open-before-pay line (it would match
+    # « nkisha 9bal ma nkhalles » too).
+    if _is_try_on(low):
+        _lt = _customer_lang(conv) if conv is not None else "tn"
+        return _TRY_ON_REPLY.get(_lt, _TRY_ON_REPLY["tn"])
     # OPEN-BEFORE-PAYING reassurance BEFORE everything else — it's a very common
     # worry and was getting misrouted to the delivery date on odd spellings.
     if _is_open_before_pay(low):
@@ -7728,7 +7755,8 @@ BOT_SYSTEM_PROMPT_AR = (
     "- DÉCOR MOUCH FEL OFFRE: 7wayej décor fel taswira (claquette, cintre, "
     "carte) mch mel produit — MA TZIDHOMCH fel commande.\n"
     "- TETFA9ED 9BAL EL5ALS: ei — Barats boutique en ligne, khlas 3and "
-    "el istilem, w el 7arif ynajjem y7el w yetfa9ed el colis 9bal ma y5ales.\n"
+    "el istilem, w el 7arif ynajjem y7el w yetfa9ed el colis 9bal ma y5ales. "
+    "AMA MA YNAJJEMCH YKISOU 9odem el livreur; ken el taille ma jatouch, nbadloulou.\n"
     "- KÉN 3ANDEK noumrou (8 chiffres) + adresse + mntej: 9oll 'wselna tolbek, "
     "el equipe bech tkalmek 3al confirmation' w kammel.\n\n"
 
@@ -18073,7 +18101,8 @@ def _ai_fallback_brain(conv, page=None, model=None, free=False, full=False,
     system = (
         "Tu es le RESPONSABLE DES VENTES de Barats, une boutique tunisienne de "
         "vêtements en ligne (paiement à la livraison partout en Tunisie, livraison "
-        "7 DT, le client peut OUVRIR et VÉRIFIER le colis avant de payer). "
+        "7 DT, le client peut OUVRIR et VÉRIFIER le colis avant de payer — mais PAS "
+        "l'ESSAYER devant le livreur ; taille qui ne va pas = échange). "
         "TON DE MARQUE : ne dis JAMAIS « ma3lich » / « ma3lish » — dis toujours "
         "« mech mochkol » (مش مشكل = pas de problème). "
         "OBJECTIF : accueillir chaleureusement et amener le client à passer "
