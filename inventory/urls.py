@@ -1,6 +1,7 @@
 from django.urls import path
 from . import views
 from . import converty
+from . import wallcheck
 from . import unifunl_commerce
 from . import ai_office_views
 from . import ads_manager, salma_telegram
@@ -280,6 +281,13 @@ urlpatterns = [
     path("api/reel-book-backfill/", views.api_reel_book_backfill, name="api_reel_book_backfill"),
     path("api/send-carousel/<int:pk>/", views.api_send_carousel, name="api_send_carousel"),
     path("api/clean-media-attr/", views.api_clean_media_attr, name="api_clean_media_attr"),
+    # 🔎 Hourly wall check by a cloud Claude agent — owner 2026-12-27
+    path("api/wallcheck/feed/", wallcheck.api_wallcheck_feed, name="api_wallcheck_feed"),
+    path("api/wallcheck/report/", wallcheck.api_wallcheck_report, name="api_wallcheck_report"),
+    path("wall-check/", wallcheck.wallcheck_page, name="wallcheck_page"),
+    path("wall-check/d/<str:stamp>/<str:n>/<str:choice>/<str:sig>/", wallcheck.wallcheck_decide,
+         name="wallcheck_decide"),
+    path("wall-check/<str:stamp>/", wallcheck.wallcheck_page, name="wallcheck_report_page"),
     # 🧾 Coût de production (financier) — owner 2026-12-26
     path("cout-production/", views.prodcost_page, name="prodcost_page"),
     path("cout-production/<int:pk>/", views.prodcost_detail, name="prodcost_detail"),
