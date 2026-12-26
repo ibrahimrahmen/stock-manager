@@ -16544,6 +16544,14 @@ def _thread_msg_flag(m):
                 or "répondu à une publicité" in txt
                 or "répondu à une publication" in txt
                 or "Voir la publication" in txt
+                # Meta's own AI agent handing the chat over (Khalil Belabaith
+                # 2026-12-26: « prix » unanswered — luna saw « the team
+                # already answered » in this note)
+                or "transferred this chat" in txt
+                or "AI agent" in txt
+                or "agent IA" in txt
+                or "a transféré cette discussion" in txt
+                or "a transféré la conversation" in txt
                 or "répondu à votre message" in txt
                 or "prospect" in txt.lower()
                 or "a transféré un message" in txt):
