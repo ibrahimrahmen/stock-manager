@@ -1531,6 +1531,10 @@ def _price_agent_trace_raw(conv, page, allow_vision=True, allow_photo_tiers=True
             except Exception:
                 _ptf = None
             _real = _test_real_offer(_ptf) if _ptf is not None else None
+            if _real is None and _ptf is not None:
+                # another page's test: this page's own product wins (veste
+                # cachemire 99 Handsome vs Veste Cachemire ZR 69 Barats)
+                _real = _page_twin_offer_for_test(_ptf, conv, page)
             if _real is not None:
                 # the test is a REAL product now (« Produit lié ») -> its price
                 offer, by = _real, "fingerprint"
@@ -1617,6 +1621,8 @@ def _price_agent_trace_raw(conv, page, allow_vision=True, allow_photo_tiers=True
                         except Exception:
                             _ptv = None
                         _realv = _test_real_offer(_ptv) if _ptv is not None else None
+                        if _realv is None and _ptv is not None:
+                            _realv = _page_twin_offer_for_test(_ptv, conv, page)
                         if _realv is not None:
                             # test now sold as a real product -> its price
                             offer, by = _realv, "vision"
@@ -3754,6 +3760,16 @@ def _delayed_price_autoreply(conv_id, page_id, sender_id, platform=""):
                             return
                     except Exception:
                         pass
+                    # Last guard: the very same price line was already sent (Atef
+                    # 2026-12-26 asked about the PANTS and got the veste price
+                    # twice) -> luna libre answers his new message instead.
+                    try:
+                        if _already_sent_reply(_c.messages or [], _ans):
+                            _delayed_brain_autoreply(conv_id, page_id, sender_id,
+                                                     platform, free=True, delay=0)
+                            return
+                    except Exception:
+                        pass
                     if _messenger_send_text(page_id, sender_id, _ans, platform):
                         mm = _c.messages or []
                         mm.append({"from": "page", "text": _ans, "ts": "",
@@ -4170,6 +4186,29 @@ def _delayed_brain_autoreply(conv_id, page_id, sender_id, platform="", free=Fals
                         k in _rp for k in _PHONE_ASK_WORDS)
             except Exception:
                 _ask_phone = False
+            # Order in progress but NO order yet (wall check 2026-12-26,
+            # Ilhaytem: size sent, then nothing — luna left « commande en
+            # cours »): send the fixed line asking ONLY what's still missing,
+            # unless that exact line was already sent or someone answered.
+            if (_br and _br.get("wants_order") and not _br.get("needs_human")
+                    and not _ask_phone
+                    and not getattr(_c, "pending_order_id", None)):
+                try:
+                    _ol = (_order_agent_line(_c) or "").strip()
+                    _c.refresh_from_db(fields=["messages"])
+                    _mo = _c.messages or []
+                    if (_ol and not _already_sent_reply(_mo, _ol)
+                            and not _answered_after(_mo, _latest_client_index(_mo))):
+                        if _messenger_send_text(page_id, sender_id, _ol, platform):
+                            _mo.append({"from": "page", "text": _ol, "ts": "",
+                                        "mid": "", "addr_followup": True})
+                            _c.messages = _mo
+                            _c.save(update_fields=["messages", "updated_at"])
+                            _brain_outcome(conv_id, "commande en cours → luna demande "
+                                           "ce qui manque : %s" % _ol[:100])
+                            return
+                except Exception:
+                    pass
             if _br and (_br.get("needs_human")
                         or (_br.get("wants_order") and not _ask_phone)):
                 _brain_outcome(conv_id, "laissé au mur : %s — %s" % (
@@ -4255,11 +4294,36 @@ def _delayed_brain_autoreply(conv_id, page_id, sender_id, platform="", free=Fals
                     _brain_outcome(conv_id, "pas envoyé : déjà répondu entre-temps")
                     return
                 if _already_sent_reply(_m2, _ans):
-                    _brain_outcome(conv_id, "laissé au mur : luna allait répéter "
-                                   "une phrase déjà envoyée — %s" % _ans[:120])
-                    _open_team_task(conv_id, "repeat",
-                                    summary=(_br or {}).get("summary") or "")
-                    return
+                    # one more try: luna re-reads everything, told NOT to repeat
+                    # that line, and answers the customer's last message
+                    _ans2 = ""
+                    try:
+                        _br2 = _ai_fallback_brain(_c, page=_pg, free=free,
+                                                  full=True, avoid=[_ans])
+                    except Exception:
+                        _br2 = None
+                    if (_br2 and not _br2.get("error")
+                            and not _br2.get("needs_human")
+                            and not _br2.get("wants_order")):
+                        _ans2 = (_br2.get("reply") or "").strip()
+                        _l2a = _ans2.lower()
+                        if any(k in _l2a for k in ("ab3athelna", "ab3thelna",
+                                                   "envoyez-nous", "envoyez nous")) \
+                                or "ابعثلنا" in _ans2:
+                            _ans2 = ""   # never a second order-ask
+                    if _ans2 and not _already_sent_reply(_m2, _ans2):
+                        _brain_outcome(conv_id, "réponse déjà envoyée → luna a relu "
+                                       "et répond à la dernière question")
+                        _ans = _ans2
+                        _br = _br2
+                    else:
+                        _brain_outcome(conv_id, "laissé au mur : luna allait répéter "
+                                       "une phrase déjà envoyée — %s" % _ans[:120])
+                        _open_team_task(conv_id, "repeat",
+                                        summary=((_br2 or {}).get("summary")
+                                                 or (_br or {}).get("summary") or ""),
+                                        suggestion=((_br2 or {}).get("reply") or ""))
+                        return
                 # Never tell the customer he's WRONG about his own photo /
                 # product (Aziz Moumni 2026-12-16: « La, hedhi veste Ferrari,
                 # moch pull w pantalon » twice -> he cancelled). The team looks.
@@ -5730,6 +5794,45 @@ def _test_real_offer(pt):
         return None
 
 
+def _page_twin_offer_for_test(pt, conv=None, page=None):
+    """The OFFER this chat's page sells under its own name when a photo matched
+    the test sheet of ANOTHER page, or None. Wall check 2026-12-26 (Hatem,
+    Naama — Barats): the photo matched Handsome Collection's test « veste
+    cachemire » (99 DT) while Barats sells the same jacket as « Veste
+    Cachemire ZR » 69 DT → told 99 + 7 = 106. Rule: a test of another page
+    loses to an active offer of THIS page whose name holds every word of the
+    test's name (the chat's ad offer first). Never raises."""
+    from .models import Offer
+    try:
+        sp_test = getattr(pt, "sales_page_id", None)
+        here = getattr(page, "id", None) if page is not None else None
+        if here is None and conv is not None:
+            here = MESSENGER_PAGE_TO_SALESPAGE.get(
+                str(getattr(conv, "page_id", "") or ""), MESSENGER_DEFAULT_SALESPAGE)
+        if not sp_test or not here or int(sp_test) == int(here):
+            return None
+        words = [w for w in _norm_match_tokens(pt.name) if w != "test" and len(w) >= 3]
+        if not words:
+            return None
+
+        def _fits(o):
+            toks = set(_norm_match_tokens(o.name))
+            return all(w in toks for w in words)
+        if conv is not None:
+            for _fn in (_linked_offer_for_conv, _ad_offer_for_conv):
+                try:
+                    o = _fn(conv)
+                except Exception:
+                    o = None
+                if o is not None and getattr(o, "is_active", True) and _fits(o):
+                    return o
+        cands = [o for o in Offer.objects.filter(is_active=True, sales_pages__id=here)
+                 .distinct() if _fits(o)]
+        return cands[0] if len(cands) == 1 else None
+    except Exception:
+        return None
+
+
 def _test_name_in_stock(name):
     """True when an active Offer with this test's name has units IN STOCK — the
     test has become a real product (stock arrived) even if the team hasn't moved
@@ -6035,6 +6138,8 @@ def _conv_test_product(conv, order=None):
     if _idf:
         for pt in tests:
             if (pt.name or "").strip().lower() == _idf:
+                if _page_twin_offer_for_test(pt, conv) is not None:
+                    return None  # this page sells it as a real product
                 return pt
     # 3) the ad's photo = the test's Facebook post photo
     _fb = {}
@@ -17701,7 +17806,8 @@ _BRAIN_FREE_RULES = (
 )
 
 
-def _ai_fallback_brain(conv, page=None, model=None, free=False, full=False):
+def _ai_fallback_brain(conv, page=None, model=None, free=False, full=False,
+                       avoid=None):
     """SMART FALLBACK — the one genuinely 'AI' responder. Meant to run ONLY on
     messages the free keyword decider could not classify (other / exchange /
     product). It reads the recent conversation and returns:
@@ -17747,6 +17853,18 @@ def _ai_fallback_brain(conv, page=None, model=None, free=False, full=False):
                       "résumé complet pour l'équipe.)\n" + transcript)
     if not transcript:
         return {}
+    # Second try after the repeat guard (wall check 2026-12-26: Ala « so it
+    # arrives in 2 weeks? explain so I order », Wafa « which size for my son? »
+    # got silence because luna's only idea was a line ALREADY sent).
+    _av = [" ".join(str(a).split())[:200] for a in (avoid or []) if str(a or "").strip()]
+    if _av:
+        transcript += (
+            "\n\n(ATTENTION : ta première idée de réponse était « %s » mais cette "
+            "phrase est DÉJÀ envoyée au client — ne la renvoie pas, et ne redemande "
+            "pas taille / adresse / numéro. Réponds précisément à la DERNIÈRE "
+            "question ou au dernier message du client, avec une phrase différente. "
+            "Si tu ne peux pas y répondre sûrement : needs_human=true.)"
+            % " / ".join(_av))
     system = (
         "Tu es le RESPONSABLE DES VENTES de Barats, une boutique tunisienne de "
         "vêtements en ligne (paiement à la livraison partout en Tunisie, livraison "
@@ -18391,7 +18509,11 @@ def _brain_new_demand(conv, existing_note=""):
         "ajoutent-ils une NOUVELLE demande spéciale pour sa commande — heure ou jour "
         "de livraison (« a partir mn 15:30 », « ba3d el 3asr », « nhar el sebt »), "
         "« appelez-moi après… », un détail d'adresse, une préférence, une demande "
-        "à transmettre ? Un simple « ok », « merci », une question, ou une info déjà "
+        "à transmettre, OU une TAILLE / COULEUR / MODÈLE choisi ou changé pour sa "
+        "commande (« Noir », « Tay L », « XXL », « hedhi fel noir ») — écris-la "
+        "alors comme « Taille souhaitée : L » / « Couleur souhaitée : noir » "
+        "(wall check 2026-12-26 : « Noir » et « Tay L » après la commande restaient "
+        "sans réponse) ? Un simple « ok », « merci », une question, ou une info déjà "
         "dans la note = PAS nouvelle. N'invente rien. Tunisien : « l3achiya / "
         "aacheya / العشية » = l'APRÈS-MIDI (pas le soir) ; « sbe7 / الصباح » = le "
         "matin ; « lil / الليل » = le soir ; « mzeya / مزية » = s'il vous plaît "
@@ -30935,7 +31057,8 @@ def _prodcost_row(pt, total=None, n_inv=None):
         n_inv = pt.invoice_shares.count()
     pieces = pt.pieces_count()
     src = pt.pieces_source()
-    cpp = round(total / pieces, 3) if pieces else None
+    # no invoice yet -> « — », not « 0,000 DT » (seen live 2026-12-26)
+    cpp = round(total / pieces, 3) if (pieces and total > 0) else None
     status = pt.cost_status(cpp=cpp, has_invoices=bool(n_inv))
     pids = pt._linked_product_ids()
     linked = list(Product.objects.filter(id__in=pids).order_by("id")) if pids else []
