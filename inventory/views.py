@@ -1508,7 +1508,16 @@ def _price_agent_trace_raw(conv, page, allow_vision=True, allow_photo_tiers=True
             _img_ts = [_parse_msg_ts(_mf.get("ts")) for _mf in _msgs_f
                        if _mf.get("from") == "user"
                        and [u for u in (_mf.get("images") or []) if u and u != "local"]]
-            if (_ref_ts is not None and _img_ts
+            # ...but only when NO text came from him before that image: Alaa
+            # Mohsni 2026-12-27 wrote « Aslema », « Merci brabi xxl », THEN sent a
+            # screenshot of our website (POLO TRICOTAGE LAINE) 6 s after Meta's
+            # late referral -> taken for the Icy Maze ad creative -> wrong article.
+            _first_img = min((t for t in _img_ts if t is not None), default=None)
+            _text_before = _first_img is not None and any(
+                _mf.get("from") == "user" and (_mf.get("text") or "").strip()
+                and (_parse_msg_ts(_mf.get("ts")) or _first_img + 1) < _first_img
+                for _mf in _msgs_f)
+            if (_ref_ts is not None and _img_ts and not _text_before
                     and all(t is not None and 0 <= t - _ref_ts <= 20 for t in _img_ts)):
                 _shared_frame = True
         except Exception:
