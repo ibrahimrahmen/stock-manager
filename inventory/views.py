@@ -4531,11 +4531,13 @@ def _asks_real_photo(text):
 
 
 def _real_photo_reply(lang):
+    # No « Ey / Oui » first: with « Feha poche abafli photo reel » it read as
+    # « yes, it has a pocket » — nobody had checked (nerimene__mh 2026-12-26).
     if lang == "fr":
-        return "Oui 🤍 on vous envoie une vraie photo tout de suite."
+        return "On vous envoie une vraie photo tout de suite 🤍"
     if lang == "ar":
-        return "إي 🤍 توّا نبعثولك تصويرة حقيقية."
-    return "Ey 🤍 tawa nab3athoulek taswira réelle."
+        return "توّا نبعثولك تصويرة حقيقية 🤍"
+    return "Tawa nab3athoulek taswira réelle 🤍"
 
 
 _PRICE_NUM_RE = _re_wc.compile(r"(?<!\d)(\d{2,3})(?:[.,]\d+)?\s*(?:dt|dinars?|d\b|د|دينار)",
@@ -6988,6 +6990,12 @@ _TEAM_TIMING_WORDS = (
     "demain", "aujourd'hui", "après-demain", "jeudi", "vendredi", "samedi",
     "lundi", "mardi", "mercredi", "dimanche", "khmis", "jom3a", "sebt",
     "اليوم", "غدوة", "بعد غدوة", "وصل", "توصلك", "نبعثو",
+    # the product is still being MADE (nerimene__mh 2026-12-26: team « Article
+    # encour de production douba yhadher nklmouk », then luna « Touselek
+    # nchallah nhar lethnin walla ethleth » -> « Mouch 9otli encour ? »)
+    "production", "fabrication", "préparation", "preparation", "yhadher",
+    "yhadhr", "yhather", "nhadhrou", "n7adhrou", "يحضر", "يتحضر", "تحضير",
+    "إنتاج", "انتاج",
 )
 
 
@@ -18015,7 +18023,8 @@ def _ai_fallback_brain(conv, page=None, model=None, free=False, full=False,
         "(l'équipe vérifie sa photo). "
         "PHOTO RÉELLE : s'il demande une vraie photo / vidéo du produit (« photo "
         "réel », « ابعثلي تصويرة », « خليني نشوف »), ne réponds PAS « la qualité est "
-        "top » : dis qu'on lui envoie une photo (« Ey 🤍 tawa nab3athoulek taswira ») "
+        "top » : dis qu'on lui envoie une photo (« Tawa nab3athoulek taswira 🤍 », sans "
+        "« Ey » devant s'il pose aussi une autre question) "
         "et mets needs_human=true pour que l'équipe l'envoie. "
         "QUESTION DE DÉTAIL (longueur, taille du mannequin, matière, élastique…) : "
         "réponds seulement si le contexte te donne ce fait ; sinon needs_human=true "
