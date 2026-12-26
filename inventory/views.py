@@ -671,7 +671,12 @@ def _ad_price_line(conv, allow_fetch=True):
     if txt:
         prices = _extract_ad_prices(txt)
         if len(prices) == 1:
-            name = _ad_product_name_from_copy(txt, prices[0])
+            # the page's REAL product first (seif_linou 2026-12-26: caption
+            # « NOUVEAUTÉ À 69 DT… Veste… » -> « NOUVEAUTÉ À 69 Dt » instead of
+            # Veste Cachemire ZR)
+            _co = _caption_offer(conv, txt, prices[0])
+            name = (_co.name if _co is not None
+                    else _ad_product_name_from_copy(txt, prices[0]))
             if name:
                 return "%s %s Dt + %s dt livraison" % (
                     name, prices[0], _LIVRAISON_FEE_DT)
@@ -700,6 +705,34 @@ def _ad_price_line(conv, allow_fetch=True):
     return ""
 
 
+def _caption_offer(conv, txt, price):
+    """The ONE active offer of this chat's page whose price there = `price` and
+    whose name shares a word with the ad / post text (« Veste » in « 🧥 Veste
+    tendance… 69 DT » -> « Veste Cachemire ZR » 69 DT). None if none or several.
+    Never raises."""
+    from .models import Offer, SalesPage
+    try:
+        sp_id = MESSENGER_PAGE_TO_SALESPAGE.get(
+            str(getattr(conv, "page_id", "") or ""), MESSENGER_DEFAULT_SALESPAGE)
+        page = SalesPage.objects.filter(pk=sp_id).first()
+        if page is None:
+            return None
+        cap = set(_norm_match_tokens(txt))
+        hits = []
+        for o in Offer.objects.filter(is_active=True, sales_pages=page).distinct():
+            try:
+                if int(round(float(o.price_for_page(page)))) != int(price):
+                    continue
+            except Exception:
+                continue
+            toks = [t for t in _norm_match_tokens(o.name) if len(t) >= 3]
+            if toks and any(t in cap for t in toks):
+                hits.append(o)
+        return hits[0] if len(hits) == 1 else None
+    except Exception:
+        return None
+
+
 def _ad_product_name_from_copy(txt, price):
     """Best-effort product NAME from the ad/caption line that carries the price,
     e.g. '😍 Bomber Double Face — 119 DT' -> 'Bomber Double Face'. So the reply
@@ -719,6 +752,12 @@ def _ad_product_name_from_copy(txt, price):
         head = _re.sub(r"[^0-9A-Za-zÀ-ÿ؀-ۿ ]", " ", head)
         head = _re.sub(r"(?i)\b(prix|price|thaman|seulement|only|dt|tnd|dinars?)\b",
                        " ", head)
+        # advertising words are not a product name (« NOUVEAUTÉ À 69 DT »)
+        # (« top » / « new » stay: « Crop Top », « New Balance » are names)
+        head = _re.sub(r"(?i)(?<![A-Za-zÀ-ÿ])(nouveaut[ée]s?|nouveau|nouvelle|promo|"
+                       r"promotion|offre|soldes?|exclusif|disponible|dispo|maintenant|"
+                       r"juste|à|a|au|aux|en|de|le|la|les|du|pour|اليوم|جديد|عرض)"
+                       r"(?![A-Za-zÀ-ÿ])", " ", head)
         head = " ".join(head.split()).strip()
         if 2 <= len(head) <= 40 and _re.search(r"[A-Za-zÀ-ÿ؀-ۿ]", head):
             return head
