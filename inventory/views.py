@@ -1652,6 +1652,49 @@ def _price_agent_trace_raw(conv, page, allow_vision=True, allow_photo_tiers=True
                 s3["why"] = "photos désactivées (bot_use_vision=0)"
                 s3["cost"] = "0"
             trace["steps"].append(s3)
+        # TIER 3b — SAME AS HIS AD? (owner 2026-12-26 « yes »): the photo matched
+        # nothing, but he came from an ad -> compare it with THAT ad. Sure (≥ 90)
+        # -> the ad's product (its test sheet or its offer). Else nothing changes.
+        if (not offer and not trace.get("_fp_test_id") and not trace.get("test_product")
+                and allow_vision and _bot_vision_enabled() and img_urls):
+            s3b = {"tier": "3b", "name": "Photo = sa pub ?", "cost": "~0,01 DT (Vision)",
+                   "tried": True, "found": False}
+            try:
+                _adt = _test_from_ad(conv)
+            except Exception:
+                _adt = None
+            _ado = None
+            if _adt is None:
+                for _fn in (_linked_offer_for_conv, _ad_offer_for_conv):
+                    try:
+                        _ado = _fn(conv)
+                    except Exception:
+                        _ado = None
+                    if _ado is not None:
+                        break
+            if _adt is None and _ado is None:
+                s3b["tried"] = False
+                s3b["why"] = "pas de produit lié à sa pub"
+            elif not _ad_creative_image_urls(conv):
+                s3b["tried"] = False
+                s3b["why"] = "pas d'image de la pub"
+            else:
+                _sc = _photo_is_ad_product(conv, img_urls)
+                if _sc is not None and _sc >= VISION_ESCALATE_SCORE:
+                    s3b["found"] = True
+                    if _adt is not None:
+                        s3b["offer"] = "🧪 %s (test, = sa pub)" % _adt.name
+                        trace["test_product"] = _adt.name
+                        trace["_fp_test_id"] = _adt.id
+                    else:
+                        s3b["offer"] = _ado.name
+                        offer, by = _ado, "ad"
+                    s3b["why"] = "même article que sa pub (%s%%)" % _sc
+                    trace["ad_photo_match"] = _sc
+                else:
+                    s3b["why"] = ("pas le même article que sa pub" if _sc is None
+                                  else "ressemble à sa pub mais seulement %s%%" % _sc)
+            trace["steps"].append(s3b)
 
     # A GENUINE ad click (real source_ad_id) is the strongest, FREE signal of what
     # the customer wants: they literally tapped this ad, and the ad names the
@@ -3738,8 +3781,30 @@ def _delayed_price_autoreply(conv_id, page_id, sender_id, platform=""):
                             or (_by == "vision" and _vision_ok)) and bool(
                             _tr.get("identified_product") or _by == "test") and (
                             _burst_has_words(_c)) and not _burst_is_price_ask(_c)
-                        if _core and (not any(_burst_new_media(_c))
-                                      or _same_item_photo) and any(
+                        # photo = his AD's product (tier 3b) with no words or just
+                        # « salam »: he means « this one? » -> confirm + price
+                        # below, never hand it to luna (she can't see the photo)
+                        _adp_plain = False
+                        if _tr.get("ad_photo_match"):
+                            try:
+                                _bt0, _ = _customer_burst_text(_c)
+                                _bt0 = " ".join(w for w in (_bt0 or "").split()
+                                                if w not in ("📷", "[photo]", "photo"))
+                                _adp_plain = (not _burst_has_words(_c)
+                                              or _is_greeting(_bt0))
+                            except Exception:
+                                _adp_plain = False
+                        if _adp_plain:
+                            _same_item_photo = False
+                            import re as _rap
+                            _lg0 = _customer_lang(_c)
+                            _a0 = _rap.sub(r"^(salem|salam|aslema|bonjour|سلام)\s*🤍?\s*",
+                                           "", _ans.lstrip(), flags=_rap.I)
+                            _ans = (("إي 🤍 هذي هي، " if _lg0 == "ar"
+                                     else "Oui 🤍 c'est bien celui-ci : " if _lg0 == "fr"
+                                     else "Ey 🤍 hedhi hiya, ") + _a0)
+                        if _core and not _adp_plain and (not any(_burst_new_media(_c))
+                                                         or _same_item_photo) and any(
                                 _core in _norm_reply(_pm.get("text") or "")
                                 for _pm in msgs[-40:]
                                 if _pm.get("from") == "page"
@@ -9025,6 +9090,65 @@ def _match_named_product_from_campaign(campaign):
 # product empty and write a ⚠️ note so staff pick it. Never guesses blindly.
 # See memory: photo-order-capture-cascade.
 # ---------------------------------------------------------------------------
+def _ad_creative_image_urls(conv):
+    """Images of the AD the customer clicked (the ad-referral picture / video
+    thumbnail Meta sent with the click). [] when none. Never raises."""
+    out = []
+    try:
+        for m in (getattr(conv, "messages", None) or [])[:15]:
+            if not isinstance(m, dict) or m.get("kind") != "ad_referral":
+                continue
+            for u in (m.get("images") or []):
+                if u and u != "local" and u not in out:
+                    out.append(u)
+            raw = m.get("raw") if isinstance(m.get("raw"), dict) else {}
+            acd = raw.get("ads_context_data") if isinstance(raw.get("ads_context_data"), dict) else {}
+            for k in ("photo_url", "video_url"):
+                u = str(acd.get(k) or "")
+                if u.startswith("http") and u not in out:
+                    out.append(u)
+    except Exception:
+        pass
+    return out[:2]
+
+
+def _photo_is_ad_product(conv, customer_urls):
+    """🖼️ Compare the customer's photo with the AD he came from (owner
+    2026-12-26, Slah Chiheb: a zoomed frame of the « Test Veste Suedine » video
+    matched nothing in the catalogue -> silence). One photo-AI call with both
+    pictures. Returns the score (0-100) when the AI says it's the SAME
+    garment, else None. The Claude backup is never trusted for this (weak on
+    photos). Never raises."""
+    import json as _json
+    try:
+        ad_urls = _ad_creative_image_urls(conv)
+        cust = [u for u in (customer_urls or []) if u and u != "local"][:1]
+        if not ad_urls or not cust:
+            return None
+        model = _vision_model()
+        if str(model or "").lower().startswith("claude"):
+            return None
+        prompt = (
+            "Image 1 = la PUBLICITÉ d'une boutique de vêtements. Image 2 = la photo "
+            "envoyée par un client (souvent une capture d'écran ou un zoom de cette "
+            "pub, parfois le produit d'une AUTRE boutique). Est-ce le MÊME vêtement "
+            "(même modèle, même coupe, même matière, mêmes détails) ? Une couleur "
+            "différente du même modèle compte comme le même. Un vêtement seulement "
+            "ressemblant (autre coupe, autres poches, autre col, autre matière) = "
+            "PAS le même. Réponds UNIQUEMENT en JSON : {\"same\": true|false, "
+            "\"score\": <0-100, ta certitude que c'est le même>}")
+        raw = _claude_generate(prompt, max_tokens=120, temperature=0.0,
+                               image_urls=[ad_urls[0], cust[0]], max_images=2,
+                               model=model, timeout=25)
+        if not raw:
+            return None
+        d = _json.loads(raw[raw.index("{"): raw.rindex("}") + 1])
+        sc = int(float(d.get("score") or 0))
+        return sc if d.get("same") is True else None
+    except Exception:
+        return None
+
+
 def _capture_images_for_conv(conv):
     """Collect up to 3 recent customer image URLs + any injected local test
     image for the capture cascade. Mirrors _bot_reply's image collection."""
