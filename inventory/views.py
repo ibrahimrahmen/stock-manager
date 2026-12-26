@@ -4341,9 +4341,15 @@ def _delayed_brain_autoreply(conv_id, page_id, sender_id, platform="", free=Fals
                 # luna can't SEE images: after a NEW photo/video she must never
                 # state a price (she'd assume it's the ad's product — Morsel
                 # Baloudi got our TNF price for another shop's turtleneck).
+                # EXCEPT (Adel Bergis 2026-12-26: photo + « Sbadri m3ah » ->
+                # luna's « Tnajem tzid espadrilles, l'ensemble m3ahom ywali 129 DT »
+                # was held): he ASKED a detail in words (not « how much? ») and
+                # every price luna gives is written in the ad / post he came from.
                 import re as _rpb
                 if any(_burst_new_media(_c)) and _rpb.search(
-                        r"\d{2,4}\s*(dt|dinar|د|tnd)|بـ\s*\d{2,4}", _ans.lower()):
+                        r"\d{2,4}\s*(dt|dinar|د|tnd)|بـ\s*\d{2,4}", _ans.lower()) \
+                        and not (_burst_has_words(_c) and not _burst_is_price_ask(_c)
+                                 and _prices_all_in_publication(_c, _ans)):
                     _brain_outcome(conv_id, "laissé au mur : photo/vidéo non "
                                    "identifiée, luna ne donne pas de prix — %s"
                                    % _ans[:100])
@@ -4837,6 +4843,26 @@ def _burst_is_price_ask(conv):
         elif k in low:
             return True
     return False
+
+
+def _prices_all_in_publication(conv, text):
+    """True when every price in `text` (« 129 DT », « بـ 89 ») is written in the
+    ad / post the customer came from (the 7 DT delivery is always fine).
+    False when there's no price or no publication text. Never raises."""
+    import re as _re
+    try:
+        low = (text or "").lower()
+        nums = (_re.findall(r"(?<!\d)(\d{2,4})(?:[.,]\d+)?\s*(?:dt|dinar|د|tnd)", low)
+                + _re.findall(r"بـ\s*(\d{2,4})", text or ""))
+        if not nums:
+            return False
+        pub = _ad_info_for_conv(conv, allow_fetch=True, raw=True) or ""
+        if not pub:
+            return False
+        have = set(_re.findall(r"(?<!\d)(\d{2,4})(?!\d)", pub))
+        return all(n in have for n in nums)
+    except Exception:
+        return False
 
 
 def _burst_has_words(conv):
