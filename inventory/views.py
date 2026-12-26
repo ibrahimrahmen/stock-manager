@@ -15712,40 +15712,42 @@ def product_test_add_spending(request, pk):
         return JsonResponse({"status": "error", "message": "Montant invalide."}, status=400)
     label = (data.get("label") or "").strip()[:120]
     receipt = (data.get("receipt") or "").strip()[:300]
-    now = timezone.now()
-    entry = {
-        "amount": float(round(amount, 2)),
-        "label": label,
-        "receipt": receipt,
-        "at": now.strftime("%d/%m/%Y"),
-        "at_full": now.strftime("%d/%m/%Y %H:%M"),
-        "by": request.user.username,
-    }
-    pt.spending_log = (pt.spending_log or []) + [entry]
-    pt.save(update_fields=["spending_log", "updated_at"])
+    # Since 2026-12-26 a spending entry is a ProductionInvoice (category
+    # « Autre », fully owned by this product) — same data as 🧾 Coût de production.
+    from .models import ProductionInvoice, ProductionInvoiceShare
+    with transaction.atomic():
+        inv = ProductionInvoice.objects.create(
+            category="autre", amount=round(amount, 3),
+            date=timezone.localdate(), label=label, photo=receipt,
+            added_by=request.user.username)
+        ProductionInvoiceShare.objects.create(invoice=inv, product_test=pt,
+                                              amount=round(amount, 3))
     return JsonResponse(_pt_spending_payload(pt))
 
 
 @login_required(login_url="/login/")
 @require_POST
 def product_test_delete_spending(request, pk):
-    """Remove one spending entry by its index."""
-    from decimal import Decimal
-    from .models import ProductTest
+    """Remove one spending entry ("index" = its invoice share id). A shared
+    invoice can only be changed from 🧾 Coût de production."""
+    from .models import ProductTest, ProductionInvoiceShare
     try:
         pt = ProductTest.objects.get(pk=pk)
     except ProductTest.DoesNotExist:
         return JsonResponse({"status": "error", "message": "Introuvable."}, status=404)
     try:
         data = json.loads(request.body.decode("utf-8") or "{}")
-        idx = int(data.get("index"))
+        sid = int(data.get("index"))
     except (json.JSONDecodeError, TypeError, ValueError):
         return JsonResponse({"status": "error", "message": "Index invalide."}, status=400)
-    log = list(pt.spending_log or [])
-    if 0 <= idx < len(log):
-        log.pop(idx)
-        pt.spending_log = log
-        pt.save(update_fields=["spending_log", "updated_at"])
+    sh = (ProductionInvoiceShare.objects.select_related("invoice")
+          .filter(pk=sid, product_test=pt).first())
+    if sh:
+        if sh.invoice.shares.count() > 1:
+            return JsonResponse({"status": "error", "message":
+                "Facture partagée avec d'autres produits : supprimez-la dans "
+                "🧾 Coût de production."}, status=400)
+        sh.invoice.delete()
     return JsonResponse(_pt_spending_payload(pt))
 
 
@@ -15800,35 +15802,6 @@ def product_test_scan_spending(request, pk):
     if not _cfg("ANTHROPIC_API_KEY", "").strip():
         return JsonResponse({"status": "error",
                              "message": "Clé Claude manquante (Configuration → IA)."}, status=400)
-    # Save the receipt to media (kept, so the entry can link to it) and get a
-    # filesystem path for Claude to read.
-    from django.core.files.storage import default_storage
-    from django.core.files.base import ContentFile
-    import uuid as _uuid
-    _ext = (_os.path.splitext(f.name)[1] or ".jpg").lower()
-    if _ext not in (".jpg", ".jpeg", ".png", ".webp", ".gif"):
-        _ext = ".jpg"
-    receipt_name = receipt_url = ""
-    tmp_path = None
-    try:
-        _bytes = f.read()
-        rel = "spending_receipts/%s_%s%s" % (pk, _uuid.uuid4().hex[:10], _ext)
-        receipt_name = default_storage.save(rel, ContentFile(_bytes))
-        try:
-            receipt_url = default_storage.url(receipt_name)
-        except Exception:
-            receipt_url = ""
-        try:
-            tmp_path = default_storage.path(receipt_name)
-        except (NotImplementedError, Exception):
-            # Non-filesystem storage: fall back to a temp file for analysis.
-            with _tempfile.NamedTemporaryFile(delete=False, suffix=_ext) as _tf:
-                _tf.write(_bytes)
-                tmp_path = _tf.name
-    except Exception:
-        return JsonResponse({"status": "error", "message": "Lecture image échouée."}, status=400)
-    _tmp_is_temp = not bool(receipt_name) or (tmp_path and "spending_receipts" not in tmp_path)
-
     prompt = (
         "Tu lis une FACTURE / un REÇU (parfois manuscrit, parfois pivoté) d'une "
         "dépense de production de vêtements en Tunisie. L'image peut être "
@@ -15847,39 +15820,11 @@ def product_test_scan_spending(request, pk):
         '{"amount": <nombre en dinars>, "label": "<texte ARTICLE ou vide>"}. '
         "Si tu ne lis aucun total, mets amount à 0."
     )
-    # Use a STRONG, valid vision model for receipts (handwriting). The config
-    # strong model wins unless it's the known-bad bare default.
-    # On OpenAI (owner 2026-12-10): luna reads the receipt (the photo model);
-    # the fallback below then tries the stronger OpenAI photo model.
-    if _agent_on():
-        scan_model = _vision_model()
-    else:
-        scan_model = (_cfg("ANTHROPIC_VISION_STRONG_MODEL", "").strip()
-                      or "claude-sonnet-4-5-20250929")
-        if scan_model in ("claude-sonnet-5", "claude-sonnet-5-5"):
-            scan_model = "claude-sonnet-4-5-20250929"
-    errbox = []
-    raw = None
-    try:
-        raw = _claude_generate(prompt, max_tokens=300, temperature=0.0,
-                               local_images=[tmp_path], model=scan_model,
-                               errbox=errbox)
-        if not raw:   # first model gave nothing -> the other photo model
-            raw = _claude_generate(prompt, max_tokens=300, temperature=0.0,
-                                   local_images=[tmp_path],
-                                   model=(_vision_model_strong() if _agent_on()
-                                          else _vision_model()),
-                                   errbox=errbox)
-    except Exception as _e:
-        errbox.append(str(_e)[:200])
-        raw = None
-    finally:
-        # Delete only the throwaway temp copy; keep the saved receipt.
-        if tmp_path and _tmp_is_temp:
-            try:
-                _os.unlink(tmp_path)
-            except Exception:
-                pass
+    got = _read_invoice_photo(f, pk, prompt)
+    if got.get("error"):
+        return JsonResponse({"status": "error", "message": got["error"]}, status=400)
+    raw, errbox = got["raw"], got["errbox"]
+    receipt_name, receipt_url = got["receipt"], got["receipt_url"]
 
     amount, label = 0.0, ""
     if raw:
@@ -15901,6 +15846,75 @@ def product_test_scan_spending(request, pk):
                             status=200)
     return JsonResponse({"status": "ok", "amount": round(amount, 2), "label": label,
                          "receipt": receipt_name, "receipt_url": receipt_url})
+
+
+def _read_invoice_photo(f, tag, prompt, max_tokens=300):
+    """Save an invoice/receipt photo to media (spending_receipts/) and read it
+    with the photo model. Returns {raw, errbox, receipt, receipt_url} or
+    {error}. Shared by the product spending card and 🧾 Coût de production."""
+    import os as _os
+    import tempfile as _tempfile
+    import uuid as _uuid
+    from django.core.files.storage import default_storage
+    from django.core.files.base import ContentFile
+    _ext = (_os.path.splitext(f.name or "")[1] or ".jpg").lower()
+    if _ext not in (".jpg", ".jpeg", ".png", ".webp", ".gif"):
+        _ext = ".jpg"
+    receipt_name = receipt_url = ""
+    tmp_path = None
+    try:
+        _bytes = f.read()
+        rel = "spending_receipts/%s_%s%s" % (tag, _uuid.uuid4().hex[:10], _ext)
+        receipt_name = default_storage.save(rel, ContentFile(_bytes))
+        try:
+            receipt_url = default_storage.url(receipt_name)
+        except Exception:
+            receipt_url = ""
+        try:
+            tmp_path = default_storage.path(receipt_name)
+        except (NotImplementedError, Exception):
+            # Non-filesystem storage: fall back to a temp file for analysis.
+            with _tempfile.NamedTemporaryFile(delete=False, suffix=_ext) as _tf:
+                _tf.write(_bytes)
+                tmp_path = _tf.name
+    except Exception:
+        return {"error": "Lecture image échouée."}
+    _tmp_is_temp = not bool(receipt_name) or (tmp_path and "spending_receipts" not in tmp_path)
+    # Use a STRONG, valid vision model for receipts (handwriting). The config
+    # strong model wins unless it's the known-bad bare default.
+    # On OpenAI (owner 2026-12-10): luna reads the receipt (the photo model);
+    # the fallback below then tries the stronger OpenAI photo model.
+    if _agent_on():
+        scan_model = _vision_model()
+    else:
+        scan_model = (_cfg("ANTHROPIC_VISION_STRONG_MODEL", "").strip()
+                      or "claude-sonnet-4-5-20250929")
+        if scan_model in ("claude-sonnet-5", "claude-sonnet-5-5"):
+            scan_model = "claude-sonnet-4-5-20250929"
+    errbox = []
+    raw = None
+    try:
+        raw = _claude_generate(prompt, max_tokens=max_tokens, temperature=0.0,
+                               local_images=[tmp_path], model=scan_model,
+                               errbox=errbox)
+        if not raw:   # first model gave nothing -> the other photo model
+            raw = _claude_generate(prompt, max_tokens=max_tokens, temperature=0.0,
+                                   local_images=[tmp_path],
+                                   model=(_vision_model_strong() if _agent_on()
+                                          else _vision_model()),
+                                   errbox=errbox)
+    except Exception as _e:
+        errbox.append(str(_e)[:200])
+        raw = None
+    finally:
+        # Delete only the throwaway temp copy; keep the saved receipt.
+        if tmp_path and _tmp_is_temp:
+            try:
+                _os.unlink(tmp_path)
+            except Exception:
+                pass
+    return {"raw": raw, "errbox": errbox, "receipt": receipt_name,
+            "receipt_url": receipt_url}
 
 
 @login_required(login_url="/login/")
@@ -16260,8 +16274,13 @@ def _thread_msg_flag(m):
                 or txt.startswith("Wselna tolbek")):
             return "auto"
         # Meta's own automated lines (ad welcome / CRM notes), not a teammate.
+        # « X a répondu à une publication. Voir la publication(<lien>) » too:
+        # its link's « ? » made it look like a team QUESTION -> luna paused 2 h
+        # (Nidhal Mlik 2026-12-26, « Noir normal » left unanswered).
         if ("Dites-nous comment nous pouvons vous aider" in txt
                 or "répondu à une publicité" in txt
+                or "répondu à une publication" in txt
+                or "Voir la publication" in txt
                 or "répondu à votre message" in txt
                 or "prospect" in txt.lower()
                 or "a transféré un message" in txt):
@@ -30848,6 +30867,438 @@ def _rupture_groups(orders, idx):
                 p["pages"][o.sales_page_id] = p["pages"].get(o.sales_page_id, 0) + 1
     out = sorted(lines.values(), key=lambda x: (-x["customers"], x["product"]))
     return out, plan
+
+
+# ---------------------------------------------------------------------------
+# 🧾 Coût de production (owner 2026-12-26): the financier enters every invoice
+# of each product in production (photo read by the AI, category, supplier,
+# number, date, amount). An invoice can be shared between products — the
+# financier types each product's part. Cost per piece = the product's parts ÷
+# pieces (scanned into the linked catalogue product, else the production
+# plan). « Valider le coût » writes it into that product's buy_price, which
+# Bénéfices / Revenu anticipé / Profit total use. A second production of a
+# model is a NEW (V2) product with its own invoices and buy_price.
+# Production invoices are NOT entered in Dépenses (they'd count twice).
+# ---------------------------------------------------------------------------
+_PRODCOST_STATUS = {
+    "none": "⚠ Aucune facture",
+    "progress": "🟠 En cours",
+    "validated": "✅ Coût validé",
+    "changed": "🔁 Modifié — à revalider",
+}
+
+
+def _prodcost_access(user):
+    if not user.is_authenticated:
+        return False
+    if user.is_superuser:
+        return True
+    try:
+        return user.profile.role == "financier"
+    except Exception:
+        return False
+
+
+def _prodcost_test_ids():
+    """Products the financier works on: everything in Production, plus finished
+    (History) products that were really produced or already have invoices."""
+    from django.db.models import Q
+    from .models import ProductTest
+    return list(ProductTest.objects
+                .filter(Q(status=ProductTest.PRODUCTION)
+                        | Q(status=ProductTest.HISTORY, production_started=True)
+                        | Q(status=ProductTest.HISTORY, invoice_shares__isnull=False))
+                .values_list("id", flat=True).distinct())
+
+
+def _prodcost_plan_pieces(pt):
+    n = 0
+    plan = pt.production_plan or {}
+    if isinstance(plan, dict):
+        for sizes in plan.values():
+            if isinstance(sizes, dict):
+                for q in sizes.values():
+                    try:
+                        n += int(q or 0)
+                    except (TypeError, ValueError):
+                        pass
+    return n
+
+
+def _prodcost_row(pt, total=None, n_inv=None):
+    """Everything the list / detail page shows for one product."""
+    from .models import Product
+    if total is None:
+        total = pt.spending_total()
+    total = round(float(total or 0), 2)
+    if n_inv is None:
+        n_inv = pt.invoice_shares.count()
+    pieces = pt.pieces_count()
+    src = pt.pieces_source()
+    cpp = round(total / pieces, 3) if pieces else None
+    status = pt.cost_status(cpp=cpp, has_invoices=bool(n_inv))
+    pids = pt._linked_product_ids()
+    linked = list(Product.objects.filter(id__in=pids).order_by("id")) if pids else []
+    photo = ""
+    for v in pt.variants.all():
+        if v.image:
+            try:
+                photo = v.image.url
+                break
+            except Exception:
+                pass
+    return {
+        "pt": pt, "id": pt.id, "name": pt.name, "photo": photo,
+        "status_key": pt.status,
+        "stage": pt.stage_label() if pt.status == "production" else "📦 Terminé",
+        "total": total, "n_inv": n_inv, "pieces": pieces, "pieces_src": src,
+        "plan_pieces": _prodcost_plan_pieces(pt), "cpp": cpp,
+        "cost": status, "cost_label": _PRODCOST_STATUS[status],
+        "linked": linked,
+        "linked_explicit": pt.catalog_products.exists(),
+        "validated_pp": (float(pt.cost_validated_pp)
+                         if pt.cost_validated_pp is not None else None),
+        "validated_at": pt.cost_validated_at,
+        "validated_by": pt.cost_validated_by,
+    }
+
+
+@login_required(login_url="/login/")
+def prodcost_page(request):
+    """🧾 Coût de production — list of products with their invoices status."""
+    from django.db.models import Sum, Count
+    from .models import ProductTest
+    if not _prodcost_access(request.user):
+        return redirect("home")
+    ids = _prodcost_test_ids()
+    qs = (ProductTest.objects.filter(id__in=ids)
+          .annotate(_tot=Sum("invoice_shares__amount"),
+                    _n=Count("invoice_shares"))
+          .prefetch_related("variants")
+          .order_by("status", "-production_started_at", "-created_at"))
+    rows = [_prodcost_row(pt, total=pt._tot or 0, n_inv=pt._n) for pt in qs]
+    rows.sort(key=lambda r: 0 if r["status_key"] == "production" else 1)  # stable
+    counts = {k: sum(1 for r in rows if r["cost"] == k) for k in _PRODCOST_STATUS}
+    return render(request, "inventory/prodcost.html", {
+        "rows": rows, "counts": counts,
+        "total_all": round(sum(r["total"] for r in rows), 2),
+    })
+
+
+@login_required(login_url="/login/")
+def prodcost_detail(request, pk):
+    """One product's invoices, breakdown by category, cost per piece."""
+    from django.db.models import Sum
+    from .models import ProductTest, ProductionInvoice, ProductionInvoiceShare, Product
+    if not _prodcost_access(request.user):
+        return redirect("home")
+    pt = get_object_or_404(ProductTest.objects.prefetch_related("variants"), pk=pk)
+    row = _prodcost_row(pt)
+    shares = list(ProductionInvoiceShare.objects.filter(product_test=pt)
+                  .select_related("invoice")
+                  .prefetch_related("invoice__shares__product_test")
+                  .order_by("-invoice__date", "-invoice__created_at"))
+    cat_labels = dict(ProductionInvoice.CATEGORY_CHOICES)
+    by_cat = {}
+    invoices = []
+    for s in shares:
+        inv = s.invoice
+        by_cat[inv.category] = by_cat.get(inv.category, 0.0) + float(s.amount)
+        others = [{"name": o.product_test.name, "id": o.product_test_id,
+                   "amount": float(o.amount)}
+                  for o in inv.shares.all() if o.product_test_id != pt.id]
+        invoices.append({"inv": inv, "share": float(s.amount),
+                         "cat": cat_labels.get(inv.category, inv.category),
+                         "photo_url": inv.photo_url(), "others": others})
+    breakdown = sorted(({"label": cat_labels.get(k, k), "amount": round(v, 2),
+                         "pct": (round(v * 100 / row["total"]) if row["total"] else 0)}
+                        for k, v in by_cat.items()), key=lambda x: -x["amount"])
+    others = [{"id": t.id, "name": t.name}
+              for t in ProductTest.objects.filter(id__in=_prodcost_test_ids())
+              .exclude(id=pt.id).order_by("name")]
+    products = list(Product.objects.filter(archived=False).order_by("name")
+                    .values("id", "name", "code"))
+    return render(request, "inventory/prodcost_detail.html", {
+        "r": row, "pt": pt, "invoices": invoices, "breakdown": breakdown,
+        "categories": ProductionInvoice.CATEGORY_CHOICES,
+        "others": others, "products": products,
+        "today": timezone.localdate().strftime("%Y-%m-%d"),
+    })
+
+
+def _prodcost_dec(v):
+    from decimal import Decimal, InvalidOperation
+    s = str(v if v is not None else "").replace(",", ".").replace(" ", "").strip()
+    if not s:
+        return None
+    try:
+        d = Decimal(s)
+    except (InvalidOperation, ValueError):
+        return None
+    return d if d.is_finite() else None
+
+
+@login_required(login_url="/login/")
+@require_POST
+def api_prodcost_scan(request):
+    """Read an invoice photo: amount, article, supplier, number, date, category."""
+    import json as _json
+    import re as _re
+    if not _prodcost_access(request.user):
+        return JsonResponse({"status": "error", "message": "Accès refusé."}, status=403)
+    f = request.FILES.get("image")
+    if not f:
+        return JsonResponse({"status": "error", "message": "Aucune image."}, status=400)
+    from .models import ProductionInvoice
+    cats = ", ".join(k for k, _ in ProductionInvoice.CATEGORY_CHOICES)
+    prompt = (
+        "Tu lis une FACTURE / un REÇU (parfois manuscrit, parfois pivoté) d'une "
+        "dépense de production de vêtements en Tunisie. L'image peut être "
+        "tournée : lis-la dans le bon sens.\n"
+        "amount : la valeur de la case 'TOTAL' / 'Net à payer' / 'الجملة' "
+        "(sinon le montant final le plus grand). FORMAT TUNISIEN : la VIRGULE "
+        "est le séparateur DÉCIMAL, souvent 3 décimales (millimes) : '106,800' "
+        "= 106.8, '0,600' = 0.6, '1.250,000' = 1250. Renvoie un nombre en "
+        "dinars avec un POINT décimal. N'ajoute jamais de zéros.\n"
+        "label : le texte de la colonne 'ARTICLE' / 'Désignation' / 'النوعية' "
+        "TEL QUEL (vide si absent).\n"
+        "supplier : le nom du fournisseur / de la société qui a émis la "
+        "facture (en-tête, cachet), vide si illisible.\n"
+        "number : le numéro de la facture / du bon (N°), vide si absent.\n"
+        "date : la date de la facture au format AAAA-MM-JJ, vide si absente.\n"
+        "quantity et unit_price : seulement s'il n'y a qu'UNE ligne d'article "
+        "(ex: 120 mètres à 9,000), sinon null.\n"
+        "category : UNE valeur parmi [" + cats + "] — tissu (tissu, mètres, "
+        "rouleaux), facon (façon, confection, couture, main d'œuvre), broderie, "
+        "serigraphie (impression, sérigraphie, DTF), fournitures (boutons, "
+        "fermetures, zip, étiquettes, fil, élastique), patronnage (patron, "
+        "échantillon), emballage (sachets, cartons), transport, sinon autre.\n"
+        "N'invente rien. Réponds UNIQUEMENT en JSON, sans texte autour : "
+        '{"amount": <nombre>, "label": "", "supplier": "", "number": "", '
+        '"date": "", "quantity": null, "unit_price": null, "category": ""}. '
+        "Si tu ne lis aucun total, mets amount à 0."
+    )
+    got = _read_invoice_photo(f, "pc", prompt, max_tokens=500)
+    if got.get("error"):
+        return JsonResponse({"status": "error", "message": got["error"]}, status=400)
+    raw, errbox = got["raw"], got["errbox"]
+    out = {"status": "ok", "receipt": got["receipt"], "receipt_url": got["receipt_url"],
+           "amount": 0.0, "label": "", "supplier": "", "number": "", "date": "",
+           "quantity": None, "unit_price": None, "category": ""}
+    d = {}
+    if raw:
+        try:
+            d = _json.loads(raw[raw.index("{"): raw.rindex("}") + 1])
+        except (ValueError, TypeError):
+            d = {}
+    a = _prodcost_dec(d.get("amount"))
+    out["amount"] = float(round(a, 3)) if a and a > 0 else 0.0
+    out["label"] = str(d.get("label") or "").strip()[:200]
+    out["supplier"] = str(d.get("supplier") or "").strip()[:120]
+    out["number"] = str(d.get("number") or "").strip()[:60]
+    ds = str(d.get("date") or "").strip()
+    out["date"] = ds if _re.match(r"^20\d\d-\d\d-\d\d$", ds) else ""
+    for k in ("quantity", "unit_price"):
+        v = _prodcost_dec(d.get(k))
+        out[k] = float(v) if v and v > 0 else None
+    c = str(d.get("category") or "").strip().lower()
+    out["category"] = c if c in dict(ProductionInvoice.CATEGORY_CHOICES) else ""
+    if out["amount"] <= 0 and not out["label"]:
+        why = "pas de réponse de l'IA" if not raw else "montant non lu"
+        if errbox:
+            why = str(errbox[-1])[:160]
+        out["status"] = "error"
+        out["message"] = "Lecture impossible (%s) — saisissez manuellement." % why
+    return JsonResponse(out)
+
+
+@login_required(login_url="/login/")
+@require_POST
+def api_prodcost_add(request, pk):
+    """Add an invoice from a product's page. shares = [{pt, amount}] when the
+    invoice is shared; empty = the whole invoice belongs to this product."""
+    from datetime import date as _date
+    from decimal import Decimal
+    from .models import ProductTest, ProductionInvoice, ProductionInvoiceShare
+    if not _prodcost_access(request.user):
+        return JsonResponse({"status": "error", "message": "Accès refusé."}, status=403)
+    pt = ProductTest.objects.filter(pk=pk).first()
+    if not pt:
+        return JsonResponse({"status": "error", "message": "Produit introuvable."}, status=404)
+    try:
+        data = json.loads(request.body.decode("utf-8") or "{}")
+    except json.JSONDecodeError:
+        data = {}
+    cat = (data.get("category") or "").strip()
+    if cat not in dict(ProductionInvoice.CATEGORY_CHOICES):
+        return JsonResponse({"status": "error", "message": "Choisissez la catégorie."}, status=400)
+    qty = _prodcost_dec(data.get("quantity"))
+    unit = _prodcost_dec(data.get("unit_price"))
+    qty = qty if qty and qty > 0 else None
+    unit = unit if unit and unit > 0 else None
+    amount = _prodcost_dec(data.get("amount"))
+    if (amount is None or amount <= 0) and qty and unit:
+        amount = qty * unit
+    if amount is None or amount <= 0:
+        return JsonResponse({"status": "error", "message": "Montant invalide."}, status=400)
+    amount = amount.quantize(Decimal("0.001"))
+    inv_date = None
+    try:
+        if data.get("date"):
+            inv_date = _date.fromisoformat(str(data["date"])[:10])
+    except ValueError:
+        inv_date = None
+    inv_date = inv_date or timezone.localdate()
+    supplier = (data.get("supplier") or "").strip()[:120]
+    number = (data.get("number") or "").strip()[:60]
+    photo = (data.get("photo") or "").strip()[:300]
+    if photo and not photo.startswith("spending_receipts/"):
+        photo = ""
+    # Parts per product (merge duplicates; all must be valid products).
+    allowed = set(_prodcost_test_ids()) | {pt.id}
+    parts = {}
+    for s in (data.get("shares") or []):
+        try:
+            tid = int(s.get("pt"))
+        except (TypeError, ValueError, AttributeError):
+            continue
+        a = _prodcost_dec(s.get("amount"))
+        if tid not in allowed:
+            return JsonResponse({"status": "error", "message": "Produit de partage invalide."}, status=400)
+        if a is None or a <= 0:
+            return JsonResponse({"status": "error", "message": "Chaque part doit être un montant positif."}, status=400)
+        parts[tid] = parts.get(tid, Decimal("0")) + a.quantize(Decimal("0.001"))
+    if not parts:
+        parts = {pt.id: amount}
+    tot_parts = sum(parts.values(), Decimal("0"))
+    if abs(tot_parts - amount) > Decimal("0.01"):
+        return JsonResponse({"status": "error", "message":
+            "Les parts (%s DT) ne font pas le total de la facture (%s DT)."
+            % (_fmt_dt(tot_parts), _fmt_dt(amount))}, status=400)
+    # Same supplier + number already entered -> ask before adding it twice.
+    if supplier and number and not data.get("force"):
+        dup = (ProductionInvoice.objects.filter(supplier__iexact=supplier,
+                                                number__iexact=number)
+               .prefetch_related("shares__product_test").first())
+        if dup:
+            names = ", ".join(sorted({s.product_test.name for s in dup.shares.all()})) or "—"
+            return JsonResponse({"status": "duplicate", "message":
+                "La facture n° %s de %s existe déjà (%s DT, %s, pour : %s). "
+                "L'ajouter quand même ?" % (
+                    dup.number, dup.supplier, _fmt_dt(dup.amount),
+                    dup.date.strftime("%d/%m/%Y") if dup.date else "sans date",
+                    names)})
+    with transaction.atomic():
+        inv = ProductionInvoice.objects.create(
+            category=cat, supplier=supplier, number=number, date=inv_date,
+            amount=amount, quantity=qty, unit_price=unit,
+            label=(data.get("label") or "").strip()[:200], photo=photo,
+            added_by=request.user.username)
+        for tid, a in parts.items():
+            ProductionInvoiceShare.objects.create(invoice=inv, product_test_id=tid,
+                                                  amount=a)
+    return JsonResponse({"status": "ok", "id": inv.id})
+
+
+def _fmt_dt(v):
+    try:
+        return ("%.3f" % float(v)).rstrip("0").rstrip(".").replace(".", ",")
+    except (TypeError, ValueError):
+        return str(v)
+
+
+@login_required(login_url="/login/")
+@require_POST
+def api_prodcost_delete(request, inv_id):
+    """Delete a whole invoice (all its parts, on every product sharing it)."""
+    from .models import ProductionInvoice, log_action, AuditLog
+    if not _prodcost_access(request.user):
+        return JsonResponse({"status": "error", "message": "Accès refusé."}, status=403)
+    inv = ProductionInvoice.objects.filter(pk=inv_id).first()
+    if inv:
+        log_action(request.user, AuditLog.DELETE,
+                   description="Facture de production supprimée : %s · %s · n° %s · %s DT"
+                   % (inv.get_category_display(), inv.supplier or "—",
+                      inv.number or "—", _fmt_dt(inv.amount)),
+                   request=request, target_model="ProductionInvoice", target_id=inv.id)
+        inv.delete()
+    return JsonResponse({"status": "ok"})
+
+
+@login_required(login_url="/login/")
+@require_POST
+def api_prodcost_link(request, pk):
+    """Choose the catalogue product (Mes produits) this production fills:
+    its scanned pieces count, and « Valider » writes its buy_price."""
+    from .models import ProductTest, Product
+    if not _prodcost_access(request.user):
+        return JsonResponse({"status": "error", "message": "Accès refusé."}, status=403)
+    pt = ProductTest.objects.filter(pk=pk).first()
+    if not pt:
+        return JsonResponse({"status": "error", "message": "Introuvable."}, status=404)
+    try:
+        product_id = int(json.loads(request.body.decode("utf-8") or "{}").get("product_id") or 0)
+    except (json.JSONDecodeError, TypeError, ValueError, AttributeError):
+        return JsonResponse({"status": "error", "message": "Produit invalide."}, status=400)
+    if product_id:
+        prod = Product.objects.filter(pk=product_id).first()
+        if not prod:
+            return JsonResponse({"status": "error", "message": "Produit introuvable."}, status=404)
+        if prod.source_test_id and prod.source_test_id != pt.id:
+            other = prod.source_test.name if prod.source_test else ""
+            return JsonResponse({"status": "error", "message":
+                "Ce produit est déjà lié à une autre production (%s). Une 2e "
+                "production = un nouveau produit (V2)." % other}, status=400)
+    Product.objects.filter(source_test=pt).update(source_test=None)
+    if product_id:
+        Product.objects.filter(pk=product_id).update(source_test=pt)
+    return JsonResponse({"status": "ok"})
+
+
+@login_required(login_url="/login/")
+@require_POST
+def api_prodcost_validate(request, pk):
+    """« ✅ Valider le coût »: cost per piece -> the linked product's buy_price."""
+    from decimal import Decimal
+    from .models import ProductTest, Product, log_action, AuditLog
+    if not _prodcost_access(request.user):
+        return JsonResponse({"status": "error", "message": "Accès refusé."}, status=403)
+    pt = ProductTest.objects.filter(pk=pk).first()
+    if not pt:
+        return JsonResponse({"status": "error", "message": "Introuvable."}, status=404)
+    pids = list(pt.catalog_products.values_list("id", flat=True))
+    if not pids:
+        guess = pt._linked_product_ids()
+        if len(guess) == 1:
+            Product.objects.filter(pk=guess[0]).update(source_test=pt)
+            pids = guess
+        else:
+            return JsonResponse({"status": "error", "message":
+                "Choisissez d'abord le produit lié (Mes produits)."}, status=400)
+    total = pt.spending_total()
+    if total <= 0:
+        return JsonResponse({"status": "error", "message": "Aucune facture."}, status=400)
+    cpp = pt.cost_per_piece()
+    if cpp is None:
+        return JsonResponse({"status": "error", "message":
+            "Aucune pièce (ni scannée ni dans le plan de production)."}, status=400)
+    new_pp = Decimal(str(cpp)).quantize(Decimal("0.001"))
+    changes = []
+    with transaction.atomic():
+        for p in Product.objects.select_for_update().filter(id__in=pids):
+            changes.append("%s : %s → %s DT" % (p.name, _fmt_dt(p.buy_price), _fmt_dt(new_pp)))
+            p.buy_price = new_pp
+            p.save(update_fields=["buy_price"])
+        pt.cost_validated_at = timezone.now()
+        pt.cost_validated_pp = new_pp
+        pt.cost_validated_by = request.user.username
+        pt.save(update_fields=["cost_validated_at", "cost_validated_pp",
+                               "cost_validated_by", "updated_at"])
+    log_action(request.user, AuditLog.EDIT,
+               description="Coût de production validé (%s DT ÷ %s pièces %s) — prix d'achat %s"
+               % (_fmt_dt(total), pt.pieces_count(), pt.pieces_source(), "; ".join(changes)),
+               request=request, target_model="ProductTest", target_id=pt.id)
+    return JsonResponse({"status": "ok", "buy_price": float(new_pp)})
 
 
 # ===================== 📍 SUIVI COMMANDE (owner 2026-12-25) =====================

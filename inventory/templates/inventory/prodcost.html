@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<html lang="fr" data-theme="{{ user_theme }}">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>🧾 Coût de production</title>
+<link href="https://fonts.googleapis.com/css2?family=DM+Serif+Display&family=DM+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0;}
+:root{--bg:#0f0f0d;--surface:#1a1a17;--surface2:#222220;--border:rgba(255,255,255,0.08);--text:#f0ede6;--muted:#8a887f;--green:#4ade9a;--red:#f87171;--blue:#5b9dff;--amber:#f5a623;}
+body{background:var(--bg);font-family:'DM Sans',sans-serif;color:var(--text);min-height:100vh;}
+.topbar{display:flex;justify-content:space-between;align-items:center;padding:18px 24px;border-bottom:0.5px solid var(--border);}
+.brand{font-family:'DM Serif Display',serif;font-size:22px;}
+.userbar a{color:var(--muted);text-decoration:none;font-size:13px;margin-left:12px;}
+.wrap{max-width:1100px;margin:0 auto;padding:28px 24px;}
+h1{font-family:'DM Serif Display',serif;font-size:26px;font-weight:400;margin-bottom:4px;}
+.sub{color:var(--muted);font-size:13px;margin-bottom:18px;line-height:1.5;max-width:760px;}
+.stats{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:16px;}
+.stat{background:var(--surface);border:0.5px solid var(--border);border-radius:12px;padding:10px 14px;min-width:130px;}
+.stat b{display:block;font-size:20px;}
+.stat span{color:var(--muted);font-size:12px;}
+.tools{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:18px;align-items:center;}
+.chip{background:var(--surface);border:0.5px solid var(--border);border-radius:20px;padding:7px 13px;font-size:13px;color:var(--text);cursor:pointer;font-family:inherit;}
+.chip.on{background:rgba(245,166,35,0.14);border-color:rgba(245,166,35,0.5);color:var(--amber);font-weight:600;}
+.tools input{flex:1;min-width:180px;background:var(--surface);border:0.5px solid var(--border);border-radius:10px;color:var(--text);font-family:inherit;font-size:14px;padding:9px 12px;}
+h2{font-size:15px;margin:20px 0 10px;color:var(--muted);font-weight:600;}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:12px;}
+.card{background:var(--surface);border:0.5px solid var(--border);border-radius:14px;padding:14px;text-decoration:none;color:inherit;display:flex;flex-direction:column;gap:8px;}
+.card:hover{border-color:rgba(245,166,35,0.45);}
+.top{display:flex;gap:10px;align-items:center;}
+.ph{width:52px;height:52px;border-radius:10px;background:var(--surface2);object-fit:cover;flex:none;display:flex;align-items:center;justify-content:center;font-size:22px;}
+.nm{font-weight:600;font-size:14px;line-height:1.3;}
+.stg{color:var(--muted);font-size:12px;}
+.badge{font-size:12px;font-weight:600;border-radius:8px;padding:3px 8px;align-self:flex-start;}
+.b-none{background:rgba(248,113,113,0.12);color:var(--red);}
+.b-progress{background:rgba(245,166,35,0.12);color:var(--amber);}
+.b-validated{background:rgba(74,222,154,0.12);color:var(--green);}
+.b-changed{background:rgba(91,157,255,0.12);color:var(--blue);}
+.line{display:flex;justify-content:space-between;font-size:13px;}
+.line span{color:var(--muted);}
+.cpp{font-size:18px;font-weight:600;color:var(--green);}
+.empty{padding:40px 20px;text-align:center;color:var(--muted);}
+</style>
+{% include "inventory/_tp_chrome.html" %}
+</head>
+<body>
+<div class="topbar">
+  <div class="brand">Barats</div>
+  <div class="userbar">
+    <a href="/">🏠 Accueil</a>
+    <a href="{% url 'products_list' %}">👕 Produits</a>
+  </div>
+</div>
+<div class="wrap">
+  <h1>🧾 Coût de production</h1>
+  <div class="sub">Toutes les factures de chaque produit (tissu, façon, broderie…). Coût par pièce = factures ÷ pièces (scannées dans le stock, sinon les pièces prévues). « ✅ Valider le coût » met ce coût comme <b>prix d'achat</b> du produit — les pages Bénéfices et Pubs l'utilisent. Les factures de production ne vont pas dans Dépenses (sinon elles comptent deux fois).</div>
+
+  <div class="stats">
+    <div class="stat"><b>{{ total_all|floatformat:2 }} DT</b><span>Total des factures</span></div>
+    <div class="stat"><b style="color:var(--red);">{{ counts.none }}</b><span>⚠ Sans facture</span></div>
+    <div class="stat"><b style="color:var(--amber);">{{ counts.progress }}</b><span>🟠 À valider</span></div>
+    <div class="stat"><b style="color:var(--blue);">{{ counts.changed }}</b><span>🔁 À revalider</span></div>
+    <div class="stat"><b style="color:var(--green);">{{ counts.validated }}</b><span>✅ Validés</span></div>
+  </div>
+
+  <div class="tools">
+    <button class="chip on" data-f="all">Tous</button>
+    <button class="chip" data-f="none">⚠ Sans facture</button>
+    <button class="chip" data-f="todo">🟠 À valider</button>
+    <button class="chip" data-f="validated">✅ Validés</button>
+    <input id="q" placeholder="Chercher un produit…" autocomplete="off">
+  </div>
+
+  {% regroup rows by status_key as groups %}
+  {% for g in groups %}
+  <h2 class="grp">{% if g.grouper == "production" %}🏭 En production{% else %}📦 Production terminée{% endif %}</h2>
+  <div class="grid">
+    {% for r in g.list %}
+    <a class="card" href="{% url 'prodcost_detail' r.id %}" data-cost="{{ r.cost }}" data-name="{{ r.name|lower }}">
+      <div class="top">
+        {% if r.photo %}<img class="ph" src="{{ r.photo }}" alt="">{% else %}<div class="ph">👕</div>{% endif %}
+        <div><div class="nm">{{ r.name }}</div><div class="stg">{{ r.stage }}</div></div>
+      </div>
+      <span class="badge b-{{ r.cost }}">{{ r.cost_label }}</span>
+      <div class="line"><span>Factures ({{ r.n_inv }})</span><b>{{ r.total|floatformat:2 }} DT</b></div>
+      <div class="line"><span>Pièces ({{ r.pieces_src }})</span><b>{{ r.pieces }}</b></div>
+      <div class="line"><span>Coût / pièce</span><b class="cpp">{% if r.cpp != None %}{{ r.cpp|floatformat:3 }} DT{% else %}—{% endif %}</b></div>
+      <div class="line"><span>Prix d'achat actuel</span><b>{% for p in r.linked %}{{ p.buy_price|floatformat:3 }} DT{% if not forloop.last %} · {% endif %}{% empty %}<span style="color:var(--amber);">pas de produit lié</span>{% endfor %}</b></div>
+    </a>
+    {% endfor %}
+  </div>
+  {% empty %}
+  <div class="empty">Aucun produit en production.</div>
+  {% endfor %}
+</div>
+<script>
+(function(){
+  var f='all';
+  function apply(){
+    var q=(document.getElementById('q').value||'').trim().toLowerCase();
+    document.querySelectorAll('.card').forEach(function(c){
+      var k=c.getAttribute('data-cost');
+      var ok=(f==='all')||(f==='todo'&&(k==='progress'||k==='changed'))||(f===k);
+      if(q && c.getAttribute('data-name').indexOf(q)<0) ok=false;
+      c.style.display=ok?'':'none';
+    });
+    document.querySelectorAll('.grid').forEach(function(g){
+      var any=[].some.call(g.children,function(c){return c.style.display!=='none';});
+      g.style.display=any?'':'none';
+      var h=g.previousElementSibling; if(h&&h.classList.contains('grp')) h.style.display=any?'':'none';
+    });
+  }
+  document.querySelectorAll('.chip').forEach(function(b){
+    b.onclick=function(){document.querySelectorAll('.chip').forEach(function(x){x.classList.remove('on');});b.classList.add('on');f=b.getAttribute('data-f');apply();};
+  });
+  document.getElementById('q').oninput=apply;
+})();
+</script>
+</body>
+</html>

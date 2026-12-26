@@ -1502,6 +1502,8 @@ class UserProfile(models.Model):
     PRODUCER = "producer"
     # Sees ONLY the products (read-only) + 📍 Suivi commande (owner 2026-12-25)
     PRODUCTS_TRACK = "products_track"
+    # Sees ONLY 🧾 Coût de production + the products (owner 2026-12-26)
+    FINANCIER = "financier"
 
     ROLE_CHOICES = [
         (SHIPPING, "Shipping"),
@@ -1509,6 +1511,7 @@ class UserProfile(models.Model):
         (MESSAGES, "Messages Team"),
         (PRODUCER, "Producteur (Testing & Production)"),
         (PRODUCTS_TRACK, "Produits + Suivi commande"),
+        (FINANCIER, "Financier (Coût de production + Produits)"),
     ]
 
     # UI theme preferences
@@ -2203,6 +2206,12 @@ class ProductTest(models.Model):
         related_name="produced_tests",
         help_text="Employé (rôle Producteur) chargé de la production.")
     production_started_at = models.DateTimeField(null=True, blank=True)
+    # 🧾 Coût de production: set by « Valider le coût » (cost per piece written
+    # into the catalogue product's buy_price at that moment).
+    cost_validated_at = models.DateTimeField(null=True, blank=True)
+    cost_validated_pp = models.DecimalField(max_digits=10, decimal_places=3,
+                                            null=True, blank=True)
+    cost_validated_by = models.CharField(max_length=150, blank=True, default="")
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -2222,46 +2231,42 @@ class ProductTest(models.Model):
         return self.PRIORITY_META.get(self.priority, "🟠 Moyenne")
 
     def spending_entries(self):
-        """Spending rows, newest first, for display."""
-        from django.core.files.storage import default_storage
+        """Spending rows (this product's invoice shares), newest first.
+        Since 2026-12-26 the costs live in ProductionInvoice / Share; the old
+        spending_log JSON is kept untouched as a backup only. "i" = share id."""
         out = []
-        for i, e in enumerate(self.spending_log or []):
-            if not isinstance(e, dict):
-                continue
-            try:
-                amt = float(e.get("amount", 0) or 0)
-            except (TypeError, ValueError):
-                amt = 0.0
-            rc = e.get("receipt", "") or ""
-            rc_url = ""
-            if rc:
-                try:
-                    rc_url = default_storage.url(rc)
-                except Exception:
-                    rc_url = ""
-            out.append({"i": i, "amount": amt, "label": e.get("label", ""),
-                        "at": e.get("at", ""), "by": e.get("by", ""),
-                        "receipt_url": rc_url})
-        out.reverse()
+        for s in (self.invoice_shares.select_related("invoice")
+                  .order_by("-invoice__date", "-invoice__created_at", "-id")):
+            inv = s.invoice
+            bits = [inv.get_category_display()]
+            if inv.supplier:
+                bits.append(inv.supplier)
+            if inv.label:
+                bits.append(inv.label)
+            shared = inv.shares.count() > 1
+            out.append({"i": s.id, "amount": float(s.amount),
+                        "label": " · ".join(bits) + (" (partagée)" if shared else ""),
+                        "at": inv.date.strftime("%d/%m/%Y") if inv.date else "",
+                        "by": inv.added_by, "receipt_url": inv.photo_url(),
+                        "shared": shared})
         return out
 
     def spending_total(self):
-        """Sum of all spending entries (production cost)."""
-        tot = 0.0
-        for e in (self.spending_log or []):
-            try:
-                tot += float(e.get("amount", 0) or 0)
-            except (TypeError, ValueError):
-                pass
-        return round(tot, 2)
+        """Production cost = sum of this product's invoice shares (DT)."""
+        from django.db.models import Sum
+        tot = self.invoice_shares.aggregate(s=Sum("amount"))["s"] or 0
+        return round(float(tot), 2)
 
     def _linked_product_ids(self):
         """Catalogue products created from this test: by the source_test link,
-        or (for products added before that link existed) by matching the name."""
+        or (for products added before that link existed) by matching the name.
+        The name match skips products already linked to ANOTHER test, so a V2
+        production never picks up the V1 product (owner 2026-12-26)."""
         pids = list(self.catalog_products.values_list("id", flat=True))
         if not pids and (self.name or "").strip():
             pids = list(Product.objects
-                        .filter(name__iexact=self.name.strip(), archived=False)
+                        .filter(name__iexact=self.name.strip(), archived=False,
+                                source_test__isnull=True)
                         .values_list("id", flat=True))
         return pids
 
@@ -2297,6 +2302,21 @@ class ProductTest(models.Model):
         """Production cost per unit = total spending / pieces (None if unknown)."""
         pcs = self.pieces_count()
         return round(self.spending_total() / pcs, 3) if pcs else None
+
+    def cost_status(self, cpp=None, has_invoices=None):
+        """'none' (no invoice) / 'progress' / 'validated' / 'changed'
+        (invoices or pieces changed after « Valider le coût »)."""
+        if has_invoices is None:
+            has_invoices = self.invoice_shares.exists()
+        if not has_invoices:
+            return "none"
+        if self.cost_validated_at is None or self.cost_validated_pp is None:
+            return "progress"
+        if cpp is None:
+            cpp = self.cost_per_piece()
+        if cpp is not None and abs(float(self.cost_validated_pp) - cpp) < 0.0005:
+            return "validated"
+        return "changed"
 
     def stage_timeline(self):
         """Production stages with the date each was reached, oldest first.
@@ -2355,6 +2375,71 @@ class ProductTestVariant(models.Model):
     @property
     def size_list(self):
         return [s.strip() for s in (self.sizes or "").split(",") if s.strip()]
+
+
+# ---------------------------------------------------------------------------
+# 🧾 Coût de production (owner 2026-12-26): the financier enters every invoice
+# of a product in production. One invoice can be shared between several
+# products — the financier types each product's share. A product's cost per
+# piece = sum of its shares ÷ pieces (scanned, else the production plan), and
+# « Valider le coût » writes it into the catalogue product's buy_price.
+# ---------------------------------------------------------------------------
+class ProductionInvoice(models.Model):
+    CATEGORY_CHOICES = [
+        ("tissu",       "🧵 Tissu"),
+        ("facon",       "✂️ Façon / Confection"),
+        ("broderie",    "🪡 Broderie"),
+        ("serigraphie", "🖨️ Sérigraphie"),
+        ("fournitures", "🔘 Fournitures (boutons, fermetures, étiquettes)"),
+        ("patronnage",  "📐 Patronnage / Échantillon"),
+        ("emballage",   "📦 Emballage"),
+        ("transport",   "🚚 Transport"),
+        ("autre",       "📎 Autre"),
+    ]
+    category = models.CharField(max_length=20, choices=CATEGORY_CHOICES,
+                                default="autre", db_index=True)
+    supplier = models.CharField(max_length=120, blank=True, default="")
+    number = models.CharField(max_length=60, blank=True, default="",
+                              help_text="N° de la facture")
+    date = models.DateField(null=True, blank=True)
+    amount = models.DecimalField(max_digits=12, decimal_places=3,
+                                 help_text="Total de la facture (DT)")
+    quantity = models.DecimalField(max_digits=12, decimal_places=3,
+                                   null=True, blank=True)
+    unit_price = models.DecimalField(max_digits=12, decimal_places=3,
+                                     null=True, blank=True)
+    label = models.CharField(max_length=200, blank=True, default="")
+    # Storage name of the invoice photo (spending_receipts/...).
+    photo = models.CharField(max_length=300, blank=True, default="")
+    added_by = models.CharField(max_length=150, blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-date", "-created_at"]
+
+    def __str__(self):
+        return f"{self.get_category_display()} · {self.supplier} · {self.amount} DT"
+
+    def photo_url(self):
+        if not self.photo:
+            return ""
+        try:
+            from django.core.files.storage import default_storage
+            return default_storage.url(self.photo)
+        except Exception:
+            return ""
+
+
+class ProductionInvoiceShare(models.Model):
+    """The part of an invoice that belongs to one product (DT)."""
+    invoice = models.ForeignKey(ProductionInvoice, on_delete=models.CASCADE,
+                                related_name="shares")
+    product_test = models.ForeignKey("ProductTest", on_delete=models.CASCADE,
+                                     related_name="invoice_shares")
+    amount = models.DecimalField(max_digits=12, decimal_places=3)
+
+    class Meta:
+        ordering = ["id"]
 
 
 # ---------------------------------------------------------------------------

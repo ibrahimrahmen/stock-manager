@@ -1,0 +1,271 @@
+<!DOCTYPE html>
+<html lang="fr" data-theme="{{ user_theme }}">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>🧾 {{ r.name }} — Coût de production</title>
+<link href="https://fonts.googleapis.com/css2?family=DM+Serif+Display&family=DM+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0;}
+:root{--bg:#0f0f0d;--surface:#1a1a17;--surface2:#222220;--border:rgba(255,255,255,0.08);--text:#f0ede6;--muted:#8a887f;--green:#4ade9a;--red:#f87171;--blue:#5b9dff;--amber:#f5a623;}
+body{background:var(--bg);font-family:'DM Sans',sans-serif;color:var(--text);min-height:100vh;}
+.topbar{display:flex;justify-content:space-between;align-items:center;padding:18px 24px;border-bottom:0.5px solid var(--border);}
+.brand{font-family:'DM Serif Display',serif;font-size:22px;}
+.userbar a{color:var(--muted);text-decoration:none;font-size:13px;margin-left:12px;}
+.wrap{max-width:980px;margin:0 auto;padding:24px;}
+.head{display:flex;gap:14px;align-items:center;margin-bottom:18px;flex-wrap:wrap;}
+.ph{width:72px;height:72px;border-radius:12px;object-fit:cover;background:var(--surface2);display:flex;align-items:center;justify-content:center;font-size:28px;flex:none;}
+h1{font-family:'DM Serif Display',serif;font-size:24px;font-weight:400;}
+.muted{color:var(--muted);font-size:12px;}
+.badge{font-size:12px;font-weight:600;border-radius:8px;padding:3px 8px;display:inline-block;margin-top:4px;}
+.b-none{background:rgba(248,113,113,0.12);color:var(--red);}
+.b-progress{background:rgba(245,166,35,0.12);color:var(--amber);}
+.b-validated{background:rgba(74,222,154,0.12);color:var(--green);}
+.b-changed{background:rgba(91,157,255,0.12);color:var(--blue);}
+.card{background:var(--surface);border:0.5px solid var(--border);border-radius:14px;padding:16px 18px;margin-bottom:14px;}
+.card h2{font-size:15px;margin-bottom:12px;}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px;}
+.kpi{background:var(--surface2);border-radius:10px;padding:10px 12px;}
+.kpi b{display:block;font-size:20px;margin-top:2px;}
+.kpi span{color:var(--muted);font-size:12px;}
+.formula{margin-top:12px;font-size:14px;line-height:1.6;}
+.bar{display:flex;align-items:center;gap:10px;font-size:13px;margin:6px 0;}
+.bar .l{width:190px;flex:none;}
+.bar .t{flex:1;height:8px;background:var(--surface2);border-radius:6px;overflow:hidden;}
+.bar .t i{display:block;height:100%;background:var(--amber);}
+.bar .v{width:120px;text-align:right;flex:none;}
+table{width:100%;border-collapse:collapse;font-size:13px;}
+td,th{padding:8px 6px;border-bottom:0.5px solid var(--border);text-align:left;vertical-align:top;}
+th{color:var(--muted);font-weight:500;font-size:12px;}
+.tbl{overflow-x:auto;}
+a.lk{color:var(--blue);text-decoration:none;}
+.del{color:var(--red);cursor:pointer;background:none;border:0;font-size:14px;}
+.form{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px;}
+label{display:block;font-size:12px;color:var(--muted);margin-bottom:4px;}
+input,select{width:100%;background:var(--surface2);border:0.5px solid var(--border);color:var(--text);border-radius:10px;padding:10px 12px;font-family:inherit;font-size:14px;}
+.btn{border-radius:10px;padding:10px 16px;font-size:14px;font-weight:600;cursor:pointer;font-family:inherit;border:0.5px solid var(--border);background:var(--surface2);color:var(--text);}
+.btn-green{background:rgba(74,222,154,0.14);color:var(--green);border-color:rgba(74,222,154,0.45);}
+.btn-amber{background:rgba(245,166,35,0.14);color:var(--amber);border-color:rgba(245,166,35,0.45);}
+.row{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:12px;}
+.msg{font-size:13px;margin-top:10px;}
+.msg.err{color:var(--red);} .msg.ok{color:var(--green);}
+.share{display:flex;gap:8px;margin-top:8px;align-items:center;}
+.share select{flex:2;} .share input{flex:1;}
+.note{font-size:12px;color:var(--muted);line-height:1.5;margin-top:8px;}
+</style>
+{% include "inventory/_tp_chrome.html" %}
+</head>
+<body>
+<div class="topbar">
+  <div class="brand">Barats</div>
+  <div class="userbar">
+    <a href="{% url 'prodcost_page' %}">← Coût de production</a>
+    <a href="/">🏠 Accueil</a>
+  </div>
+</div>
+<div class="wrap">
+  <div class="head">
+    {% if r.photo %}<img class="ph" src="{{ r.photo }}" alt="">{% else %}<div class="ph">👕</div>{% endif %}
+    <div>
+      <h1>{{ r.name }}</h1>
+      <div class="muted">{{ r.stage }}</div>
+      <span class="badge b-{{ r.cost }}">{{ r.cost_label }}</span>
+    </div>
+  </div>
+
+  <!-- Cost summary -->
+  <div class="card">
+    <h2>💰 Coût par pièce</h2>
+    <div class="kpis">
+      <div class="kpi"><span>Total des factures</span><b>{{ r.total|floatformat:2 }} DT</b></div>
+      <div class="kpi"><span>Pièces utilisées ({{ r.pieces_src }})</span><b>{{ r.pieces }}</b><span>Prévues : {{ r.plan_pieces }}{% if r.pieces_src == "scannées" %} · scannées : {{ r.pieces }}{% endif %}</span></div>
+      <div class="kpi"><span>Coût / pièce</span><b style="color:var(--green);">{% if r.cpp != None %}{{ r.cpp|floatformat:3 }} DT{% else %}—{% endif %}</b></div>
+      <div class="kpi"><span>Prix d'achat actuel</span><b>{% for p in r.linked %}{{ p.buy_price|floatformat:3 }} DT{% if not forloop.last %} · {% endif %}{% empty %}—{% endfor %}</b></div>
+    </div>
+    {% if r.cpp != None %}<div class="formula">{{ r.total|floatformat:2 }} DT ÷ {{ r.pieces }} pièces = <b style="color:var(--green);">{{ r.cpp|floatformat:3 }} DT / pièce</b></div>{% endif %}
+    {% if r.pieces_src == "plan" %}<div class="note">⏳ Estimation avec les pièces <b>prévues</b> : le coût final utilisera les pièces réellement scannées dans le stock du produit lié.</div>
+    {% elif r.plan_pieces and r.pieces < r.plan_pieces %}<div class="note">⚠ Seulement {{ r.pieces }} pièces scannées sur {{ r.plan_pieces }} prévues : si le scan n'est pas fini, attendez avant de valider (sinon le coût par pièce est trop haut).</div>{% endif %}
+
+    <div class="row">
+      <div style="flex:1;min-width:240px;">
+        <label>Produit lié (Mes produits) — ses pièces scannées comptent, et il reçoit le prix d'achat</label>
+        <select id="link" onchange="linkProduct()">
+          <option value="0">— Aucun produit lié —</option>
+          {% for p in products %}<option value="{{ p.id }}"{% for l in r.linked %}{% if l.id == p.id and r.linked_explicit %} selected{% endif %}{% endfor %}>{{ p.name }} ({{ p.code }})</option>{% endfor %}
+        </select>
+        {% if r.linked and not r.linked_explicit %}<div class="note">Trouvé par le nom : {% for l in r.linked %}{{ l.name }} ({{ l.code }}){% if not forloop.last %}, {% endif %}{% endfor %}. Choisissez-le pour confirmer.</div>{% endif %}
+      </div>
+      <button class="btn btn-green" onclick="validateCost()">✅ Valider le coût</button>
+    </div>
+    {% if r.validated_at %}<div class="note">Dernière validation : <b>{{ r.validated_pp|floatformat:3 }} DT / pièce</b> le {{ r.validated_at|date:"d/m/Y H:i" }}{% if r.validated_by %} par {{ r.validated_by }}{% endif %}.{% if r.cost == "changed" %} <span style="color:var(--blue);">Les factures ou les pièces ont changé depuis : revalidez.</span>{% endif %}</div>{% endif %}
+    <div class="note">Une 2e production du même modèle = un nouveau produit (V2) avec ses propres factures et son prix d'achat.</div>
+    <div class="msg" id="vmsg"></div>
+  </div>
+
+  {% if breakdown %}
+  <div class="card">
+    <h2>📊 Par catégorie</h2>
+    {% for b in breakdown %}
+    <div class="bar"><div class="l">{{ b.label }}</div><div class="t"><i style="width:{{ b.pct }}%"></i></div><div class="v">{{ b.amount|floatformat:2 }} DT · {{ b.pct }}%</div></div>
+    {% endfor %}
+  </div>
+  {% endif %}
+
+  <!-- Invoices -->
+  <div class="card">
+    <h2>🧾 Factures ({{ invoices|length }})</h2>
+    {% if invoices %}
+    <div class="tbl"><table>
+      <tr><th>Date</th><th>Catégorie</th><th>Fournisseur · N°</th><th>Article</th><th>Facture</th><th>Part de ce produit</th><th></th></tr>
+      {% for x in invoices %}
+      <tr>
+        <td>{{ x.inv.date|date:"d/m/Y"|default:"—" }}</td>
+        <td>{{ x.cat }}</td>
+        <td>{{ x.inv.supplier|default:"—" }}{% if x.inv.number %} · n° {{ x.inv.number }}{% endif %}</td>
+        <td>{{ x.inv.label|default:"" }}{% if x.inv.quantity and x.inv.unit_price %}<div class="muted">{{ x.inv.quantity|floatformat:"-3" }} × {{ x.inv.unit_price|floatformat:"-3" }} DT</div>{% endif %}{% if x.photo_url %} <a class="lk" href="{{ x.photo_url }}" target="_blank" title="Voir la facture">📎</a>{% endif %}</td>
+        <td>{{ x.inv.amount|floatformat:2 }} DT</td>
+        <td><b>{{ x.share|floatformat:2 }} DT</b>{% if x.others %}<div class="muted">partagée : {% for o in x.others %}<a class="lk" href="{% url 'prodcost_detail' o.id %}">{{ o.name }}</a> {{ o.amount|floatformat:2 }} DT{% if not forloop.last %}, {% endif %}{% endfor %}</div>{% endif %}<div class="muted">{{ x.inv.added_by }}</div></td>
+        <td><button class="del" title="Supprimer la facture" onclick="delInvoice({{ x.inv.id }}, {% if x.others %}true{% else %}false{% endif %})">✕</button></td>
+      </tr>
+      {% endfor %}
+    </table></div>
+    {% else %}
+    <div class="muted">Aucune facture pour ce produit.</div>
+    {% endif %}
+  </div>
+
+  <!-- Add an invoice -->
+  <div class="card">
+    <h2>➕ Ajouter une facture</h2>
+    <input id="file" type="file" accept="image/*" capture="environment" style="display:none;" onchange="scan(this)">
+    <input type="hidden" id="photo" value="">
+    <div class="row" style="margin-top:0;margin-bottom:12px;">
+      <button class="btn btn-amber" id="scanBtn" onclick="document.getElementById('file').click()">📷 Photo de la facture</button>
+      <span class="muted" id="scanSt">L'IA lit le montant, le fournisseur, le n°, la date et l'article. Vérifiez puis ajoutez.</span>
+    </div>
+    <div class="form">
+      <div><label>Catégorie *</label>
+        <select id="cat"><option value="">— Choisir —</option>{% for k, l in categories %}<option value="{{ k }}">{{ l }}</option>{% endfor %}</select></div>
+      <div><label>Fournisseur</label><input id="supplier" autocomplete="off"></div>
+      <div><label>N° facture</label><input id="number" autocomplete="off"></div>
+      <div><label>Date</label><input id="date" type="date" value="{{ today }}"></div>
+      <div><label>Quantité (optionnel)</label><input id="qty" inputmode="decimal" placeholder="ex. 120" oninput="autoAmount()"></div>
+      <div><label>Prix unitaire DT (optionnel)</label><input id="unit" inputmode="decimal" placeholder="ex. 9" oninput="autoAmount()"></div>
+      <div><label>Total facture DT *</label><input id="amount" inputmode="decimal" placeholder="ex. 1080" oninput="shareRest()"></div>
+      <div><label>Article / note</label><input id="label" autocomplete="off"></div>
+    </div>
+    <div class="row">
+      <label style="display:flex;gap:8px;align-items:center;margin:0;color:var(--text);font-size:14px;cursor:pointer;"><input type="checkbox" id="shared" style="width:auto;" onchange="toggleShared()"> Facture partagée avec d'autres produits</label>
+    </div>
+    <div id="shares" style="display:none;margin-top:6px;">
+      <div class="share"><select disabled><option>{{ r.name }} (ce produit)</option></select><input id="share0" inputmode="decimal" placeholder="Part DT" oninput="shareCheck()"></div>
+      <div id="moreShares"></div>
+      <div class="row" style="margin-top:8px;"><button class="btn" onclick="addShare()">➕ Autre produit</button><span class="muted" id="shareSum"></span></div>
+    </div>
+    <div class="row"><button class="btn btn-green" id="addBtn" onclick="addInvoice(false)">Ajouter la facture</button></div>
+    <div class="msg" id="amsg"></div>
+  </div>
+</div>
+
+<div style="display:none">{% csrf_token %}</div>
+<script>
+var PT={{ pt.id }};
+var OTHERS=[{% for o in others %}{id:{{ o.id }},name:"{{ o.name|escapejs }}"}{% if not forloop.last %},{% endif %}{% endfor %}];
+function csrf(){var el=document.querySelector('[name=csrfmiddlewaretoken]');return el?el.value:'';}
+function num(v){v=String(v||'').replace(/\s/g,'').replace(',','.');var n=parseFloat(v);return isFinite(n)?n:0;}
+function post(url, body){
+  return fetch(url,{method:'POST',headers:{'Content-Type':'application/json','X-CSRFToken':csrf()},body:JSON.stringify(body||{})}).then(function(r){return r.json();});
+}
+function msg(id, t, ok){var m=document.getElementById(id);m.textContent=t||'';m.className='msg '+(ok?'ok':'err');}
+function autoAmount(){
+  var q=num(document.getElementById('qty').value), u=num(document.getElementById('unit').value);
+  if(q>0&&u>0){document.getElementById('amount').value=(Math.round(q*u*1000)/1000).toString();shareRest();}
+}
+function toggleShared(){document.getElementById('shares').style.display=document.getElementById('shared').checked?'':'none';shareRest();}
+function addShare(){
+  var d=document.createElement('div');d.className='share';
+  var opts='<option value="">— Produit —</option>'+OTHERS.map(function(o){return '<option value="'+o.id+'">'+o.name.replace(/</g,'&lt;')+'</option>';}).join('');
+  d.innerHTML='<select class="sp">'+opts+'</select><input class="sa" inputmode="decimal" placeholder="Part DT" oninput="shareCheck()"><button class="del" onclick="this.parentNode.remove();shareCheck()">✕</button>';
+  document.getElementById('moreShares').appendChild(d);
+}
+function shareRows(){
+  var rows=[{pt:PT,amount:num(document.getElementById('share0').value)}];
+  document.querySelectorAll('#moreShares .share').forEach(function(d){
+    rows.push({pt:parseInt(d.querySelector('.sp').value)||0,amount:num(d.querySelector('.sa').value)});
+  });
+  return rows;
+}
+function shareRest(){
+  // While not shared, this product takes the whole invoice.
+  if(!document.getElementById('shared').checked) return;
+  var tot=num(document.getElementById('amount').value), others=0;
+  document.querySelectorAll('#moreShares .sa').forEach(function(i){others+=num(i.value);});
+  if(tot>0) document.getElementById('share0').value=(Math.round((tot-others)*1000)/1000).toString();
+  shareCheck();
+}
+function shareCheck(){
+  var tot=num(document.getElementById('amount').value), s=0;
+  shareRows().forEach(function(r){s+=r.amount;});
+  var el=document.getElementById('shareSum');
+  el.textContent='Parts : '+s.toFixed(3)+' / '+tot.toFixed(3)+' DT'+(Math.abs(s-tot)<=0.01?' ✓':' — doit être égal au total');
+  el.style.color=Math.abs(s-tot)<=0.01?'var(--green)':'var(--amber)';
+}
+function scan(input){
+  var f=input.files&&input.files[0]; if(!f) return;
+  var st=document.getElementById('scanSt'), b=document.getElementById('scanBtn');
+  st.textContent='⏳ Lecture de la facture…'; b.disabled=true;
+  var fd=new FormData(); fd.append('image', f);
+  fetch('/api/prodcost/scan/',{method:'POST',headers:{'X-CSRFToken':csrf()},body:fd}).then(function(r){return r.json();}).then(function(j){
+    b.disabled=false; input.value='';
+    if(j.receipt) document.getElementById('photo').value=j.receipt;
+    if(j.amount) document.getElementById('amount').value=j.amount;
+    if(j.label) document.getElementById('label').value=j.label;
+    if(j.supplier) document.getElementById('supplier').value=j.supplier;
+    if(j.number) document.getElementById('number').value=j.number;
+    if(j.date) document.getElementById('date').value=j.date;
+    if(j.quantity) document.getElementById('qty').value=j.quantity;
+    if(j.unit_price) document.getElementById('unit').value=j.unit_price;
+    if(j.category) document.getElementById('cat').value=j.category;
+    shareRest();
+    st.textContent = j.status==='ok' ? '✓ Facture lue (photo jointe) — vérifiez chaque champ puis ajoutez.' : ('⚠ '+(j.message||'Lecture impossible')+(j.receipt?' (photo jointe quand même)':''));
+  }).catch(function(e){b.disabled=false;st.textContent='⚠ Erreur : '+e;});
+}
+function addInvoice(force){
+  var body={category:document.getElementById('cat').value, supplier:document.getElementById('supplier').value,
+    number:document.getElementById('number').value, date:document.getElementById('date').value,
+    quantity:document.getElementById('qty').value, unit_price:document.getElementById('unit').value,
+    amount:document.getElementById('amount').value, label:document.getElementById('label').value,
+    photo:document.getElementById('photo').value, force:!!force, shares:[]};
+  if(!body.category){msg('amsg','Choisissez la catégorie.');return;}
+  if(document.getElementById('shared').checked){
+    var rows=shareRows();
+    for(var i=0;i<rows.length;i++){ if(!rows[i].pt){msg('amsg','Choisissez le produit de chaque part.');return;} }
+    body.shares=rows;
+  }
+  var b=document.getElementById('addBtn'); b.disabled=true;
+  post('/api/prodcost/'+PT+'/add/', body).then(function(j){
+    b.disabled=false;
+    if(j.status==='ok'){ location.reload(); return; }
+    if(j.status==='duplicate'){ if(confirm(j.message)) addInvoice(true); return; }
+    msg('amsg', j.message||'Erreur');
+  }).catch(function(e){b.disabled=false;msg('amsg','Erreur : '+e);});
+}
+function delInvoice(id, shared){
+  if(!confirm(shared?'Cette facture est partagée : elle sera supprimée pour TOUS les produits. Continuer ?':'Supprimer cette facture ?')) return;
+  post('/api/prodcost/invoice/'+id+'/delete/').then(function(j){ if(j.status==='ok') location.reload(); else alert(j.message||'Erreur'); });
+}
+function linkProduct(){
+  var pid=parseInt(document.getElementById('link').value)||0;
+  post('/api/prodcost/'+PT+'/link/',{product_id:pid}).then(function(j){ if(j.status==='ok') location.reload(); else { alert(j.message||'Erreur'); location.reload(); } });
+}
+function validateCost(){
+  var txt='Mettre {% if r.cpp != None %}{{ r.cpp|floatformat:3 }}{% else %}?{% endif %} DT comme prix d\'achat du produit lié ?{% if r.pieces_src == "plan" %}\n\n⚠ Calculé avec les pièces PRÉVUES (pas encore scannées).{% endif %}';
+  if(!confirm(txt)) return;
+  post('/api/prodcost/'+PT+'/validate/').then(function(j){
+    if(j.status==='ok'){ msg('vmsg','✓ Prix d\'achat mis à '+Number(j.buy_price).toFixed(3)+' DT', true); setTimeout(function(){location.reload();},900); }
+    else msg('vmsg', j.message||'Erreur');
+  });
+}
+</script>
+</body>
+</html>

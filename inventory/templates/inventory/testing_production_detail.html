@@ -88,7 +88,7 @@ h1{font-family:'DM Serif Display',serif;font-size:28px;font-weight:400;margin-bo
   <!-- Production cost / spending -->
   {% if pt.status != 'history' %}
   <div class="card" id="spendingCard">
-    <h2>💸 Coût de production</h2>
+    <h2>💸 Coût de production{% if request.user.is_superuser %} <a href="{% url 'prodcost_detail' pt.id %}" style="font-size:13px;font-weight:500;color:var(--blue);text-decoration:none;margin-left:8px;">🧾 Factures détaillées →</a>{% endif %}</h2>
     <div class="rrow"><span>Dépense totale</span><b id="sp-total">{{ pt.spending_total|floatformat:2 }} DT</b></div>
     <div class="rrow"><span>Pièces (<span id="sp-src">{{ pt.pieces_source }}</span>)</span><b id="sp-pieces">{{ pt.pieces_count }}</b></div>
     <div class="rrow"><span>Coût / pièce</span><b id="sp-cpp" style="color:var(--green);">{% if pt.cost_per_piece != None %}{{ pt.cost_per_piece|floatformat:3 }} DT{% else %}—{% endif %}</b></div>
@@ -289,7 +289,7 @@ function delSpending(id, idx){
   fetch('/testing-production/'+id+'/delete-spending/', {method:'POST',
     headers:{'Content-Type':'application/json','X-CSRFToken':csrf()},
     body:JSON.stringify({index:idx})})
-   .then(r=>r.json()).then(function(j){ if(j.status==='ok') renderSpending(j); })
+   .then(r=>r.json()).then(function(j){ if(j.status==='ok') renderSpending(j); else alert(j.message||'Erreur'); })
    .catch(function(e){ alert('Erreur: '+e); });
 }
 

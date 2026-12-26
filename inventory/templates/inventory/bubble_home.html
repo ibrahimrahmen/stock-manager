@@ -220,6 +220,18 @@
         <h2>Suivi commande</h2>
         <div class="subtitle">Numéro du client → ses commandes et Navex en direct</div>
       </a>
+      {% elif role == "financier" %}
+      <!-- « Financier » role: Coût de production + Produits -->
+      <a href="{% url 'prodcost_page' %}" class="bubble testprod" style="text-decoration:none;color:inherit;display:block;">
+        <div class="bubble-icon">🧾</div>
+        <h2>Coût de production</h2>
+        <div class="subtitle">Factures de chaque produit → coût par pièce</div>
+      </a>
+      <a href="{% url 'products_list' %}" class="bubble office" style="text-decoration:none;color:inherit;display:block;">
+        <div class="bubble-icon">👕</div>
+        <h2>Produits</h2>
+        <div class="subtitle">Stock par couleur et taille</div>
+      </a>
       {% else %}
 
       {% if not is_messages_team %}

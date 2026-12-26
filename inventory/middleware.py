@@ -77,6 +77,31 @@ PRODUCTS_TRACK_ALLOWED_PREFIXES = (
 )
 
 
+# « Financier » (owner 2026-12-26): 🧾 Coût de production + the products pages
+# (view only). Everything else -> the bubble page.
+FINANCIER_ALLOWED_PREFIXES = (
+    "/cout-production/",
+    "/api/prodcost/",
+    "/products/",             # mes produits + product detail
+    "/unit/",
+    "/search/",
+    "/api/search/",
+    "/api/user/theme/",
+    "/force-password/",
+    "/login/",
+    "/logout/",
+    "/static/",
+    "/media/",
+    "/favicon.ico",
+)
+
+
+def _financier_allowed(path):
+    if path == "/":
+        return True
+    return any(path.startswith(p) for p in FINANCIER_ALLOWED_PREFIXES)
+
+
 def _products_track_allowed(path):
     """Return True if a « Produits + Suivi commande » user may visit this path."""
     if path == "/":
@@ -180,6 +205,10 @@ class RoleAccessMiddleware:
 
         if role == "products_track":
             if not _products_track_allowed(request.path):
+                return redirect("home")
+
+        if role == "financier":
+            if not _financier_allowed(request.path):
                 return redirect("home")
 
         return self.get_response(request)
