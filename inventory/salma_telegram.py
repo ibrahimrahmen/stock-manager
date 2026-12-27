@@ -103,7 +103,8 @@ def setup():
     current = (api("getWebhookInfo", {}).get("result") or {}).get("url", "")
     if current and current != url:
         return {"error": "Ce bot est déjà branché ailleurs", "bot": me["result"]["username"]}
-    hook = api("setWebhook", {"url": url, "secret_token": _sign("webhook"), "allowed_updates": ["message"]})
+    hook = api("setWebhook", {"url": url, "secret_token": _sign("webhook"),
+                              "allowed_updates": ["message", "callback_query"]})  # + wall check buttons
     if not hook.get("ok"):
         return {"error": hook.get("description")}
     done, bot = links(), me["result"]["username"]
@@ -156,7 +157,19 @@ def webhook(request):
     from . import ai_office
     try:
         update = json.loads(request.body)
+        # 🔎 wall check buttons ✅ / ❌ / 💬 (owner 2026-12-27) — taps on its
+        # messages, and the owner's reply to « 💬 Votre idée ? »
+        cq = update.get("callback_query")
+        if cq:
+            from . import wallcheck
+            if cache.add(f"tg_seen:{update['update_id']}", 1, 86400):
+                wallcheck.handle_reopen(cq) or wallcheck.handle_callback(cq)
+            return JsonResponse({"ok": True})
         msg = update.get("message") or {}
+        if msg.get("reply_to_message"):
+            from . import wallcheck
+            if wallcheck.handle_idea_reply(msg):
+                return JsonResponse({"ok": True})
         chat, text = msg.get("chat") or {}, (msg.get("text") or "").strip()
         if chat.get("type") == "private" and text and cache.add(f"tg_seen:{update['update_id']}", 1, 86400):
             chat_id = str(chat["id"])

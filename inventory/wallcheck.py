@@ -296,7 +296,117 @@ def _customer_photo_url(conv_id):
         return ""
 
 
+def _kb(stamp, n):
+    return {"inline_keyboard": [[{"text": lbl, "callback_data": "wc:%s:%s:%s" % (stamp, n, ch)}
+                                 for ch, lbl in _CHOICES.items()]]}
+
+
+def _owner_chats():
+    from . import views as V
+    return {c.strip() for c in (V._cfg("TELEGRAM_CHAT_ID", "") or "").split(",") if c.strip()}
+
+
+def _ensure_callbacks_on():
+    """The bot's webhook (Salma's, /webhooks/telegram/) must also receive button
+    taps. Re-registers it with callback_query added — same URL, same secret."""
+    try:
+        from . import salma_telegram as S
+        info = S.api("getWebhookInfo", {}).get("result") or {}
+        url = info.get("url") or ""
+        if not url.endswith("/webhooks/telegram/"):
+            return False
+        allowed = info.get("allowed_updates") or ["message"]
+        if "callback_query" in allowed:
+            return True
+        return bool(S.api("setWebhook", {
+            "url": url, "secret_token": S._sign("webhook"),
+            "allowed_updates": sorted(set(allowed) | {"message", "callback_query"})}).get("ok"))
+    except Exception:
+        return False
+
+
+def handle_callback(cq):
+    """A tap on ✅ / ❌ / 💬 (called from the bot webhook). True if it was ours."""
+    from . import salma_telegram as S
+    data = str((cq or {}).get("data") or "")
+    if not data.startswith("wc:"):
+        return False
+    msg = cq.get("message") or {}
+    chat = str((msg.get("chat") or {}).get("id") or "")
+    try:
+        _p, stamp, n, choice = data.split(":", 3)
+    except ValueError:
+        return True
+    if chat not in _owner_chats() or choice not in _CHOICES:
+        S.api("answerCallbackQuery", {"callback_query_id": cq.get("id"), "text": "—"})
+        return True
+    if choice == "idea":
+        S.api("answerCallbackQuery", {"callback_query_id": cq.get("id"), "text": "💬 Écrivez votre idée"})
+        out = S.api("sendMessage", {
+            "chat_id": chat, "text": "💬 Votre idée pour le fix %s ? Répondez à ce message." % n,
+            "reply_markup": {"force_reply": True, "input_field_placeholder": "Votre idée…"}})
+        mid = ((out or {}).get("result") or {}).get("message_id")
+        if mid:
+            from django.core.cache import cache
+            cache.set("wc_idea:%s:%s" % (chat, mid), {"stamp": stamp, "n": n,
+                      "item": msg.get("message_id")}, 7 * 86400)
+        return True
+    _save_decision(stamp, n, choice)
+    S.api("answerCallbackQuery", {"callback_query_id": cq.get("id"),
+                                  "text": "✅ Fix %s noté" % n if choice == "fix" else "❌ Noté"})
+    S.api("editMessageReplyMarkup", {"chat_id": chat, "message_id": msg.get("message_id"),
+                                     "reply_markup": {"inline_keyboard": [[{
+                                         "text": ("✅ Fix choisi — modifier ?" if choice == "fix"
+                                                  else "❌ Non choisi — modifier ?"),
+                                         "callback_data": "wc:%s:%s:reopen" % (stamp, n)}]]}})
+    return True
+
+
+def handle_reopen(cq):
+    """« modifier ? » under a chosen answer -> the 3 buttons again."""
+    from . import salma_telegram as S
+    data = str((cq or {}).get("data") or "")
+    if not (data.startswith("wc:") and data.endswith(":reopen")):
+        return False
+    msg = cq.get("message") or {}
+    chat = str((msg.get("chat") or {}).get("id") or "")
+    if chat in _owner_chats():
+        _p, stamp, n, _c = data.split(":", 3)
+        S.api("editMessageReplyMarkup", {"chat_id": chat, "message_id": msg.get("message_id"),
+                                         "reply_markup": _kb(stamp, n)})
+    S.api("answerCallbackQuery", {"callback_query_id": cq.get("id")})
+    return True
+
+
+def handle_idea_reply(msg):
+    """The owner's reply to « 💬 Votre idée pour le fix N ? ». True if it was one."""
+    from django.core.cache import cache
+    from . import salma_telegram as S
+    rt = (msg or {}).get("reply_to_message") or {}
+    chat = str(((msg or {}).get("chat") or {}).get("id") or "")
+    if not rt or chat not in _owner_chats():
+        return False
+    key = "wc_idea:%s:%s" % (chat, rt.get("message_id"))
+    ctx = cache.get(key)
+    if not ctx:
+        return False
+    idea = " ".join(str(msg.get("text") or "").split())[:1000]
+    if not idea:
+        return True
+    _save_decision(ctx["stamp"], ctx["n"], "idea", idea)
+    cache.delete(key)
+    S.api("sendMessage", {"chat_id": chat, "text": "💬 Noté pour le fix %s : « %s »" % (ctx["n"], idea[:200]),
+                          "reply_to_message_id": ctx.get("item")})
+    if ctx.get("item"):
+        S.api("editMessageReplyMarkup", {"chat_id": chat, "message_id": ctx["item"],
+                                         "reply_markup": {"inline_keyboard": [[{
+                                             "text": "💬 Idée envoyée — modifier ?",
+                                             "callback_data": "wc:%s:%s:reopen" % (ctx["stamp"], ctx["n"])}]]}})
+    return True
+
+
 def _telegram_one_by_one(data, probs, stamp):
+    _ensure_callbacks_on()
     fixes = {f.get("n"): f for f in (data.get("fixes") or []) if isinstance(f, dict)}
     who = {"c": "👤", "l": "🤖", "t": "🧑"}
     head = "🔎 Wall check %s — %d conversation(s)\n%s" % (
@@ -326,8 +436,9 @@ def _telegram_one_by_one(data, probs, stamp):
         if p.get("reply"):
             lines += ["", "✍️ À répondre : " + _mask(p["reply"], 400)]
         text = "\n".join(lines)[:4000]
-        kb = {"inline_keyboard": [[{"text": lbl, "url": _decision_url(stamp, n, ch)}
-                                   for ch, lbl in _CHOICES.items()]]}
+        # real Telegram buttons (owner 2026-12-27: « the fix button must not send
+        # me to app.barats.tn ») — the tap comes back through the bot's webhook
+        kb = _kb(stamp, n)
         photo = _customer_photo_url(p.get("conv_id")) if p.get("conv_id") else ""
         if photo:
             # the photo first (caption max 1024), then the text with the buttons
