@@ -31244,6 +31244,39 @@ def api_order_rupture_back(request, pk):
     return JsonResponse({"status": "ok"})
 
 
+@csrf_exempt
+@require_POST
+@login_required(login_url="/login/")
+def api_rupture_back_product(request):
+    """« ↩ Renvoyer vers Ajouter commande » for ONE product (owner 2026-12-30:
+    « you have the option relancer la production OR go back to ajouter
+    commande »): every order waiting for that product goes back to the orders
+    list in one click (the team calls the customers for another size / colour)."""
+    from .models import Order
+    if not _orders_role_check(request):
+        return JsonResponse({"status": "error"}, status=403)
+    try:
+        root = int(json.loads(request.body or "{}").get("root") or 0)
+    except Exception:
+        root = 0
+    orders = list(Order.objects.filter(waiting_stock_at__isnull=False)
+                  .prefetch_related("lines__product__parent_product", "lines__variant"))
+    lines, _plan = _rupture_groups(orders, _stock_index())
+    ids = {oid for ln in lines if ln["root"] == root for oid in ln["orders"]}
+    if not ids:
+        return JsonResponse({"status": "error", "message": "Plus rien en rupture pour ce produit."})
+    n = 0
+    for o in Order.objects.filter(id__in=ids, waiting_stock_at__isnull=False):
+        o.waiting_stock_at = None
+        o.save(update_fields=["waiting_stock_at", "updated_at"])
+        _write_luna_note_on_order(o, "↩ Renvoyée aux commandes depuis 📦 Rupture (pas de "
+                                  "relance de production) — à rappeler : %s"
+                                  % (o.waiting_stock_note or "article en rupture")[:200],
+                                  by="📦 rupture")
+        n += 1
+    return JsonResponse({"status": "ok", "count": n, "ids": sorted(ids)})
+
+
 def _rupture_groups(orders, idx):
     """(lines, plan): lines = [{product, colour, size, customers, missing,
     orders}] sorted by most customers; plan = {root: {name, page, colours:

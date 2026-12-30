@@ -66,7 +66,11 @@ td.n{font-weight:600;}
         <div class="meta">{{ p.orders }} client{{ p.orders|pluralize }} en attente · {{ p.units }} pièce{{ p.units|pluralize }}</div>
         <div class="sizes">{% for col, sizes in p.colours %}{% for sz, q in sizes.items %}<span class="pill">{{ col }} {{ sz }} × {{ q }}</span>{% endfor %}{% endfor %}</div>
       </div>
-      <button class="btn" onclick="produce({{ p.root }}, this)">🧵 Relancer la production</button>
+      <div style="margin-left:auto;display:flex;flex-direction:column;gap:6px;align-items:flex-end;">
+        <button class="btn" style="margin-left:0" onclick="produce({{ p.root }}, this)">🧵 Relancer la production</button>
+        <span class="muted">ou</span>
+        <button class="backbtn" onclick="backProduct({{ p.root }}, this, {{ p.orders }})">↩ Renvoyer vers Ajouter commande</button>
+      </div>
     </div>
     {% endfor %}
   </div>
@@ -101,6 +105,12 @@ function csrf(){ const el=document.querySelector('[name=csrfmiddlewaretoken]'); 
 function sendBack(id){
   fetch('/api/orders/'+id+'/rupture-back/', {method:'POST', headers:{'Content-Type':'application/json','X-CSRFToken':csrf()}})
    .then(r=>r.json()).then(function(j){ if(j.status==='ok'){ const r=document.querySelector(`.orow[data-order-id="${id}"]`); if(r) r.remove(); } else alert('Erreur: '+(j.message||'')); });
+}
+function backProduct(root, btn, n){
+  if(!confirm('Renvoyer les '+n+' commande(s) de ce produit vers « Ajouter commande » (sans relancer la production) ?')) return;
+  btn.disabled=true; btn.textContent='…';
+  fetch('/api/rupture/back-product/', {method:'POST', headers:{'Content-Type':'application/json','X-CSRFToken':csrf()}, body: JSON.stringify({root: root})})
+   .then(r=>r.json()).then(function(j){ if(j.status==='ok'){ location.reload(); } else { btn.disabled=false; btn.textContent='↩ Renvoyer vers Ajouter commande'; alert(j.message||'Erreur'); } });
 }
 function produce(root, btn){
   btn.disabled=true; btn.textContent='…';

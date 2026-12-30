@@ -128,6 +128,7 @@ urlpatterns = [
     path("api/orders/<int:pk>/rupture/", views.api_order_to_rupture, name="api_order_to_rupture"),
     path("api/orders/<int:pk>/rupture-back/", views.api_order_rupture_back, name="api_order_rupture_back"),
     path("api/rupture/produce/", views.api_rupture_produce, name="api_rupture_produce"),
+    path("api/rupture/back-product/", views.api_rupture_back_product, name="api_rupture_back_product"),
     # 📍 Suivi commande: a customer's number -> his orders + live Navex
     path("suivi-commande/", views.track_order_page, name="track_order_page"),
     path("api/track-order/", views.api_track_order, name="api_track_order"),
